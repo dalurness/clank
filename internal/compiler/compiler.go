@@ -370,6 +370,7 @@ type Compiler struct {
 	words        []BytecodeWord
 	wordIDs      map[string]int
 	wordParams   map[string]int // top-level word name → declared param count
+	unionVariants map[string][]string // type name → its variant names
 	nextWordID   int
 	resumeVars   map[string]int
 	lambdaBodies []deferredLambda
@@ -389,6 +390,10 @@ func NewCompiler() *Compiler {
 		rationalIdx:          make(map[float64]int),
 		wordIDs:              make(map[string]int),
 		wordParams:           make(map[string]int),
+		unionVariants: map[string][]string{
+			"Option":   {"Some", "None"},
+			"Ordering": {"Lt", "Eq_", "Gt"},
+		},
 		nextWordID:           firstUserWordID,
 		resumeVars:           make(map[string]int),
 		variantInfos:         make(map[string]variantInfo),
@@ -503,6 +508,16 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 	// Register built-in interface methods
 	c.registerBuiltinImpls()
 
+	for _, tl := range program.TopLevels {
+		if t, ok := tl.(ast.TopTypeDecl); ok {
+			variants := make([]string, len(t.Variants))
+			for i, v := range t.Variants {
+				variants[i] = v.Name
+			}
+			c.unionVariants[t.Name] = variants
+		}
+	}
+
 	// First pass: allocate word IDs, register variants, effect ops, etc.
 	for _, tl := range program.TopLevels {
 		c.firstPass(tl)
@@ -578,21 +593,41 @@ func (c *Compiler) firstPass(tl ast.TopLevel) {
 			if t.Interface == "From" && m.Name == "from" && len(t.TypeArgs) > 0 {
 				dispatchTag = c.typeExprToTag(t.TypeArgs[0])
 			}
-			implWordName := m.Name + "$" + dispatchTag
+			implWordName := c.implWordName(m.Name, dispatchTag)
 			c.allocWordID(implWordName)
 			if _, ok := c.dispatchTable[m.Name]; !ok {
 				c.dispatchTable[m.Name] = make(map[string]int)
 			}
-			c.dispatchTable[m.Name][dispatchTag] = c.wordIDs[implWordName]
+			// Values of a union type are tagged with their variant, not the
+			// type, so its impl answers for each of them.
+			tags := []string{dispatchTag}
+			if variants, ok := c.unionVariants[dispatchTag]; ok {
+				tags = variants
+			}
+			for _, tag := range tags {
+				c.dispatchTable[m.Name][tag] = c.wordIDs[implWordName]
+			}
+			switch m.Name {
+			case "show", "eq", "clone":
+				// Plain programs use opcodes for these; an impl makes them
+				// dispatch.
+				c.interfaceMethods[m.Name] = true
+			}
 		}
 		if t.Interface == "From" && len(t.TypeArgs) > 0 {
 			sourceTag := c.typeExprToTag(t.TypeArgs[0])
-			fromWordName := "from$" + sourceTag
+			fromWordName := c.implWordName("from", sourceTag)
 			if fromWordID, ok := c.wordIDs[fromWordName]; ok {
 				if _, ok := c.dispatchTable["into"]; !ok {
 					c.dispatchTable["into"] = make(map[string]int)
 				}
-				c.dispatchTable["into"][sourceTag] = fromWordID
+				tags := []string{sourceTag}
+				if variants, ok := c.unionVariants[sourceTag]; ok {
+					tags = variants
+				}
+				for _, tag := range tags {
+					c.dispatchTable["into"][tag] = fromWordID
+				}
 			}
 		}
 	case ast.TopUseDecl:
@@ -664,7 +699,7 @@ func (c *Compiler) compileTopLevel(tl ast.TopLevel) {
 			if t.Interface == "From" && m.Name == "from" && len(t.TypeArgs) > 0 {
 				dispatchTag = c.typeExprToTag(t.TypeArgs[0])
 			}
-			implWordName := m.Name + "$" + dispatchTag
+			implWordName := c.implWordName(m.Name, dispatchTag)
 			wordID := c.wordIDs[implWordName]
 			e := &codeEmitter{}
 			scope := newLocalScope()
@@ -909,6 +944,14 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 			}
 			e.emitU8(OpUNION_NEW, vi.tag)
 			e.u8("number of variant fields", vi.arity)
+			return
+		}
+
+		// a != b is the negation of an Eq impl.
+		if name == "neq" && !isWord && !isLocal && c.interfaceMethods["eq"] && len(expr.Args) == 2 {
+			eq := ast.ExprVar{Name: "eq", Loc: varExpr.Loc, Builtin: true}
+			c.compileApply(ast.ExprApply{Fn: eq, Args: expr.Args, Loc: expr.Loc}, e, scope, false)
+			e.emit(OpNOT)
 			return
 		}
 
@@ -1576,6 +1619,16 @@ func (c *Compiler) compileListParts(p ast.PatList, subjectSlot int, e *codeEmitt
 		e.emitLocalSet(slot)
 	}
 	return patches
+}
+
+// implWordName names the word of a written impl. A union type's differs from
+// the per-variant words that deriving creates, since a type and a variant
+// (of itself or another type) may share a name.
+func (c *Compiler) implWordName(method, typeTag string) string {
+	if _, ok := c.unionVariants[typeTag]; ok {
+		return method + "$type$" + typeTag
+	}
+	return method + "$" + typeTag
 }
 
 func (c *Compiler) typeExprToTag(te ast.TypeExpr) string {

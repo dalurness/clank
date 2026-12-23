@@ -2717,6 +2717,18 @@ func (s *checkerState) inferExpr(
 	case ast.ExprApply:
 		rawFnType := s.inferExpr(e.Fn, env, errors, registry, aff)
 		fnType := s.freshenRowVars(rawFnType, nil)
+		switch t := s.applyTypeSubst(fnType).(type) {
+		case TPrimitive, TList, TTuple, TRecord:
+			for _, arg := range e.Args {
+				s.inferExpr(arg, env, errors, registry, aff)
+			}
+			*errors = append(*errors, TypeError{
+				Code:     "E303",
+				Message:  fmt.Sprintf("cannot call a value of type %s", showType(t)),
+				Location: e.Loc,
+			})
+			return TAny
+		}
 		if fn, ok := fnType.(TFn); ok {
 			// 0-arg call on Unit -> T: the single arrow is consumed, so its
 			// effects fire.

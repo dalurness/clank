@@ -123,3 +123,56 @@ main : () -> <io> () = {
 }
 `, "1\n2\ntrue\nbad date")
 }
+
+// A written impl is what show, == and != use, wherever the value sits.
+func TestWrittenImplsAreUsed(t *testing.T) {
+	expectOutput(t, `
+type Shape = Circle(Int) | Sq(Int)
+interface Area { area : (Self) -> <> Int }
+impl Area for Shape { area = fn(s) => match s { Circle(r) => r * 3, Sq(x) => x * x } }
+impl Show for Shape { show = fn(s) => "a shape" }
+impl Eq for Shape { eq = fn(a, b) => true }
+main : () -> <io> () = {
+  print(show(Circle(2)))
+  print("${Circle(2)}")
+  print(show([Circle(2)]))
+  print(show(Circle(1) == Sq(2)))
+  print(show(Circle(1) != Sq(2)))
+  print(show([Circle(1)] == [Sq(2)]))
+  print(show(area(Sq(4))))
+  g()
+}
+type T = Shape(Int) | Other
+type W = W(Shape)
+g : () -> <io> () = {
+  print(show(Shape(3)))
+  print(show(W(Circle(1))))
+  print(show(Some(Circle(1)) == Some(Sq(1))))
+  print(show({a: Circle(1)}))
+  print(show(map([1.0], show)))
+}
+`, "a shape\na shape\n[a shape]\ntrue\nfalse\ntrue\n16\nShape(3)\nW(a shape)\ntrue\n{a: a shape}\n[1]")
+}
+
+// Deriving on one type leaves values of other types printable.
+func TestDerivingLeavesOtherTypesAlone(t *testing.T) {
+	expectOutput(t, `
+type Color = Red | Green deriving (Show, Eq, Ord)
+main : () -> <io> () = {
+  print(show(Some(1)))
+  print(show(cmp(1, 2)))
+  print(show(Red))
+  print(show(Some(Red)))
+  print(show(Red < Green))
+  print(show(Some(1) == Some(1)))
+}
+`, "Some(1)\nLt\nRed\nSome(Red)\ntrue\ntrue")
+}
+
+func TestCallingANonFunctionIsRejected(t *testing.T) {
+	path := writeTmpFile(t, "prog.clk", "f : (a: Int) -> <> Int = a\nmain : () -> <io> () = print(show(f(1)(0)))\n")
+	_, stderr, code := runClank(t, "check", path)
+	if code == 0 || !strings.Contains(stderr, "cannot call a value of type Int") {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+}

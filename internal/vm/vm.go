@@ -1083,12 +1083,15 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		dispatchArg := vm.dataStack[firstArgPos]
 		typeTag := vm.runtimeTypeTag(dispatchArg)
 
-		methodImpls, ok := vm.dispatchTbl[methodName]
+		wordID, ok := vm.dispatchTbl[methodName][typeTag]
 		if !ok {
-			return vm.trap("E212", fmt.Sprintf("no impls registered for method '%s'", methodName))
-		}
-		wordID, ok := methodImpls[typeTag]
-		if !ok {
+			if result, ok, err := vm.defaultMethod(methodName, vm.dataStack[firstArgPos:]); ok {
+				if err != nil {
+					return err
+				}
+				vm.dataStack = append(vm.dataStack[:firstArgPos], result)
+				return nil
+			}
 			return vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", methodName, typeTag))
 		}
 		return vm.doCall(wordID)
@@ -1705,12 +1708,11 @@ func (vm *VM) landTransfer() {
 // dispatchMethodSync calls an interface method synchronously.
 func (vm *VM) dispatchMethodSync(methodName string, args []Value) (Value, error) {
 	typeTag := vm.runtimeTypeTag(args[0])
-	methodImpls, ok := vm.dispatchTbl[methodName]
+	wordID, ok := vm.dispatchTbl[methodName][typeTag]
 	if !ok {
-		return ValUnit(), vm.trap("E212", fmt.Sprintf("no impls registered for method '%s'", methodName))
-	}
-	wordID, ok := methodImpls[typeTag]
-	if !ok {
+		if result, ok, err := vm.defaultMethod(methodName, args); ok {
+			return result, err
+		}
 		return ValUnit(), vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", methodName, typeTag))
 	}
 	for _, arg := range args {
