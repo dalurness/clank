@@ -2808,8 +2808,9 @@ func (vm *VM) builtinTaskGroup() error {
 	for childID := range group.childTaskIDs {
 		root.mu.Lock()
 		child, ok := root.tasks[childID]
+		running := ok && (child.status == "running" || child.status == "suspended")
 		root.mu.Unlock()
-		if ok && (child.status == "running" || child.status == "suspended") {
+		if running {
 			<-child.resultCh
 		}
 	}
@@ -3430,8 +3431,9 @@ func (vm *VM) opTaskGroupExit(code []byte) error {
 	for childID := range group.childTaskIDs {
 		root.mu.Lock()
 		child, ok := root.tasks[childID]
+		running := ok && (child.status == "running" || child.status == "suspended")
 		root.mu.Unlock()
-		if ok && (child.status == "running" || child.status == "suspended") {
+		if running {
 			<-child.resultCh
 		}
 	}
