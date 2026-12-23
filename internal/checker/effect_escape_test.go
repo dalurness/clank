@@ -19,7 +19,10 @@ main : () -> <> () = ap({f: print})
 		"callback stored as pure": {`store : (f: () -> <E> Int) -> <> [() -> <> Int] = [f]
 main : () -> <> () = ()
 `, "E307"},
-		"undeclared E in a loop": {`each : (xs: [A], f: (A) -> <E> ()) -> <> () = { for x in xs do f(x)  () }
+		"undeclared E in a loop": {`each : (xs: [A], f: (A) -> <E> ()) -> <> () = {
+  for x in xs do f(x)
+  ()
+}
 main : () -> <> () = each(["a"], print)
 `, "E401"},
 		"undeclared F": {`both : (f: () -> <E> (), g: () -> <F> ()) -> <E> () = { f()  g() }
@@ -69,7 +72,10 @@ main : () -> <io, exn> Int = tw(fn() => raise("x"), fn() => { print("x")  1 })
 		"E and F": `both : (f: () -> <E> (), g: () -> <F> ()) -> <E, F> () = { f()  g() }
 main : () -> <io, exn> () = both(fn() => raise("x"), fn() => print("x"))
 `,
-		"E through a loop and a helper": `each : (xs: [A], f: (A) -> <E> ()) -> <E> () = { for x in xs do f(x)  () }
+		"E through a loop and a helper": `each : (xs: [A], f: (A) -> <E> ()) -> <E> () = {
+  for x in xs do f(x)
+  ()
+}
 twice : (xs: [A], f: (A) -> <E> ()) -> <E> () = { each(xs, f)  each(xs, fn(x) => f(x)) }
 pure : (xs: [Int]) -> <> () = twice(xs, fn(x) => ())
 main : () -> <io> () = twice(["a"], print)
