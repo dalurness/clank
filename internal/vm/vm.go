@@ -1448,7 +1448,7 @@ const applyWordID = -1
 
 var applyWord = &compiler.BytecodeWord{
 	Name: "(function application)", WordID: applyWordID, LocalCount: 1, NumParams: -1,
-	Code: []byte{compiler.OpLOCAL_GET, 0, compiler.OpSWAP, compiler.OpCALL_DYN, 1, compiler.OpRET},
+	Code: []byte{compiler.OpLOCAL_GET, 0, compiler.OpSWAP, compiler.OpTAIL_CALL_DYN, 1},
 }
 
 // adaptArity reconciles the number of pushed args with the callee's arity.
@@ -2988,6 +2988,16 @@ func (vm *VM) builtinOrElse() error {
 // ── Iterator builtins ──
 
 func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
+	// Tasks may share an iterator: one pulls at a time. A callback pulling
+	// from the iterator that runs it already holds the lock.
+	if iter.puller.Load() != vm {
+		iter.mu.Lock()
+		iter.puller.Store(vm)
+		defer func() {
+			iter.puller.Store(nil)
+			iter.mu.Unlock()
+		}()
+	}
 	if iter.Done || iter.Closed || vm.iterErr != nil {
 		return nil
 	}
@@ -3168,21 +3178,6 @@ func (vm *VM) opIterNext(code []byte) error {
 	iter := iterVal.Heap.Iter
 	if iter.Closed {
 		return vm.trap("E017", "ITER_NEXT: iterator is closed")
-	}
-	// List-backed fast path
-	if iter.Source != nil {
-		if iter.Index >= len(iter.Source) {
-			iter.Done = true
-			if !vm.doRaise("IterDone") {
-				return vm.trap("E016", "iterator exhausted")
-			}
-			return nil
-		}
-		v := iter.Source[iter.Index]
-		iter.Index++
-		vm.push(iterVal)
-		vm.push(v)
-		return nil
 	}
 	v := vm.iterNext(iter, iterVal)
 	if err := vm.takeIterErr(); err != nil {
