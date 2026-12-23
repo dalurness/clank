@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/compiler"
 	"github.com/dalurness/clank/internal/token"
 )
@@ -2519,7 +2520,7 @@ func (vm *VM) trap(code, message string) *VMTrap {
 	word := "unknown"
 	var loc token.Loc
 	if vm.currentWord != nil {
-		word = vm.currentWord.Name
+		word = ast.SourceName(vm.currentWord.Name)
 		// ip is already past the failing instruction, so step back into it:
 		// the next one may belong to another line.
 		loc = vm.currentWord.LocAt(max(vm.ip-1, 0))

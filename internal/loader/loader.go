@@ -67,6 +67,7 @@ func LinkWithPackages(program *ast.Program, baseDir string, packages PackageSour
 		loading:       make(map[string]bool),
 		pubMap:        make(map[string]map[string]bool),
 		typeMap:       make(map[string]map[string][]string),
+		funcMap:       make(map[string]map[string]string),
 		packageSource: packages,
 		packages:      make(map[string]*loadedPackage),
 		labels:        make(map[string]bool),
@@ -87,6 +88,7 @@ type linker struct {
 	loadChain     []string                       // current import chain for error messages
 	pubMap        map[string]map[string]bool     // absolute path → pub names (per local file)
 	typeMap       map[string]map[string][]string // absolute path → type → ctors (per local file)
+	funcMap       map[string]map[string]string   // absolute path → exported function → linked name (per local file)
 	packageSource PackageSource
 	resolution    *pkg.PackageResolution    // result of packageSource, once called
 	packages      map[string]*loadedPackage // package ID → loaded external package
@@ -118,7 +120,7 @@ func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, er
 	if err != nil {
 		return nil, err
 	}
-	if expanded, err = l.bindPackageImports(expanded, nil, nil); err != nil {
+	if expanded, err = l.bindImports(expanded, currentDir, nil, nil); err != nil {
 		return nil, err
 	}
 	if err := l.claimTypes(expanded, ""); err != nil {
@@ -138,7 +140,7 @@ func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, er
 //     pub names from the resolved module.
 //  2. For any import, if a type name is imported, adds its constructors.
 //
-// Imports of external packages are left for bindPackageImports. fallbackDir
+// Imports of external packages are left for bindImports. fallbackDir
 // is tried when a module path doesn't resolve relative to currentDir — the
 // project root for local files, the package's src/ root for files inside an
 // external package.
@@ -152,7 +154,7 @@ func (l *linker) expandImports(topLevels []ast.TopLevel, currentDir, fallbackDir
 		}
 
 		if useDecl.External {
-			result = append(result, tl) // handled by bindPackageImports
+			result = append(result, tl) // handled by bindImports
 			continue
 		}
 		absPath, err := ResolveModulePath(useDecl.Path, currentDir)
@@ -211,19 +213,23 @@ func (l *linker) expandImports(topLevels []ast.TopLevel, currentDir, fallbackDir
 	return result, nil
 }
 
-func (l *linker) loadModule(modPath []string, currentDir string) error {
+// localModule finds a local module's file, relative to the importing file's
+// directory or else to the project root (the entry file's directory).
+func (l *linker) localModule(modPath []string, currentDir string) (string, error) {
 	absPath, err := ResolveModulePath(modPath, currentDir)
+	if err != nil && currentDir != l.baseDir {
+		absPath, err = ResolveModulePath(modPath, l.baseDir)
+	}
+	return absPath, err
+}
+
+func (l *linker) loadModule(modPath []string, currentDir string) error {
+	// No fallthrough to external packages — those require the `&` sigil.
+	// This keeps local and external namespaces visually distinct at every
+	// call site.
+	absPath, err := l.localModule(modPath, currentDir)
 	if err != nil {
-		// Fall back to resolving from the project root (entry file's directory)
-		if currentDir != l.baseDir {
-			absPath, err = ResolveModulePath(modPath, l.baseDir)
-		}
-		// No fallthrough to external packages — those require the `&`
-		// sigil. This keeps local and external namespaces visually
-		// distinct at every call site.
-		if err != nil {
-			return l.enrichNotFound(err, modPath)
-		}
+		return l.enrichNotFound(err, modPath)
 	}
 
 	// Already fully loaded — skip
@@ -280,6 +286,16 @@ func (l *linker) loadModule(modPath []string, currentDir string) error {
 
 	// Track pub names and type→constructor mappings for this module
 	pubNames, typeConstructors := exportsOf(program)
+	names, exported := map[string]string{}, map[string]string{}
+	for _, tl := range program.TopLevels {
+		if d, ok := tl.(ast.TopDefinition); ok {
+			names[d.Name] = displayPath(absPath, l.baseDir) + "::" + d.Name
+			if d.Pub {
+				exported[d.Name] = names[d.Name]
+			}
+		}
+	}
+	l.funcMap[absPath] = exported
 	l.pubMap[absPath] = pubNames
 	l.typeMap[absPath] = typeConstructors
 
@@ -305,10 +321,10 @@ func (l *linker) loadModule(modPath []string, currentDir string) error {
 	if err != nil {
 		return err
 	}
-	if expandedTLs, err = l.bindPackageImports(expandedTLs, nil, nil); err != nil {
+	if expandedTLs, err = l.bindImports(expandedTLs, modDir, nil, &sourceFile{absPath, names}); err != nil {
 		return err
 	}
-	if err := l.claimTypes(expandedTLs, ""); err != nil {
+	if err := l.claimTypes(expandedTLs, "file:"+displayPath(absPath, l.baseDir)); err != nil {
 		return err
 	}
 

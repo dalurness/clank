@@ -17,13 +17,15 @@ import (
 	"github.com/dalurness/clank/internal/token"
 )
 
-// A linked program is one flat list of definitions, so two packages that
-// both define `helper` would overwrite each other. To keep packages apart,
-// every function a package defines is linked under a name no source file can
-// spell, such as `strx::pad`, and references are rewritten to match while
-// each file's own imports and local variables are still known. Types,
-// constructors, effects and interfaces keep their names, because programs
-// print them; claimTypes reports it when two packages define the same one.
+// A linked program is one flat list of definitions, so two files that both
+// define `helper` would overwrite each other. To keep them apart, every
+// function outside the entry file is linked under a name no source file can
+// spell, such as `strx::pad` for a package or `utils.clk::pad` for a local
+// module, and references are rewritten to match while each file's own
+// imports and local variables are still known. ast.SourceName recovers the
+// written name for messages. Types, constructors, effects and interfaces
+// keep their names, because programs print them; claimTypes reports it when
+// two files or packages define the same one.
 
 // loadedPackage is an external package whose files have been read.
 type loadedPackage struct {
@@ -242,7 +244,7 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 		if err != nil {
 			return nil, err
 		}
-		if tops, err = l.bindPackageImports(tops, p, &packageFile{pf.path, pf.names}); err != nil {
+		if tops, err = l.bindImports(tops, fileDir, p, &sourceFile{pf.path, pf.names}); err != nil {
 			return nil, err
 		}
 		if err := l.claimTypes(tops, dep.ID); err != nil {
@@ -356,17 +358,19 @@ func (p *loadedPackage) moduleFile(modPath []string, fromFile string) string {
 	return ""
 }
 
-type packageFile struct {
+type sourceFile struct {
 	path  string
-	names map[string]string // package functions visible in the file → linked names
+	names map[string]string // its own (or its package's) functions → linked names
 }
 
-// bindPackageImports connects one file's references to external packages.
-// Imported functions are bound directly to their linked names and leave the
-// use declaration; what remains in it (types, constructors, effects) is
-// handled by the checker and compiler. For a file of a package, the
-// package's own functions are renamed too.
-func (l *linker) bindPackageImports(tops []ast.TopLevel, own *loadedPackage, file *packageFile) ([]ast.TopLevel, error) {
+// bindImports connects one file's references to what it imports. Imported
+// functions are bound directly to their linked names and leave the use
+// declaration; what remains in it (types, constructors, effects) is handled
+// by the checker and compiler. The file's own functions are renamed too,
+// unless it is the entry file (file == nil), whose names stay as written.
+// own is the package the file belongs to, nil for the project; dir is where
+// the file's local imports are resolved from.
+func (l *linker) bindImports(tops []ast.TopLevel, dir string, own *loadedPackage, file *sourceFile) ([]ast.TopLevel, error) {
 	b := &binder{names: map[string]string{}, qualifiers: map[string]qualifier{}}
 	if file != nil {
 		for name, linked := range file.names {
@@ -400,8 +404,12 @@ func (l *linker) bindPackageImports(tops []ast.TopLevel, own *loadedPackage, fil
 			origin = "module '" + strings.Join(use.Path, ".") + "'"
 			pubs, funcs = l.pubMap[path], own.fileFuncs[path]
 		default:
-			out = append(out, tl)
-			continue
+			path, err := l.localModule(use.Path, dir)
+			if err != nil {
+				return nil, err
+			}
+			origin = "module '" + strings.Join(use.Path, ".") + "'"
+			pubs, funcs = l.pubMap[path], l.funcMap[path]
 		}
 		bound = true
 		if use.Qualified {
@@ -506,8 +514,9 @@ func noExportError(origin, name string, pubs map[string]bool) error {
 }
 
 // claimTypes records who defines each name that stays global in the linked
-// program, and reports a name with two owners. owner is a package ID, or ""
-// for the project, whose own functions stay global as well.
+// program, and reports a name with two owners. owner is a package ID,
+// "file:<path>" for a local module, or "" for the entry file, whose
+// functions stay global as well.
 //
 // Two identical declarations are not a clash: packages commonly declare the
 // same `type Option<a> = None | Some(a)`, and those are interchangeable.
@@ -563,7 +572,7 @@ func (l *linker) claimTypes(tops []ast.TopLevel, owner string) error {
 
 // typeOwner is who first declared a global name.
 type typeOwner struct {
-	pkg  string // package ID, or "" for the project
+	pkg  string // as claimTypes' owner
 	decl ast.TopLevel
 }
 
@@ -628,6 +637,9 @@ func sameSyntax(a, b reflect.Value, paramsA, paramsB []string) bool {
 func (l *linker) ownerName(owner string) string {
 	if owner == "" {
 		return "your program"
+	}
+	if path, ok := strings.CutPrefix(owner, "file:"); ok {
+		return "module '" + path + "'"
 	}
 	return "package '" + l.packages[owner].label + "'"
 }
@@ -729,7 +741,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 	case nil:
 		return nil
 	case ast.ExprVar:
-		if linked, ok := b.names[e.Name]; ok && !s.has(e.Name) {
+		if linked, ok := b.names[e.Name]; ok && !e.Builtin && !s.has(e.Name) {
 			e.Name = linked
 		}
 		return e

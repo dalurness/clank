@@ -436,7 +436,8 @@ Only packages declared in the importing project's (or package's) own
 `clank.pkg` can be imported. A package that is present because another one
 needs it is an error until it is added.
 
-Functions of different packages never clash, private ones included. Types,
+Functions of different packages, or of different files in a project, never
+clash, private ones included. Types,
 constructors, effects and interface methods do share one namespace across a
 program: two packages may each declare an identical type, such as
 `type Option<a> = None | Some(a)`, and anything else is reported when linking.

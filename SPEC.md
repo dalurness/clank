@@ -193,6 +193,8 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 - **Aliased import**: `use foo as f` — call as `f.x()`, `f.y()`
 - **Importing a type** automatically includes its constructors
 - **Visibility**: private by default, `pub` to export
+- **Names**: each file sees its own functions and what it imports, nothing else. Files may reuse a function name, and a file's own definition wins over an import. Types, constructors, effects and interface methods share one namespace across the program; two files that define one differently are an error
+- **Duplicates**: defining a function, type, constructor or effect operation twice in one file is error **E309**
 - **Builtins need no import**: `print`, `show`, `map`, `filter`, etc. and all `std.*` modules are always available
 - **Cross-directory resolution**: modules resolve relative to the importing file, then fall back to the project root (entry file's directory)
 

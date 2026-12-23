@@ -2,6 +2,7 @@ package checker
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -4178,7 +4179,7 @@ func TypeCheckWithResolvers(program *ast.Program, typeResolver ModuleTypeResolve
 }
 
 func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResolver ModuleEffectAliasResolver, capture *inferCapture) []TypeError {
-	var errors []TypeError
+	errors := duplicateDefinitions(program)
 
 	s := &checkerState{
 		fnRefInfo:                 make(map[string]*fnRefInfo),
@@ -4853,5 +4854,51 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		capture.typeStr = showTypeWith(resolved, make(map[int]string))
 	}
 
+	for i := range errors {
+		errors[i].Message = linkedNamePattern.ReplaceAllString(errors[i].Message, "'$1'")
+	}
+	return errors
+}
+
+// linkedNamePattern matches a quoted name that linking gave an origin (see
+// ast.SourceName); messages show the name as written.
+var linkedNamePattern = regexp.MustCompile(`'[^'\n]*::([^'\n:]+)'`)
+
+// duplicateDefinitions reports names a file defines more than once. The
+// later definition would silently replace the earlier one. Identical types
+// from different files are fine; the linker has compared them.
+func duplicateDefinitions(program *ast.Program) []TypeError {
+	type key struct{ kind, name, file string }
+	first := map[key]token.Loc{}
+	var errors []TypeError
+	define := func(kind, name string, loc token.Loc) {
+		k := key{kind, name, loc.File}
+		prev, exists := first[k]
+		if !exists {
+			first[k] = loc
+			return
+		}
+		errors = append(errors, TypeError{
+			Code:     "E309",
+			Message:  fmt.Sprintf("%s '%s' is already defined at line %d", kind, name, prev.Line),
+			Location: loc,
+		})
+	}
+	for _, tl := range program.TopLevels {
+		switch d := tl.(type) {
+		case ast.TopDefinition:
+			define("function", d.Name, d.Loc)
+		case ast.TopTypeDecl:
+			define("type", d.Name, d.Loc)
+			for _, v := range d.Variants {
+				define("constructor", v.Name, d.Loc)
+			}
+		case ast.TopEffectDecl:
+			define("effect", d.Name, d.Loc)
+			for _, op := range d.Ops {
+				define("effect operation", op.Name, d.Loc)
+			}
+		}
+	}
 	return errors
 }
