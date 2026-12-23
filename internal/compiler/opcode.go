@@ -24,6 +24,8 @@ const (
 	OpPUSH_STR   byte = 0x16
 	OpPUSH_BYTE  byte = 0x17
 	OpPUSH_RAT   byte = 0x18
+	OpPUSH_INT64 byte = 0x19 // i64 operand
+	OpPUSH_STR32 byte = 0x1A // PUSH_STR with a u32 string index
 
 	// Arithmetic
 	OpADD byte = 0x20
@@ -55,6 +57,8 @@ const (
 	OpRET          byte = 0x3D
 	OpTAIL_CALL    byte = 0x3E
 	OpTAIL_CALL_DYN byte = 0x3F
+	// MATCH_FAIL pops the subject of a match that no arm matched and traps.
+	OpMATCH_FAIL byte = 0x37
 
 	// Closures & Quotes
 	OpQUOTE   byte = 0x40
@@ -63,6 +67,8 @@ const (
 	// Local variables
 	OpLOCAL_GET byte = 0x48
 	OpLOCAL_SET byte = 0x49
+	OpLOCAL_GET16 byte = 0x4A // slots above 255
+	OpLOCAL_SET16 byte = 0x4B
 
 	// Collections
 	OpLIST_NEW     byte = 0x50
@@ -101,12 +107,13 @@ const (
 	OpKIND_TEST  byte = 0x69
 	OpRECORD_HAS byte = 0x6A
 
+	// LIST_NEW with a u32 element count.
+	OpLIST_NEW32 byte = 0x6B
+
 	// Effect handling
-	OpHANDLE_PUSH    byte = 0x70
-	OpHANDLE_POP     byte = 0x71
+	OpHANDLE         byte = 0x70
+	OpHANDLE_END     byte = 0x71
 	OpEFFECT_PERFORM byte = 0x72
-	OpRESUME         byte = 0x73
-	OpRESUME_DISCARD byte = 0x74
 
 	// I/O
 	OpIO_PRINT byte = 0x90

@@ -3,11 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/dalurness/clank/internal/ast"
@@ -91,7 +91,8 @@ the program and are visible via cli.args() / cli.parse().
 
 Flags:
   --json    Emit one JSON envelope: {"ok", "stdout": [lines],
-            "diagnostics": [errors]}
+            "diagnostics": [errors]}, plus "exit_code" when the
+            program called proc.exit
 `,
 
 	"check": `clank check <file>
@@ -113,6 +114,11 @@ Run inline Clank code and print the result. A bare expression is
 wrapped in main automatically; a full program (top-level definitions)
 runs as-is. This is the one inline-execution command — run and check
 take files only.
+
+The code is type-checked first; on a type error nothing runs and
+the exit code is 1. A bare expression may perform any effect, since
+it has no signature to declare one in. Definitions, whether from
+--file or a full program, are held to their signatures.
 
 --stdin reads the code from stdin, which sidesteps shell quoting
 entirely (recommended for anything with quotes, e.g. under
@@ -146,6 +152,12 @@ Canonical source formatting. Modifies the file in place. Use
 --stdin to read from stdin instead. --check exits non-zero if the
 file would be changed (useful in CI).
 
+Only whitespace changes (and the order of names in an import list):
+2-space indentation, one blank line between definitions, operator
+and comma spacing, aligned match arms, one parameter per line in
+signatures over 80 characters. Your line breaks, comments and
+string literals stay as written.
+
 Flags:
   --json    Emit {"ok", "changed", ...} instead of text
 `,
@@ -160,11 +172,24 @@ Flags:
   --rule <name>   Enable a specific rule
 `,
 
-	"test": `clank test [files...] [--filter <substring>]
+	"test": `clank test [files or dirs...] [--filter <substring>]
 
-Run tests. With no arguments, discovers '*_test.clk' files under
-./test/. With --filter, only tests whose name contains the
-substring run.
+Run tests: every 'test "name" = expr' declaration and every
+'test_*' function. A test fails when its body is false, when an
+assertion fails, or when it stops with an error. A file that does
+not parse, link or type-check also fails the run.
+
+With no arguments, runs every .clk file under ./test/ plus any
+other .clk file in the project that declares tests (hidden
+directories and nested packages are skipped). With --filter, only
+tests whose name contains the substring run.
+
+  test "adds"  = assert-eq(add(1, 2), 3)   # actual, expected
+  test "holds" = add(1, 2) == 3
+
+Flags:
+  --json    Emit {"ok", "summary", "tests", "diagnostics"}; a failed
+            assert-eq has "expected" and "actual" in its "failure"
 `,
 
 	"doc": `clank doc [<target>]
@@ -198,37 +223,56 @@ Examples:
 
 Subcommands:
   init [<name>]          Create a new clank.pkg in the current directory
-  add <target>           Add a dependency (github URL, slug, or local path)
-  install                Fetch + resolve + lockfile + lint for a clean clone
-  update [<name>]        Update unpinned github deps to their latest snapshot
-  list                   List resolved dependencies (direct + transitive)
-  remove <name>          Remove a dependency from the manifest
+  add <target>           Add a dependency (GitHub repository or local path)
+  install                Download what clank.lock lists; bring it up to date
+  update [<name>]        Move dependencies to their newest compatible release
+  list                   List every package the project uses
+  versions <repo>        List a repository's releases
+  remove <name>          Remove a dependency
+
+clank.pkg says what the project needs; clank.lock records the exact commit
+and content hash of every package. Commit both. Only add, install, update
+and remove change them. run, check, test and list use exactly what is
+locked, downloading it if it isn't cached.
+
+Environment:
+  GITHUB_TOKEN       Read private repositories (sent to github.com only)
+  CLANK_OFFLINE=1    Never download anything
 
 See 'clank pkg <subcommand> --help' for details.
 `,
 
-	"pkg update": `clank pkg update [<name>] [--dev]
+	"pkg update": `clank pkg update [<name>]
 
-Re-fetch unpinned GitHub dependencies (those added without @<ref>)
-from their default branch, refresh the cache, and rewrite
-clank.lock. With <name>, only that dependency is updated.
+Move the project's GitHub dependencies, or just <name>, to the newest
+release with the same major version, and rewrite clank.pkg and clank.lock.
+Dependencies without a version move to the newest release, or the newest
+commit of the default branch if there are no releases. A dependency on a
+branch ('rev') moves to that branch's newest commit.
 
-Pinned dependencies are skipped — change a pin by re-adding:
+A new major version is reported but never applied. To accept it:
 
-  clank pkg add github.com/user/repo@v2.0.0
+  clank pkg add user/repo@2.0.0
 
 Flags:
-  --dev     Include dev-deps
+  --json    Structured output
 `,
 
-	"pkg list": `clank pkg list [--dev]
+	"pkg list": `clank pkg list
 
-List every dependency the project resolves, direct and transitive,
-with version and source. Deps declared in clank.pkg but absent
-from the cache are flagged MISSING (fix with 'clank pkg install').
+List every package the project uses, direct and transitive, with its
+version, commit and source. Fails if clank.lock doesn't match clank.pkg.
 
 Flags:
-  --dev     Include dev-deps
+  --json    Structured output
+`,
+
+	"pkg versions": `clank pkg versions <user/repo | dependency name>
+
+List a GitHub repository's releases (tags like v1.2.3), newest first, and
+mark the one this project has locked.
+
+Flags:
   --json    Structured output
 `,
 
@@ -243,44 +287,48 @@ a '>= <version>' floor under the 'clank' field. On a dev build the
 field is omitted.
 `,
 
-	"pkg add": `clank pkg add <target> [--dev]
+	"pkg add": `clank pkg add <target> [--as <name>] [--dev] [--offline]
 
-Add a dependency. The target is one positional — no flags for name,
-version, path, or source. Clank infers everything from the target:
+Add a dependency, download it and everything it needs, and print how to
+import it and what it exports. Adding one that is already there changes
+its version.
 
-  clank pkg add github.com/user/repo          latest from default branch
-  clank pkg add github.com/user/repo@v1.2.3   pinned tag
-  clank pkg add user/repo                     bare slug form
-  clank pkg add https://github.com/user/repo  URL form
-  clank pkg add git@github.com:user/repo.git  SSH form
+  clank pkg add user/repo                     newest release
+  clank pkg add user/repo@1.2.0               1.2.0, or later 1.x if needed
+  clank pkg add user/repo@main                a branch, tag or full commit
+  clank pkg add https://github.com/user/repo  URL and SSH forms also work
   clank pkg add ./libs/util                   local path
 
-For github targets, the package is fetched immediately into
-~/.clank/cache/, its own clank.pkg is parsed, and its declared
-'name' becomes the dep key in your manifest. No --name required.
+A repository without releases is recorded at its default branch's newest
+commit. If anything fails, clank.pkg and clank.lock are left unchanged.
 
 Flags:
-  --dev     Add to [dev-deps] instead of [deps]
+  --as <name>   Import it as <name>, when two packages share a name
+  --dev         Add to [dev-deps]: only 'clank test' can use it
+  --offline     Never use the network (for local paths)
+  --json        Structured output
 `,
 
-	"pkg install": `clank pkg install [--dev]
+	"pkg install": `clank pkg install [--locked] [--offline]
 
-Post-clone installer. Reads clank.pkg, fetches any GitHub deps
-missing from the cache, resolves the full module graph, writes
-clank.lock, and runs package-level lint (duplicate-pub-name)
-against each resolved dep.
-
-This is the single command to run after cloning a project — it
-covers what used to be 'install', 'resolve', and 'verify'.
+Download every package the project needs, including [dev-deps], and check
+them against clank.lock. Run it after cloning a project, or after editing
+clank.pkg by hand. Versions that are already locked don't move; clank.lock
+changes only where clank.pkg asks for something else.
 
 Flags:
-  --dev     Include dev-deps
+  --locked    Fail instead of changing clank.lock (use this in CI)
+  --offline   Use only packages that are already downloaded
+  --json      Structured output
 `,
 
 	"pkg remove": `clank pkg remove <name> [--dev]
 
-Remove a dependency from clank.pkg by name. --dev removes from
-the [dev-deps] section instead of [deps].
+Remove a dependency by its import name, and drop packages that only it
+needed from clank.lock. --dev looks only in [dev-deps].
+
+Flags:
+  --json    Structured output
 `,
 
 	"skill": `clank skill [show|install] [--user]
@@ -408,7 +456,7 @@ func run() int {
 				return 1
 			}
 			continue
-		case "--rule", "--filter", "--name", "--entry", "--path", "--version", "--github":
+		case "--rule", "--filter", "--name", "--entry", "--path", "--version", "--github", "--as":
 			if i+1 < len(rawArgs) {
 				if rawArgs[i] == "--rule" {
 					ruleFlags = append(ruleFlags, rawArgs[i+1])
@@ -417,7 +465,7 @@ func run() int {
 			}
 		case "--pretty":
 			prettyMode = true
-		case "--dev", "--all", "--yes":
+		case "--dev", "--all", "--yes", "--locked", "--offline":
 			// boolean flags for pkg/test/doc — just consume
 		case "--help", "-h":
 			// Don't dispatch to top-level usage here — let it fall
@@ -608,7 +656,7 @@ func run() int {
 
 	switch command {
 	case "fmt":
-		return cmdFmt(program, string(source), file, jsonOut, checkMode, stdinMode)
+		return cmdFmt(string(source), file, jsonOut, checkMode, stdinMode)
 	case "lint":
 		return cmdLint(program, file, jsonOut, ruleFlags)
 	case "check":
@@ -619,6 +667,7 @@ func run() int {
 		if checkLinked.Error != nil {
 			return reportError(jsonOut, structuredError{
 				Stage:   "link",
+				Code:    pkg.ErrorCode(checkLinked.Error),
 				Message: withFloorHint(checkLinked.Error.Error(), baseDir),
 			})
 		}
@@ -629,6 +678,7 @@ func run() int {
 		if linked.Error != nil {
 			return reportError(jsonOut, structuredError{
 				Stage:   "link",
+				Code:    pkg.ErrorCode(linked.Error),
 				Message: withFloorHint(linked.Error.Error(), baseDir),
 			})
 		}
@@ -656,36 +706,9 @@ func run() int {
 			}
 			return 1
 		}
-		exitCode := cmdRun(linked.Program, programArgs, jsonOut)
-		if exitCode == 0 {
-			// Stamp the lockfile with the running binary's version so the
-			// project records which clank actually executed it. Scoped to
-			// projects (has a clank.pkg) — single-file scripts don't get
-			// a surprise lockfile dropped next to them.
-			if manifestPath := pkg.FindManifest(baseDir); manifestPath != "" {
-				_ = pkg.TouchLockfileVersion(filepath.Dir(manifestPath), Version)
-			}
-		}
-		return exitCode
+		return cmdRun(linked.Program, programArgs, jsonOut)
 	}
 	return 0
-}
-
-// resolvePackageFiles checks for a clank.pkg manifest and resolves the
-// package file map if one exists. The return value maps each dep package
-// name to the list of .clk files in its src/ tree — the loader loads all
-// of them and merges their pub symbols into a single flat namespace per
-// package. Returns nil if no manifest found.
-func resolvePackageFiles(baseDir string) map[string][]string {
-	manifestPath := pkg.FindManifest(baseDir)
-	if manifestPath == "" {
-		return nil
-	}
-	resolution, err := pkg.ResolvePackages(manifestPath, false)
-	if err != nil {
-		return nil
-	}
-	return resolution.PackageFiles
 }
 
 // makeEffectAliasResolver builds a ModuleEffectAliasResolver that parses
@@ -754,9 +777,11 @@ func desugarProgram(program *ast.Program) *ast.Program {
 }
 
 // runEnvelope is run's --json output: program stdout wrapped in the
-// uniform envelope so the command emits exactly one JSON document.
+// uniform envelope so the command emits exactly one JSON document. ExitCode
+// is set only when the program called proc.exit.
 type runEnvelope struct {
 	OK          bool              `json:"ok"`
+	ExitCode    *int              `json:"exit_code,omitempty"`
 	Stdout      []string          `json:"stdout"`
 	Diagnostics []structuredError `json:"diagnostics,omitempty"`
 }
@@ -770,12 +795,17 @@ func cmdRun(program *ast.Program, programArgs []string, jsonOut bool) int {
 		}
 		return 0 // no main function
 	}
-	result, stdout, err := vm.ExecuteArgs(mod, programArgs)
-	_ = result
+	_, stdout, err := vm.ExecuteArgs(mod, programArgs)
 	if stdout == nil {
 		stdout = []string{}
 	}
+	var exit *vm.ExitError
+	exited := errors.As(err, &exit)
 	if jsonOut {
+		if exited {
+			emitJSON(runEnvelope{OK: exit.Code == 0, ExitCode: &exit.Code, Stdout: stdout})
+			return exit.Code
+		}
 		if err != nil {
 			emitJSON(runEnvelope{OK: false, Stdout: stdout, Diagnostics: []structuredError{vmErrorToStructured(err)}})
 			return 1
@@ -785,6 +815,9 @@ func cmdRun(program *ast.Program, programArgs []string, jsonOut bool) int {
 	}
 	for _, line := range stdout {
 		fmt.Println(line)
+	}
+	if exited {
+		return exit.Code
 	}
 	if err != nil {
 		return reportVMError(jsonOut, err)
@@ -857,6 +890,9 @@ func defLike(line string) bool {
 	return i < len(line) && line[i] == ':'
 }
 
+// exprWrapper turns a bare expression into a program when put in front of it.
+const exprWrapper = "main : () -> <> auto = "
+
 func wrapExprSource(source string) string {
 	trimmed := strings.TrimSpace(source)
 	for _, line := range strings.Split(trimmed, "\n") {
@@ -879,7 +915,7 @@ func wrapExprSource(source string) string {
 		break
 	}
 	// Wrap the expression as the body of main. cmdEval will print the result.
-	return fmt.Sprintf("main : () -> <> auto = %s", trimmed)
+	return exprWrapper + trimmed
 }
 
 // withFloorHint appends a floor-mismatch note to a message if one applies
@@ -1022,7 +1058,7 @@ func reportVMError(jsonOut bool, err error) int {
 
 // fmtEnvelope is fmt's --json output. In --check mode ok mirrors the
 // exit code (false when the file would change); otherwise ok is false
-// only on a write error.
+// only when formatting or writing failed.
 type fmtEnvelope struct {
 	OK      bool   `json:"ok"`
 	Changed bool   `json:"changed"`
@@ -1032,8 +1068,16 @@ type fmtEnvelope struct {
 }
 
 // cmdFmt formats source code.
-func cmdFmt(program *ast.Program, source string, file string, jsonOut bool, checkMode bool, stdinMode bool) int {
-	formatted := formatter.Format(program, source)
+func cmdFmt(source string, file string, jsonOut bool, checkMode bool, stdinMode bool) int {
+	formatted, err := formatter.Format(source)
+	if err != nil {
+		if jsonOut {
+			emitJSON(fmtEnvelope{OK: false, File: file, Error: err.Error()})
+		} else {
+			fmt.Fprintf(os.Stderr, "error: %s: %v\n", file, err)
+		}
+		return 1
+	}
 	changed := formatted != source
 
 	if checkMode {
@@ -1191,8 +1235,7 @@ func collectClkFiles(targets []string) ([]string, error) {
 			}
 			files = append(files, found...)
 		} else {
-			abs, _ := filepath.Abs(t)
-			files = append(files, abs)
+			files = append(files, t)
 		}
 	}
 	return files, nil
@@ -1441,165 +1484,81 @@ func docError(jsonOut bool, err error) int {
 
 // ── Test subcommand ──
 
+// testEnvelope is test's --json output. Diagnostics holds errors that kept a
+// whole file from running: they fail the run just as a failing test does.
+type testEnvelope struct {
+	OK          bool                    `json:"ok"`
+	Summary     testrunner.Summary      `json:"summary"`
+	Tests       []testrunner.TestResult `json:"tests"`
+	Diagnostics []structuredError       `json:"diagnostics"`
+	Error       string                  `json:"error,omitempty"`
+}
+
 // cmdTest implements: clank test [files...] [--filter <str>] [--json]
 func cmdTest(args []string, jsonOut bool, rawArgs []string) int {
 	filterFlag := getFlagValue(rawArgs, "--filter")
 
-	// Determine test targets
-	targets := args
-	if len(targets) == 0 {
-		targets = []string{"test/"}
-	}
-
-	files, err := collectClkFiles(targets)
-	if err != nil || len(files) == 0 {
-		msg := "no test files found"
-		if len(args) == 0 {
-			msg = "no test files found (looked in test/)"
-		}
+	fail := func(msg string) int {
 		if jsonOut {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			enc.Encode(map[string]interface{}{"ok": false, "error": msg})
+			emitJSON(testEnvelope{Tests: []testrunner.TestResult{}, Diagnostics: []structuredError{}, Error: msg})
 		} else {
 			fmt.Fprintf(os.Stderr, "error: %s\n", msg)
 		}
 		return 1
 	}
 
-	var allResults []testrunner.TestResult
-	typeFailedFiles := 0
+	var files []string
+	var err error
+	if len(args) == 0 {
+		files, err = testrunner.DiscoverProjectTestFiles(".")
+	} else {
+		files, err = collectClkFiles(args)
+	}
+	if err != nil {
+		return fail(err.Error())
+	}
+	if len(files) == 0 {
+		if len(args) == 0 {
+			return fail("no test files found (looked in test/ and for tests in the project's other .clk files)")
+		}
+		return fail("no test files found")
+	}
 
+	results := []testrunner.TestResult{}
+	diagnostics := []structuredError{}
 	for _, file := range files {
-		program, err := parseFile(file)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: %s: %v\n", file, err)
-			continue
-		}
-
-		moduleName := testrunner.ExtractModule(*program)
-		if moduleName == "" {
-			moduleName = file
-		}
-
-		tests := testrunner.DiscoverTests(*program, moduleName)
-		if len(tests) == 0 {
-			continue
-		}
-
-		tests = testrunner.FilterTests(tests, filterFlag)
-		if len(tests) == 0 {
-			continue
-		}
-
-		// Link imports for this test file
-		absFile, _ := filepath.Abs(file)
-		fileDir := filepath.Dir(absFile)
-		linked := loader.LinkWithPackages(program, fileDir, resolvePackageFiles(fileDir))
-		if linked.Error != nil {
-			fmt.Fprintf(os.Stderr, "warning: %s: link error: %v\n", file, linked.Error)
-			continue
-		}
-
-		// Type-check before running — green tests on a file that doesn't
-		// compile would be a lie.
-		typeErrors := checker.TypeCheckWithResolvers(linked.Program, nil, makeEffectAliasResolver(fileDir))
-		hardErrors := false
-		for _, te := range typeErrors {
-			if !strings.HasPrefix(te.Code, "W") {
-				fmt.Fprintf(os.Stderr, "%s: %s\n", file, te.Error())
-				hardErrors = true
-			}
-		}
-		if hardErrors {
-			typeFailedFiles++
-			continue
-		}
-
-		// For each test, we compile and execute a program where the test body
-		// replaces main. All other top-levels (definitions, types, impls) are kept.
-		baseTops := linked.Program.TopLevels
-		evalFn := func(expr ast.Expr) error {
-			// Build a program with all definitions + a main that runs the test body
-			var testTops []ast.TopLevel
-			for _, tl := range baseTops {
-				switch tl.(type) {
-				case ast.TopTestDecl:
-					continue // skip all test declarations
-				case ast.TopDefinition:
-					d := tl.(ast.TopDefinition)
-					if d.Name == "main" {
-						continue // skip existing main
-					}
-					testTops = append(testTops, tl)
-				default:
-					testTops = append(testTops, tl)
-				}
-			}
-			// Add a synthetic main that executes the test expression
-			testTops = append(testTops, ast.TopDefinition{
-				Name: "main",
-				Sig:  ast.TypeSig{},
-				Body: expr,
-			})
-			testProgram := &ast.Program{TopLevels: testTops}
-			mod := compiler.CompileProgram(testProgram)
-			if mod.EntryWordID == nil {
-				return nil
-			}
-			_, _, err := vm.Execute(mod)
-			return err
-		}
-
-		result := testrunner.RunTests(tests, evalFn)
-		allResults = append(allResults, result.Tests...)
+		fileResults, fileDiags := runTestFile(file, filterFlag)
+		results = append(results, fileResults...)
+		diagnostics = append(diagnostics, fileDiags...)
 	}
 
-	totalPassed := 0
-	totalFailed := 0
-	for _, t := range allResults {
-		if t.Status == "pass" {
-			totalPassed++
-		} else {
-			totalFailed++
-		}
-	}
-
-	ok := totalFailed == 0 && typeFailedFiles == 0 && len(allResults) > 0
+	summary := testrunner.Summarize(results)
+	ok := summary.Failed == 0 && len(diagnostics) == 0 && summary.Total > 0
 
 	if jsonOut {
-		type summary struct {
-			Total  int `json:"total"`
-			Passed int `json:"passed"`
-			Failed int `json:"failed"`
+		env := testEnvelope{OK: ok, Summary: summary, Tests: results, Diagnostics: diagnostics}
+		if summary.Total == 0 && len(diagnostics) == 0 {
+			env.Error = "no tests matched"
 		}
-		type output struct {
-			OK      bool                    `json:"ok"`
-			Summary summary                 `json:"summary"`
-			Tests   []testrunner.TestResult `json:"tests"`
-		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if allResults == nil {
-			allResults = []testrunner.TestResult{}
-		}
-		enc.Encode(output{
-			OK:      ok,
-			Summary: summary{Total: len(allResults), Passed: totalPassed, Failed: totalFailed},
-			Tests:   allResults,
-		})
+		emitJSON(env)
 	} else {
-		for _, t := range allResults {
+		for _, t := range results {
 			if t.Status == "pass" {
 				fmt.Printf("  ok - %s > %s\n", t.Module, t.Name)
-			} else {
-				fmt.Printf("  FAIL - %s > %s\n", t.Module, t.Name)
-				if t.Failure != nil {
-					fmt.Printf("    %s\n", t.Failure.Message)
-				}
+				continue
+			}
+			fmt.Printf("  FAIL - %s > %s\n", t.Module, t.Name)
+			if t.Failure != nil {
+				fmt.Printf("    %s\n", t.Failure.Message)
 			}
 		}
-		fmt.Printf("\n%d tests: %d passed, %d failed\n", len(allResults), totalPassed, totalFailed)
+		for _, d := range diagnostics {
+			printStructuredError(d)
+		}
+		fmt.Printf("\n%d tests: %d passed, %d failed\n", summary.Total, summary.Passed, summary.Failed)
+		if len(diagnostics) > 0 {
+			fmt.Printf("some test files did not compile; their tests did not run\n")
+		}
 	}
 
 	if ok {
@@ -1608,470 +1567,109 @@ func cmdTest(args []string, jsonOut bool, rawArgs []string) int {
 	return 1
 }
 
-// ── Pkg subcommand ──
-
-// cmdPkg implements: clank pkg <init|add|install|update|list|remove>
-//
-// `resolve` and `verify` were folded into `install` — both used to produce
-// state that made deps importable, but the split confused first-time
-// users. `install` now does fetch + resolve + lockfile + lint in one
-// step, and `add` does the same when given a new target.
-func cmdPkg(args []string, jsonOut bool, rawArgs []string) int {
-	if len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "usage: clank pkg <init|add|install|update|list|remove>\nSee `clank pkg <subcommand> --help` for details.\n")
-		return 1
-	}
-
-	subCmd := args[0]
-	subArgs := args[1:]
-
-	switch subCmd {
-	case "init":
-		return cmdPkgInit(subArgs, jsonOut, rawArgs)
-	case "add":
-		return cmdPkgAdd(subArgs, jsonOut, rawArgs)
-	case "remove":
-		return cmdPkgRemove(subArgs, jsonOut, rawArgs)
-	case "install":
-		return cmdPkgInstall(jsonOut, rawArgs)
-	case "update":
-		return cmdPkgUpdate(subArgs, jsonOut, rawArgs)
-	case "list":
-		return cmdPkgList(jsonOut, rawArgs)
-	default:
-		fmt.Fprintf(os.Stderr, "unknown pkg subcommand: %s\nsee `clank pkg --help`\n", subCmd)
-		return 1
-	}
-}
-
-func cmdPkgInit(args []string, jsonOut bool, rawArgs []string) int {
-	// `clank pkg init <name>` — positional name, falling back to the
-	// directory's base name inside PkgInit when omitted.
-	var name string
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			name = a
-			break
+// runTestFile runs the tests in one file. Diagnostics are returned when the
+// file itself does not parse, link or type-check, in which case none of its
+// tests run. A type error inside one test body fails only that test.
+func runTestFile(file, filter string) ([]testrunner.TestResult, []structuredError) {
+	parsed, se := parseSourceFile(file)
+	if se != nil {
+		if se.File == "" {
+			se.File = filepath.ToSlash(file)
 		}
+		return nil, []structuredError{*se}
 	}
-	entry := getFlagValue(rawArgs, "--entry")
+	program := desugarProgram(parsed)
 
-	result := pkg.PkgInit(pkg.PkgInitOptions{
-		Name:  name,
-		Entry: entry,
-		Dir:   ".",
-	})
+	moduleName := testrunner.ExtractModule(*program)
+	if moduleName == "" {
+		moduleName = file
+	}
+	tests := testrunner.FilterTests(testrunner.DiscoverTests(*program, moduleName), filter)
+	if len(tests) == 0 {
+		return nil, nil
+	}
 
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":            result.Ok,
-			"package":       result.Package,
-			"created_files": result.CreatedFiles,
-			"error":         result.Error,
-		})
-	} else {
-		if result.Ok {
-			fmt.Printf("Initialized package '%s'\n", result.Package)
-			for _, f := range result.CreatedFiles {
-				fmt.Printf("  created %s\n", f)
+	absFile, _ := filepath.Abs(file)
+	fileDir := filepath.Dir(absFile)
+	linked := loader.LinkWithPackages(program, fileDir, resolveTestPackages(fileDir))
+	if linked.Error != nil {
+		return nil, []structuredError{{
+			Stage:   "link",
+			Code:    pkg.ErrorCode(linked.Error),
+			Message: withFloorHint(linked.Error.Error(), fileDir),
+			File:    filepath.ToSlash(file),
+		}}
+	}
+
+	// Linking binds references to imported functions, so run the linked test
+	// bodies, not the ones parsed above.
+	tests = testrunner.FilterTests(testrunner.DiscoverTests(*linked.Program, moduleName), filter)
+
+	resolver := makeEffectAliasResolver(fileDir)
+	typeErrors := checker.TypeCheckWithResolvers(linked.Program, nil, resolver)
+	if hard := typeErrorsToStructured(typeErrors, false); len(hard) > 0 {
+		return nil, hard
+	}
+
+	// Each test runs as the main of a program holding every other
+	// declaration. Its body is checked there too: like a bare eval
+	// expression it has no signature, so any effect is allowed.
+	evalFn := func(expr ast.Expr) error {
+		var tops []ast.TopLevel
+		for _, tl := range linked.Program.TopLevels {
+			switch d := tl.(type) {
+			case ast.TopTestDecl:
+				continue
+			case ast.TopDefinition:
+				if d.Name == "main" {
+					continue
+				}
 			}
-		} else {
-			fmt.Fprintf(os.Stderr, "Error: %s\n", result.Error)
-			return 1
+			tops = append(tops, tl)
 		}
-	}
-	return 0
-}
-
-// cmdPkgAdd implements: clank pkg add <target> [--dev]
-//
-// The target is one positional: a github slug (user/repo), a GitHub
-// URL (https/ssh), or a local path (./libs/util). Github targets are
-// fetched eagerly, cached, and the dep is keyed by its own manifest's
-// declared name — no --name flag needed.
-func cmdPkgAdd(args []string, jsonOut bool, rawArgs []string) int {
-	// Drop flags from positional args (main's flag loop already consumed
-	// known flags but leaves them in args).
-	var positional []string
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		positional = append(positional, a)
-	}
-	if len(positional) == 0 {
-		msg := "usage: clank pkg add <target>\n  target: github.com/user/repo, user/repo, git@github.com:user/repo, or ./path"
-		if jsonOut {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			enc.Encode(map[string]interface{}{"ok": false, "error": msg})
-		} else {
-			fmt.Fprintf(os.Stderr, "%s\n", msg)
-		}
-		return 1
-	}
-
-	target := positional[0]
-	result := pkg.PkgAddFromTarget(target, hasFlag(rawArgs, "--dev"), ".")
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":         result.Ok,
-			"name":       result.Name,
-			"section":    result.Section,
-			"constraint": result.Constraint,
-			"path":       result.Path,
-			"github":     result.GitHub,
-			"updated":    result.Updated,
-			"error":      result.Error,
+		tops = append(tops, ast.TopDefinition{
+			Name: "main",
+			Sig:  ast.TypeSig{ReturnType: ast.TypeName{Name: "auto"}},
+			Body: expr,
 		})
-		if !result.Ok {
-			return 1
-		}
-		return 0
-	}
+		testProgram := &ast.Program{TopLevels: tops}
 
-	if !result.Ok {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", result.Error)
-		return 1
-	}
-	var desc string
-	switch {
-	case result.GitHub != "" && result.Constraint != "*":
-		desc = fmt.Sprintf(`{ github = "%s", version = "%s" }`, result.GitHub, result.Constraint)
-	case result.GitHub != "":
-		desc = fmt.Sprintf(`{ github = "%s" }`, result.GitHub)
-	case result.Path != "":
-		desc = fmt.Sprintf(`{ path = "%s" }`, result.Path)
-	default:
-		desc = fmt.Sprintf(`"%s"`, result.Constraint)
-	}
-	verb := "Added"
-	if result.Updated {
-		verb = "Updated"
-	}
-	fmt.Printf("%s %s = %s in [%s]\n", verb, result.Name, desc, result.Section)
-	return 0
-}
-
-// cmdPkgRemove implements: clank pkg remove <name> [--dev]
-func cmdPkgRemove(args []string, jsonOut bool, rawArgs []string) int {
-	var positional []string
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		positional = append(positional, a)
-	}
-	if len(positional) == 0 {
-		msg := "usage: clank pkg remove <name>"
-		if jsonOut {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			enc.Encode(map[string]interface{}{"ok": false, "error": msg})
-		} else {
-			fmt.Fprintf(os.Stderr, "%s\n", msg)
-		}
-		return 1
-	}
-
-	result := pkg.PkgRemove(pkg.PkgRemoveOptions{
-		Name: positional[0],
-		Dev:  hasFlag(rawArgs, "--dev"),
-		Dir:  ".",
-	})
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":      result.Ok,
-			"name":    result.Name,
-			"section": result.Section,
-			"error":   result.Error,
-		})
-	} else {
-		if result.Ok {
-			fmt.Printf("Removed %s from [%s]\n", result.Name, result.Section)
-		} else {
-			fmt.Fprintf(os.Stderr, "Error: %s\n", result.Error)
-			return 1
-		}
-	}
-	return 0
-}
-
-// cmdPkgInstall implements the collapsed post-clone install flow.
-// One command: fetch missing GitHub deps, resolve the full module graph,
-// rewrite the lockfile, and run package-level lint (duplicate-pub-name)
-// against each resolved dep. This replaces what used to be three
-// separate commands (install/resolve/verify) with overlapping
-// responsibilities.
-func cmdPkgInstall(jsonOut bool, rawArgs []string) int {
-	// Step 1: fetch any missing GitHub deps into the global cache.
-	installResult := pkg.PkgInstall(pkg.PkgInstallOptions{
-		Dev: hasFlag(rawArgs, "--dev"),
-		Dir: ".",
-	})
-	if !installResult.Ok {
-		return pkgInstallError(jsonOut, installResult.Error)
-	}
-
-	// Step 2: resolve the module graph. This picks up everything in
-	// ~/.clank/cache/ that matches the manifest.
-	manifestPath := pkg.FindManifest(".")
-	if manifestPath == "" {
-		return pkgInstallError(jsonOut, "No clank.pkg found in current directory or any parent")
-	}
-	resolution, err := pkg.ResolvePackages(manifestPath, hasFlag(rawArgs, "--dev"))
-	if err != nil {
-		return pkgInstallError(jsonOut, err.Error())
-	}
-
-	// Step 3: write the lockfile.
-	if _, err := pkg.WriteLockfile(manifestPath, hasFlag(rawArgs, "--dev")); err != nil {
-		return pkgInstallError(jsonOut, "writing lockfile: "+err.Error())
-	}
-
-	// Step 4: run the package-level linter across each resolved dep.
-	// Duplicate-pub-name collisions within a single dep turn into
-	// install-time errors so consumers never hit them at use site.
-	var lintIssues []string
-	for _, dep := range resolution.Packages {
-		diags := linter.LintPackage(dep.Files)
-		for _, d := range diags {
-			lintIssues = append(lintIssues, fmt.Sprintf("[%s] %s: %s", dep.Name, d.Code, d.Message))
-		}
-	}
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		installed := make([]map[string]interface{}, len(installResult.Installed))
-		for i, p := range installResult.Installed {
-			installed[i] = map[string]interface{}{
-				"name":    p.Name,
-				"version": p.Version,
-				"github":  p.GitHub,
-				"path":    p.Path,
+		_, bodyErrors := checker.InferDefinition(testProgram, nil, resolver, "main")
+		for _, te := range bodyErrors {
+			if !strings.HasPrefix(te.Code, "W") {
+				return &te
 			}
 		}
-		resolved := make([]map[string]interface{}, len(resolution.Packages))
-		for i, p := range resolution.Packages {
-			resolved[i] = map[string]interface{}{
-				"name":    p.Name,
-				"version": p.Manifest.Version,
-				"path":    p.Path,
-				"files":   p.Files,
+
+		result, _, err := vm.Execute(compiler.CompileProgram(testProgram))
+		if err != nil {
+			return testFailure(err)
+		}
+		if result != nil && result.Tag == vm.TagBOOL && !result.BoolVal {
+			return errors.New("test body is false")
+		}
+		return nil
+	}
+	return testrunner.RunTests(tests, evalFn).Tests, nil
+}
+
+// testFailure turns a VM error into a test failure, keeping both sides of a
+// failed assert-eq.
+func testFailure(err error) error {
+	var trap *vm.VMTrap
+	if errors.As(err, &trap) {
+		f := &testrunner.Failure{Message: trap.Error(), Expected: trap.Expected, Actual: trap.Actual}
+		if trap.Loc.Line > 0 {
+			if trap.Word == "main" { // the synthetic main around the test body
+				f.Message = fmt.Sprintf("%s: %s (at %s)", trap.Code, trap.Message, trap.Loc)
 			}
+			f.Location = &testrunner.Location{File: trap.Loc.File, Line: trap.Loc.Line, Col: trap.Loc.Col}
 		}
-		enc.Encode(map[string]interface{}{
-			"ok":          true,
-			"installed":   installed,
-			"resolved":    resolved,
-			"lint_issues": lintIssues,
-		})
-		if len(lintIssues) > 0 {
-			return 1
-		}
-		return 0
+		return f
 	}
-
-	if len(installResult.Installed) == 0 && len(resolution.Packages) == 0 {
-		fmt.Println("No dependencies to install.")
-	} else {
-		for _, p := range installResult.Installed {
-			fmt.Printf("Installed %s@%s from %s\n", p.Name, p.Version, p.GitHub)
-		}
-		fmt.Printf("Resolved %d package(s), wrote clank.lock.\n", len(resolution.Packages))
+	var exit *vm.ExitError
+	if errors.As(err, &exit) {
+		return fmt.Errorf("test called proc.exit(%d)", exit.Code)
 	}
-	if len(lintIssues) > 0 {
-		fmt.Fprintf(os.Stderr, "\nPackage lint issues found:\n")
-		for _, issue := range lintIssues {
-			fmt.Fprintf(os.Stderr, "  %s\n", issue)
-		}
-		return 1
-	}
-	return 0
-}
-
-// cmdPkgUpdate implements: clank pkg update [<name>] [--dev]
-//
-// Re-fetches unpinned GitHub deps from their default branch, refreshes
-// the cache and lockfile, and reports what moved. Pinned deps are left
-// alone — change a pin with `clank pkg add user/repo@<ref>`.
-func cmdPkgUpdate(args []string, jsonOut bool, rawArgs []string) int {
-	var name string
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			name = a
-			break
-		}
-	}
-
-	result := pkg.PkgUpdate(pkg.PkgUpdateOptions{
-		Name: name,
-		Dev:  hasFlag(rawArgs, "--dev"),
-		Dir:  ".",
-	})
-
-	if jsonOut {
-		updated := make([]map[string]interface{}, len(result.Updated))
-		for i, u := range result.Updated {
-			updated[i] = map[string]interface{}{
-				"name":        u.Name,
-				"github":      u.GitHub,
-				"old_version": u.OldVersion,
-				"new_version": u.NewVersion,
-				"changed":     u.Changed,
-			}
-		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":      result.Ok,
-			"updated": updated,
-			"skipped": result.Skipped,
-			"error":   result.Error,
-		})
-		if !result.Ok {
-			return 1
-		}
-		return 0
-	}
-
-	if !result.Ok {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", result.Error)
-		return 1
-	}
-	if len(result.Updated) == 0 && len(result.Skipped) == 0 {
-		fmt.Println("No GitHub dependencies to update.")
-		return 0
-	}
-	for _, u := range result.Updated {
-		switch {
-		case u.Changed && u.OldVersion != "":
-			fmt.Printf("Updated %s: %s -> %s\n", u.Name, u.OldVersion, u.NewVersion)
-		case u.Changed:
-			fmt.Printf("Updated %s to %s\n", u.Name, u.NewVersion)
-		default:
-			fmt.Printf("Refreshed %s (still %s)\n", u.Name, u.NewVersion)
-		}
-	}
-	for _, s := range result.Skipped {
-		fmt.Printf("Skipped %s (pinned — use `clank pkg add <repo>@<ref>` to change the pin)\n", s)
-	}
-	return 0
-}
-
-// cmdPkgList implements: clank pkg list [--dev]
-//
-// Shows every dependency the project resolves to, direct and transitive,
-// with versions and where they came from.
-func cmdPkgList(jsonOut bool, rawArgs []string) int {
-	manifestPath := pkg.FindManifest(".")
-	if manifestPath == "" {
-		return pkgInstallError(jsonOut, "No clank.pkg found in current directory or any parent")
-	}
-	manifest, err := pkg.LoadManifest(manifestPath)
-	if err != nil {
-		return pkgInstallError(jsonOut, err.Error())
-	}
-	includeDev := hasFlag(rawArgs, "--dev")
-	resolution, err := pkg.ResolvePackages(manifestPath, includeDev)
-	if err != nil {
-		return pkgInstallError(jsonOut, err.Error())
-	}
-
-	direct := make(map[string]pkg.Dependency)
-	for k, v := range manifest.Deps {
-		direct[k] = v
-	}
-	if includeDev {
-		for k, v := range manifest.DevDeps {
-			direct[k] = v
-		}
-	}
-	resolvedNames := make(map[string]bool)
-
-	type row struct {
-		Name       string `json:"name"`
-		Version    string `json:"version"`
-		Source     string `json:"source"`
-		Direct     bool   `json:"direct"`
-		Constraint string `json:"constraint,omitempty"`
-		Path       string `json:"path"`
-	}
-	var rows []row
-	for _, p := range resolution.Packages {
-		resolvedNames[p.Name] = true
-		src := p.Origin
-		if src == "" {
-			src = "path"
-		}
-		constraint := ""
-		d, isDirect := direct[p.Name]
-		if isDirect {
-			constraint = d.Constraint
-		}
-		rows = append(rows, row{
-			Name:       p.Name,
-			Version:    p.Manifest.Version,
-			Source:     src,
-			Direct:     isDirect,
-			Constraint: constraint,
-			Path:       p.Path,
-		})
-	}
-
-	// Deps declared in the manifest but not resolvable right now.
-	var missing []string
-	for name := range direct {
-		if !resolvedNames[name] {
-			missing = append(missing, name)
-		}
-	}
-	sort.Strings(missing)
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":       true,
-			"packages": rows,
-			"missing":  missing,
-		})
-		return 0
-	}
-
-	if len(rows) == 0 && len(missing) == 0 {
-		fmt.Println("No dependencies.")
-		return 0
-	}
-	for _, r := range rows {
-		kind := "direct"
-		if !r.Direct {
-			kind = "transitive"
-		}
-		fmt.Printf("%s@%s  %s  (%s)\n", r.Name, r.Version, r.Source, kind)
-	}
-	for _, name := range missing {
-		fmt.Printf("%s  MISSING — run `clank pkg install`\n", name)
-	}
-	return 0
-}
-
-func pkgInstallError(jsonOut bool, msg string) int {
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{"ok": false, "error": msg})
-	} else {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
-	}
-	return 1
+	return err
 }

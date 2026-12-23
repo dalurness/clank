@@ -20,7 +20,7 @@ func TestAbandonedIteratorFinalizerReleasesResource(t *testing.T) {
 	// reachable through this frame.
 	func() {
 		_ = vm.newIterWithCleanup(
-			func() *Value { return nil },
+			func(vm *VM) *Value { return nil },
 			func() { released.Store(true) },
 		)
 	}()
@@ -41,7 +41,7 @@ func TestReleaseResourcesIdempotentWithFinalizer(t *testing.T) {
 	vm := New(&compiler.BytecodeModule{})
 	var count atomic.Int32
 	v := vm.newIterWithCleanup(
-		func() *Value { return nil },
+		func(vm *VM) *Value { return nil },
 		func() { count.Add(1) },
 	)
 	v.Heap.Iter.ReleaseResources()

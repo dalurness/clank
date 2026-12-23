@@ -162,6 +162,8 @@ bytecode_section:
 | `PUSH_STR` | 0x16 | u16:idx | ( -- Str) | Push string from string table |
 | `PUSH_BYTE` | 0x17 | u8:val | ( -- Byte) | Push byte literal |
 | `PUSH_RAT` | 0x18 | u32:idx | ( -- Rat) | Push rational from constant pool |
+| `PUSH_INT64` | 0x19 | i64:val | ( -- Int) | Push any other int |
+| `PUSH_STR32` | 0x1A | u32:idx | ( -- Str) | Push string whose index exceeds u16 |
 
 ### 4.3 Arithmetic
 
@@ -201,9 +203,10 @@ Division of two Ints produces a Rat.
 
 | Opcode | Hex  | Operand | Stack Effect | Description |
 |--------|------|---------|--------------|-------------|
-| `JMP`    | 0x38 | u16:offset | ( -- ) | Unconditional jump (relative, signed) |
-| `JMP_IF` | 0x39 | u16:offset | (Bool -- ) | Jump if true |
-| `JMP_UNLESS` | 0x3A | u16:offset | (Bool -- ) | Jump if false |
+| `MATCH_FAIL` | 0x37 | — | (a -- ) | No arm of a match matched `a`: trap E023 |
+| `JMP`    | 0x38 | u32:offset | ( -- ) | Unconditional jump (relative, forward) |
+| `JMP_IF` | 0x39 | u32:offset | (Bool -- ) | Jump if true |
+| `JMP_UNLESS` | 0x3A | u32:offset | (Bool -- ) | Jump if false |
 | `CALL`   | 0x3B | u16:word_id | ( -- ) | Call word by dictionary ID |
 | `CALL_DYN` | 0x3C | — | (Quote -- ) | Call quotation from stack |
 | `RET`    | 0x3D | — | ( -- ) | Return from word |
@@ -274,6 +277,8 @@ onto the stack, then jumps.
 |--------|------|---------|--------------|-------------|
 | `LOCAL_GET` | 0x48 | u8:idx | ( -- v) | Push local variable onto stack |
 | `LOCAL_SET` | 0x49 | u8:idx | (v -- ) | Pop stack into local variable |
+| `LOCAL_GET16` | 0x4A | u16:idx | ( -- v) | `LOCAL_GET` for slots above 255 |
+| `LOCAL_SET16` | 0x4B | u16:idx | (v -- ) | `LOCAL_SET` for slots above 255 |
 
 Locals are stored in the call frame. The `let x = expr in body` construct
 compiles to:
@@ -284,13 +289,15 @@ LOCAL_SET 0         # store in local slot 0
 <body bytecode>     # LOCAL_GET 0 wherever x appears
 ```
 
-Maximum 256 locals per frame (u8 index).
+Maximum 65,536 locals per frame. The compiler never truncates an operand: a
+program that exceeds a limit of the format is refused with E024.
 
 ### 4.9 Heap / Compound Values
 
 | Opcode | Hex  | Operand | Stack Effect | Description |
 |--------|------|---------|--------------|-------------|
 | `LIST_NEW` | 0x50 | u8:count | (v1..vN -- [v1..vN]) | Create list from top N values |
+| `LIST_NEW32` | 0x6B | u32:count | (v1..vN -- [v1..vN]) | `LIST_NEW` for more than 255 values |
 | `LIST_LEN` | 0x51 | — | ([a] -- [a] Int) | Push list length (non-destructive) |
 | `LIST_HEAD` | 0x52 | — | ([a] -- a) | Pop list, push first element |
 | `LIST_TAIL` | 0x53 | — | ([a] -- [a]) | Pop list, push tail |
@@ -324,72 +331,33 @@ performed, the VM searches the handler stack for a matching handler.
 
 | Opcode | Hex  | Operand | Stack Effect | Description |
 |--------|------|---------|--------------|-------------|
-| `HANDLE_PUSH` | 0x70 | u16:effect_id, u16:handler_offset | ( -- ) | Install handler frame |
-| `HANDLE_POP` | 0x71 | — | ( -- ) | Remove topmost handler frame |
+| `HANDLE` | 0x70 | u8:tail, u8:arms, then per arm u16:operation_name, u8:parameters | (arms.. return body -- result) | Run body under handlers |
+| `HANDLE_END` | 0x71 | — | (value -- result) | Body finished: remove its handlers, call the return arm |
 | `EFFECT_PERFORM` | 0x72 | u16:effect_id, u8:op_idx | (args.. -- results..) | Perform effect operation |
-| `RESUME` | 0x73 | — | (value -- ) | Resume captured continuation |
-| `RESUME_DISCARD` | 0x74 | — | ( -- ) | Discard continuation (abort) |
 
-#### Handler Frame Structure
+The arms, the return arm and the body are compiled as closures. `HANDLE`
+pushes a call frame for the handler, then one handler frame per arm with the
+effect's id, the arm's closure and the depths of the data, call and handler
+stacks, and calls the body. In tail position the handler's call frame takes the
+place of the current one.
 
-```
-handler_frame:
-  effect_id     u16    — which effect this handles
-  return_clause u16    — bytecode offset for return clause
-  op_clauses    array  — (op_idx → bytecode_offset) for each operation
-  saved_stack   ptr    — stack pointer at handler installation
-  continuation  ptr    — saved return address (for resume)
-```
+When `EFFECT_PERFORM(eid)` executes:
 
-#### Effect Dispatch Semantics
+1. Find the nearest handler frame for `eid`; **trap** if there is none.
+2. Move everything above the handler's depths (values, call frames and
+   handlers, the handler's own included) into a continuation value.
+3. Call the arm with the operation's argument and the continuation. Its
+   result is the result of the `handle` expression.
 
-When `EFFECT_PERFORM(eid, op)` executes:
+A continuation is a function of one argument. Calling it copies the saved
+stacks on top of the current ones, with the argument as the result of the
+effect operation; when the body ends, its result goes through the return arm
+to the caller of the continuation. Copying is what lets it be called more
+than once. An arm that never calls it aborts the computation.
 
-1. Walk the handler stack from top to bottom
-2. Find the first frame where `effect_id == eid`
-3. If not found: **trap** (unhandled effect)
-4. Capture the continuation: save the current data stack (above the
-   handler's `saved_stack`) and the return stack frames above the handler
-5. Push the continuation as a value (for `resume` parameter)
-6. Push the operation's arguments
-7. Jump to `op_clauses[op]` in the handler
-
-When `RESUME` executes:
-
-1. Pop the continuation value and the resume argument
-2. Restore the saved stack and return frames
-3. Push the resume argument as the "return value" of the effect operation
-4. Continue execution from where the effect was performed
-
-When `RESUME_DISCARD` executes:
-
-1. Pop and discard the continuation
-2. Continue in the handler (used for abort/fail semantics)
-
-#### Example: `handle (div n d) { return x -> some x, raise _ resume _ -> none }`
-
-```
-# Install handler for exn effect
-HANDLE_PUSH exn_id, handler_code
-# Execute body
-LOCAL_GET 0           # n
-LOCAL_GET 1           # d
-CALL div_word_id
-# Return clause (reached if body completes normally)
-HANDLE_POP
-CALL some_word_id     # wrap in Some
-JMP end
-
-handler_code:
-# op clause for raise (op_idx=0)
-.op_raise:
-  DROP                # discard error value (_)
-  DROP                # discard continuation (_)
-  CALL none_word_id   # push None
-  # falls through to end
-
-end:
-```
+`for` loops, `map`, `filter`, `fold` and `flat-map` keep their progress in a
+call frame, so a continuation can include them. Other library functions run
+callbacks in a nested VM loop that can't be saved: resuming there is E026.
 
 ### 4.12 Module Loading
 
@@ -540,26 +508,10 @@ Async iterator protocol with dedicated opcodes for hot-path performance
 
 #### `for` Loop Compilation
 
-```
-for x in expr { body }
-```
-
-compiles to:
-
-```
-<eval expr>                     # push Iterator
-HANDLE_PUSH exn_id, iter_done   # install IterDone handler
-loop_top:
-  ITER_NEXT                     # (Iter -- Iter value)
-  LOCAL_SET x_idx
-  <body>
-  JMP loop_top
-iter_done:                      # handler clause for IterDone
-  DROP                          # discard exception value
-  DROP                          # discard continuation
-  HANDLE_POP
-  ITER_CLOSE                    # cleanup
-```
+`for` compiles its body to a closure and calls the VM's own loop word, which
+`map`, `filter`, `fold` and `flat-map` share. The loop keeps its progress in a
+call frame rather than in a nested VM loop, so an effect performed in the body
+can be resumed (§4.11).
 
 ### 4.21 STM Control (TASK-088)
 
@@ -645,6 +597,10 @@ Every trap emits a JSON diagnostic:
 | E020 | STM_CONFLICT | Transaction validation failed (internal; triggers automatic retry) | TASK-088 |
 | E021 | ITER_DONE | Iterator exhausted (normal termination signal) | TASK-088 |
 | E022 | ITER_CLOSED | Operation on already-closed iterator | TASK-088 |
+| E023 | MATCH_FAIL | No arm of a match matched the value | — |
+| E024 | PROGRAM_LIMIT | Program exceeds a limit of the bytecode format; reported before it runs | — |
+| E025 | ASSERT_FAILED | `assert` or `assert-eq` failed; never delivered to handlers | — |
+| E026 | RESUME_IN_BUILTIN | `resume` into a callback of a library function, which stopped when the effect was performed | — |
 
 ---
 
@@ -867,26 +823,11 @@ Bytecode (word ID 259):
 0000  LOCAL_SET 1              # b → local 1
 0002  LOCAL_SET 0              # a → local 0
 
-# Install handler
-0004  HANDLE_PUSH exn_id, handler_at_0014
-
-# Body: div(a, b)
-0007  LOCAL_GET 0
-0009  LOCAL_GET 1
-000B  CALL <div_id>
-
-# Return clause: some(result)
-000D  HANDLE_POP
-000E  UNION_NEW 0, 1          # Some(result)
-0010  RET
-
-# Handler clauses
-handler_at_0014:
-# raise handler: (error_val, continuation)
-0014  DROP                    # discard continuation
-0015  DROP                    # discard error value (_)
-0016  UNION_NEW 1, 0          # None
-0019  RET
+CLOSURE raise_arm, 0
+CLOSURE return_arm, 0
+CLOSURE body, 2               # captures a and b
+HANDLE [raise: 1 parameter]
+RET
 ```
 
 ### 7.5 Closure Example
@@ -925,16 +866,16 @@ adder_body:
 | Range | Category | Count | Source |
 |-------|----------|-------|--------|
 | 0x00–0x07 | Stack manipulation | 8 | TASK-009 |
-| 0x10–0x18 | Constants/literals | 9 | TASK-009 |
+| 0x10–0x1A | Constants/literals | 11 | TASK-009 |
 | 0x20–0x25 | Arithmetic | 6 | TASK-009 |
 | 0x28–0x2D | Comparison | 6 | TASK-009 |
 | 0x30–0x32 | Logic | 3 | TASK-009 |
-| 0x38–0x3F | Control flow | 8 | TASK-009 |
+| 0x37–0x3F | Control flow | 9 | TASK-009 |
 | 0x40–0x41 | Quotations/closures | 2 | TASK-009 |
 | 0x48–0x49 | Local variables | 2 | TASK-009 |
 | 0x50–0x60 | Heap/compound values | 15 | TASK-009 |
 | 0x62–0x67 | Strings | 6 | TASK-009 |
-| 0x70–0x74 | Effect dispatch | 5 | TASK-009 |
+| 0x70–0x72 | Effect dispatch | 3 | TASK-009 |
 | 0x80–0x82 | Module loading | 3 | TASK-009 |
 | 0x88–0x8C | Type/runtime checks | 5 | TASK-009 |
 | 0x90–0x95 | I/O primitives | 6 | TASK-009 |
@@ -976,6 +917,8 @@ Authoritative per-opcode registry. All hex assignments are final.
 | 0x16 | PUSH_STR | u16:idx | 4.2 |
 | 0x17 | PUSH_BYTE | u8:val | 4.2 |
 | 0x18 | PUSH_RAT | u32:idx | 4.2 |
+| 0x19 | PUSH_INT64 | i64:val | 4.2 |
+| 0x1A | PUSH_STR32 | u32:idx | 4.2 |
 | 0x20 | ADD | — | 4.3 |
 | 0x21 | SUB | — | 4.3 |
 | 0x22 | MUL | — | 4.3 |
@@ -991,9 +934,10 @@ Authoritative per-opcode registry. All hex assignments are final.
 | 0x30 | AND | — | 4.5 |
 | 0x31 | OR | — | 4.5 |
 | 0x32 | NOT | — | 4.5 |
-| 0x38 | JMP | u16:offset | 4.6 |
-| 0x39 | JMP_IF | u16:offset | 4.6 |
-| 0x3A | JMP_UNLESS | u16:offset | 4.6 |
+| 0x37 | MATCH_FAIL | — | 4.6 |
+| 0x38 | JMP | u32:offset | 4.6 |
+| 0x39 | JMP_IF | u32:offset | 4.6 |
+| 0x3A | JMP_UNLESS | u32:offset | 4.6 |
 | 0x3B | CALL | u16:word_id | 4.6 |
 | 0x3C | CALL_DYN | — | 4.6 |
 | 0x3D | RET | — | 4.6 |
@@ -1003,7 +947,10 @@ Authoritative per-opcode registry. All hex assignments are final.
 | 0x41 | CLOSURE | u16:code_offset, u8:capture_count | 4.7 |
 | 0x48 | LOCAL_GET | u8:idx | 4.8 |
 | 0x49 | LOCAL_SET | u8:idx | 4.8 |
+| 0x4A | LOCAL_GET16 | u16:idx | 4.8 |
+| 0x4B | LOCAL_SET16 | u16:idx | 4.8 |
 | 0x50 | LIST_NEW | u8:count | 4.9 |
+| 0x6B | LIST_NEW32 | u32:count | 4.9 |
 | 0x51 | LIST_LEN | — | 4.9 |
 | 0x52 | LIST_HEAD | — | 4.9 |
 | 0x53 | LIST_TAIL | — | 4.9 |
@@ -1024,11 +971,9 @@ Authoritative per-opcode registry. All hex assignments are final.
 | 0x65 | STR_JOIN | — | 4.10 |
 | 0x66 | STR_TRIM | — | 4.10 |
 | 0x67 | TO_STR | — | 4.10 |
-| 0x70 | HANDLE_PUSH | u16:effect_id, u16:handler_offset | 4.11 |
-| 0x71 | HANDLE_POP | — | 4.11 |
+| 0x70 | HANDLE | u8:tail, u8:arms, then per arm u16:operation_name, u8:parameters | 4.11 |
+| 0x71 | HANDLE_END | — | 4.11 |
 | 0x72 | EFFECT_PERFORM | u16:effect_id, u8:op_idx | 4.11 |
-| 0x73 | RESUME | — | 4.11 |
-| 0x74 | RESUME_DISCARD | — | 4.11 |
 | 0x80 | MOD_LOAD | u16:mod_name_idx | 4.12 |
 | 0x81 | MOD_CALL | u16:mod_id, u16:word_id | 4.12 |
 | 0x82 | MOD_IMPORT | u16:mod_id, u16:word_id, u16:local_id | 4.12 |
@@ -1082,8 +1027,8 @@ Authoritative per-opcode registry. All hex assignments are final.
 | 0xF1 | TRAP | u16:err_code | 4.15 |
 | 0xF2 | DEBUG | — | 4.15 |
 
-**Free ranges:** 0x08–0x0F, 0x19–0x1F, 0x26–0x27, 0x2E–0x2F, 0x33–0x37,
-0x42–0x47, 0x4A–0x4F, 0x57, 0x5D, 0x61, 0x68–0x6F, 0x75–0x7F, 0x83–0x87,
+**Free ranges:** 0x08–0x0F, 0x1B–0x1F, 0x26–0x27, 0x2E–0x2F, 0x33–0x36,
+0x42–0x47, 0x4C–0x4F, 0x57, 0x5D, 0x61, 0x6C–0x6F, 0x75–0x7F, 0x83–0x87,
 0x8D–0x8F, 0x96–0x9F, 0xB6–0xB7, 0xBF, 0xC3, 0xC7–0xEF, 0xF3–0xFF.
 
 ---

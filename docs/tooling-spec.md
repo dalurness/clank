@@ -139,7 +139,8 @@ When `ok` is `false`, `data` is `null` and `diagnostics` contains at least one e
 > severity/related/fix schema above is aspirational. Command shapes:
 > `check` → `{ "ok", "diagnostics" }`; `run` → `{ "ok", "stdout": [lines],
 > "diagnostics" }` (program output is wrapped so the command still emits one
-> JSON document); `eval` → the full data envelope (§7.1); errors from any
+> JSON document; `"exit_code"` is added when the program called `proc.exit`);
+> `test` → `{ "ok", "summary", "tests", "diagnostics" }` (§8.2); `eval` → the full data envelope (§7.1); errors from any
 > command → `{ "ok": false, "diagnostics": [...] }`. Exceptions: `spec` and
 > `skill` print documents as-is, and `update` is interactive.
 
@@ -357,50 +358,67 @@ The `smt_query`, `smt_result`, and `smt_model` fields are refinement-specific ex
 
 ```bash
 clank pkg init [<name>]           # create clank.pkg in current dir
-clank pkg add <target>            # add a dep — github URL, slug, or ./path
-clank pkg install                 # post-clone: fetch + resolve + lockfile + lint
-clank pkg update [<name>]         # refresh unpinned github deps to latest
-clank pkg list                    # list resolved deps (direct + transitive)
+clank pkg add <target>            # add a dep, or change its version
+clank pkg install                 # download everything, bring clank.lock up to date
+clank pkg update [<name>]         # newest release with the same major version
+clank pkg list                    # every package in use (direct + transitive)
+clank pkg versions <repo>         # a repository's releases
 clank pkg remove <name>           # remove a dep
 ```
 
-There's intentionally no `resolve` or `verify` subcommand. `install`
-does the full post-clone flow in one step: fetches missing GitHub deps
-(including transitive ones) into `~/.clank/cache/`, rebuilds the module
-graph, writes `clank.lock`, and runs the package-level
-`duplicate-pub-name` lint against each resolved dep.
-
-`pkg add` takes a single positional target. There's no `--name`,
-`--github`, or `--version` flag. Clank fetches the package
-immediately, reads its own `clank.pkg`, and uses its declared name
-as the local dep key.
+`pkg add` takes one target and works out the rest:
 
 ```bash
-clank pkg add github.com/user/repo        # latest, default branch
-clank pkg add github.com/user/repo@v1.2   # pinned tag
-clank pkg add user/repo                   # bare slug
+clank pkg add user/repo                   # newest release, or the default branch if there are none
+clank pkg add user/repo@1.2.0             # a release (v1.2.0 is the same)
+clank pkg add user/repo@main              # any other tag, a branch, or a full commit hash
 clank pkg add https://github.com/user/repo
 clank pkg add git@github.com:user/repo.git
-clank pkg add ./libs/util                 # local path dep
+clank pkg add ./libs/util                 # local path (..\util and C:\util work on Windows)
+clank pkg add user/repo --as other        # import name, when two packages share one
+clank pkg add user/repo --dev             # [dev-deps]: importable only from `clank test`
 ```
 
-Re-adding an existing dep replaces its entry (go-get semantics) —
-`clank pkg add user/repo@v2.0.0` is how a pin gets changed.
+It resolves everything the package needs before writing anything, so a
+failure leaves `clank.pkg` and `clank.lock` as they were. Edits to `clank.pkg`
+keep comments and layout. It then prints the `use` line and the package's
+public functions and types.
+
+Only `add`, `install`, `update` and `remove` change `clank.lock`. `run`,
+`check`, `eval`, `test` and `list` follow it exactly, download locked packages
+that aren't cached, and fail with `E507` when it doesn't cover what
+`clank.pkg` asks for. A program that imports no external package needs no
+lock file and no network.
+
+- `install --locked` fails instead of changing `clank.lock` (for CI).
+- `--offline` with any `pkg` command, or `CLANK_OFFLINE=1` for any command, never downloads.
+- `GITHUB_TOKEN` gives access to private repositories. It is sent only to
+  github.com, over HTTPS.
+- `CLANK_GITHUB_URL` fetches from a mirror of github.com instead. The token is
+  not sent to it.
 
 ### 6.1.0 Versioning model
 
-A dep added without `@<ref>` records constraint `*`: it tracks the
-repo's **default branch**. `clank pkg install` reuses whatever
-satisfying version is already cached (deterministic, offline-friendly);
-`clank pkg update` is the explicit action that re-fetches the branch
-and refreshes the cache and lockfile. A dep added with `@<tag>` is
-pinned to that exact version; `pkg update` skips pinned deps.
+A package is identified by its repository, not by its name: `al/util` and
+`bob/util` are different packages. Releases are tags of the form `v1.2.3` or
+`1.2.3`; other tags, including prereleases, are reachable only with `rev`.
 
-The cache lives in `~/.clank/cache/<name>@<version>/`, keyed by the
-version each package's own `clank.pkg` declares. When several cached
-versions satisfy a constraint, the highest semver wins. `clank.lock`
-records what was actually resolved (version + content hash) as the
-drift-detection breadcrumb.
+- `version = "1.2.0"` is a minimum: 1.2.0 or any later 1.x. Ranges, `1.2`
+  and `^1.2.0` are errors that suggest the full version to write.
+- Resolution is minimal version selection. Each repository gets the highest
+  minimum that any package in the program asks for, and never anything newer.
+- A program contains one version of each repository. When packages need
+  different majors, `E501` names both; `rev` in the project's own `clank.pkg`
+  settles it for everyone.
+- `update` moves the project's own deps to the newest release with the same
+  major and writes the new minimum to `clank.pkg`. It reports newer majors
+  without moving to them.
+
+Downloads are cached in `~/.clank/cache/github.com/<owner>/<repo>@<commit>/`
+and shared by all projects. The contents are hashed each time they are used
+and compared with `clank.lock`; a mismatch is `E504`, and the code is not run.
+Archives are unpacked without links, and names that leave the package folder
+are refused.
 
 ### 6.1.1 Consuming a dependency
 
@@ -413,6 +431,18 @@ use &hello-clank                 # all public symbols as hello-clank.X
 use &hello-clank as hc           # alias: hc.X
 use &hello-clank (greet)         # selective, unqualified
 ```
+
+Only packages declared in the importing project's (or package's) own
+`clank.pkg` can be imported. A package that is present because another one
+needs it is an error until it is added.
+
+Names of different packages, or of different files in a project, never clash,
+private ones included. That holds for functions, types, constructors, effects
+and interfaces. Declarations that are written the same, such as two packages
+each declaring `type Pair = Pair(Int, Int)`, are one type; declarations that
+differ are different types, even under one name. Only the language's own
+`Option`, `Ordering`, their constructors and `raise` cannot be redefined with
+another meaning. Importing one name unqualified from two places is an error.
 
 If two files in the same package declare the same `pub` name (function,
 type, variant, effect, or op), the `duplicate-pub-name` linter (rule
@@ -431,30 +461,50 @@ license = "MIT"
 repository = "https://github.com/user/my-app"
 
 [deps]
-std = "0.1"
-net-http = "1.2"
-json-schema = "0.3"
+net-http = { github = "user/net-http", version = "1.2.0" }
+json-schema = { github = "user/json-schema", rev = "main" }
+util as bobs-util = { github = "bob/util" }     # imported as &bobs-util
+shared = { path = "../shared" }
 
 [dev-deps]
-test-helpers = "0.1"
+test-helpers = { github = "user/test-helpers", version = "0.1.0" }
 ```
+
+A dependency has `github` or `path`. With `github`, `version` (a minimum) or
+`rev` (one exact tag, branch or commit) is optional. The left side is the
+package's own name; `name as other` imports it as `&other`. `#` starts a
+comment outside quotes.
+
+Path deps are read from disk as they are and may have path and GitHub deps of
+their own. A package published on GitHub can't have path deps.
 
 ### 6.3 Lock File (`clank.lock`)
 
-The lock file is JSON — designed for machine consumption:
+The lock file is JSON, written by clank and meant to be committed:
 
 ```json
 {
-  "version": 1,
+  "lock_version": 2,
   "packages": {
-    "net-http@1.2.3": {
-      "resolved": "https://registry.clank.dev/net-http/1.2.3.tar.gz",
-      "integrity": "sha256-abc123...",
-      "deps": { "std": "0.1.0" }
+    "github.com/user/net-http": {
+      "name": "net-http",
+      "version": "1.2.3",
+      "commit": "a167aef2cf8aa0f4e0712399b261967e383b8958",
+      "hash": "sha256:62420abb16c94c85...",
+      "deps": { "strx": "github.com/user/strx" }
     }
   }
 }
 ```
+
+Packages are keyed by full address. `version` is present for releases and
+`rev` for `rev` deps; `deps` maps the package's own import names to
+addresses; `dev: true` marks packages needed only through `[dev-deps]`. Path
+deps are not listed. There are no timestamps, so the file changes only when a
+package does.
+
+Lock files written by clank 0.x before this format (`lock_version` 1) didn't
+record commits. They are never used: `clank pkg install` replaces them.
 
 ### 6.4 Registry Protocol
 
@@ -581,11 +631,17 @@ the result value):
 
 `value` is the result as native JSON when it has a clean JSON form and
 `null` otherwise (closures, channels, ...); `display` is always the clank
-rendering. `type`/`effects` come from the checker; eval stays permissive,
-so hard type errors appear in `diagnostics` (with `type` null) but the
-program still runs. On a runtime error the envelope carries
-`"ok": false` and an `"error"` diagnostic alongside whatever `stdout` was
-produced.
+rendering. `type`/`effects` come from the checker. On a runtime error the envelope
+carries `"ok": false` and an `"error"` diagnostic alongside whatever
+`stdout` was produced. If the code calls `proc.exit`, there is no `data`;
+the envelope carries `"exit_code"`, and `ok` is true only for code 0.
+
+The code is type-checked before it runs, in text and JSON mode alike. On a
+type error nothing executes, the exit code is 1, and the errors are in
+`diagnostics`. A bare expression may perform any effect, because it has no
+signature to declare one in; its effects are reported in `data.effects`.
+Definitions do have signatures, so those from `--file` and those in a full
+program (including its `main`) are held to them, as `clank check` would.
 
 ### 7.2 `clank eval --type`
 
@@ -612,9 +668,8 @@ as `<eff> T`. With `--json`:
 }
 ```
 
-`effects` lists user-declared effects the expression performs. Builtin
-effects (`io` from `print`, etc.) are not tracked by the checker and do
-not appear.
+`effects` lists every effect the expression performs, built in (`io`,
+`exn`, `async`) or user-declared.
 
 ---
 
@@ -623,66 +678,71 @@ not appear.
 ### 8.1 `clank test`
 
 ```bash
-clank test                        # run all tests under test/
-clank test test/math/*            # glob filter
-clank test --filter "mean"        # name filter
-clank test --module std.list      # test a specific module's tests
+clank test                        # every test in the project (see 8.3)
+clank test test/math              # a directory, recursively
+clank test test/a.clk src/b.clk   # specific files
+clank test --filter "mean"        # only tests whose name contains "mean"
 ```
 
-Test files use `std.test`:
-
 ```
-mod test.math-stats
-
-use std.test (test, assert-eq, assert)
 use math.stats (mean, variance)
 
-test "mean of single element" =
-  assert-eq(mean([3]), 3)
+test "mean of single element" = assert-eq(mean([3]), 3)
 
-test "mean of multiple" =
-  assert-eq(mean([1, 2, 3]), 2)
-
-test "variance of uniform" =
-  assert-eq(variance([5, 5, 5]), 0)
+test "variance is never negative" = variance([1, 5, 9]) >= 0
 ```
+
+A test fails when its body evaluates to `false`, when `assert(cond)` or
+`assert-eq(actual, expected)` fails, or when it stops with any other error,
+including `proc.exit`. Assertion failures cannot be caught by a `handle` in
+the code under test. Test bodies are type-checked, and may perform any
+effect without declaring it.
+
+A file that does not parse, link or type-check fails the run, with the
+error in `diagnostics`; the other files still run. A type error inside one
+test body fails only that test. The exit code is 0 only when at least one
+test ran and nothing failed.
 
 ### 8.2 Test Output
 
 ```json
 {
   "ok": false,
-  "summary": { "total": 12, "passed": 11, "failed": 1, "skipped": 0 },
+  "summary": { "total": 2, "passed": 1, "failed": 1 },
   "tests": [
     {
       "name": "mean of single element",
-      "module": "test.math-stats",
+      "module": "test/math-stats.clk",
       "status": "pass",
-      "duration_ms": 2
+      "duration_ms": 0.4
     },
     {
       "name": "variance of uniform",
-      "module": "test.math-stats",
+      "module": "test/math-stats.clk",
       "status": "fail",
-      "duration_ms": 3,
+      "duration_ms": 0.3,
       "failure": {
-        "message": "assert-eq failed: expected 0, got 1",
+        "message": "E025: assert-eq failed: expected 0, got 1 (at test/math-stats.clk:10:3)",
         "location": { "file": "test/math-stats.clk", "line": 10, "col": 3 },
         "expected": "0",
         "actual": "1"
       }
     }
   ],
-  "timing": { "total_ms": 45 }
+  "diagnostics": []
 }
 ```
 
 ### 8.3 Test Discovery
 
-Tests are discovered by:
-1. Files under `test/` matching `*-test.clk` or `test-*.clk`
-2. Any file containing `use std.test` with `test "..." = ...` definitions
-3. Module-level test blocks (inline tests in source files, gated behind `--include-inline`)
+With no arguments, `clank test` runs `test "..." = ...` declarations and
+`test_*` functions found in:
+
+1. every `.clk` file under `test/`
+2. any other `.clk` file below the current directory that declares tests
+
+Hidden directories and nested packages (directories with their own
+`clank.pkg`) are skipped.
 
 ---
 
@@ -691,35 +751,38 @@ Tests are discovered by:
 ### 9.1 `clank fmt`
 
 ```bash
-clank fmt src/app/main.clk       # format file in place
-clank fmt --check src/            # check formatting, exit 1 if unformatted
-clank fmt --diff src/app/main.clk # show diff without writing
-clank fmt --stdin                 # read from stdin, write to stdout
+clank fmt src/app/main.clk         # format a file in place
+clank fmt --check src/app/main.clk # exit 1 if it would change
+clank fmt --stdin                  # read from stdin, write to stdout
 ```
 
-The formatter enforces a single canonical style. There are **no configuration options** — this is deliberate. One style means agents never waste tokens on style decisions or formatting flags.
+There are **no configuration options** — this is deliberate. Agents never
+spend tokens on style decisions or formatting flags.
 
-Formatting rules:
-- 2-space indentation
-- One blank line between top-level definitions
-- Imports sorted alphabetically by module path
-- Parameters one-per-line if signature exceeds 80 characters
+The formatter changes whitespace only, plus the order of names in an import
+list:
+
+- 2-space indentation; lines indented deeper than their neighbours stay deeper
+- One blank line between top-level definitions (consecutive `use` lines may
+  stay together), at most one elsewhere
+- Names in an import list sorted alphabetically
+- Parameters one per line when the signature exceeds 80 characters
 - Match arms aligned
+- Standard spacing around operators, commas and brackets
 
-### 9.2 Format Output (--check mode)
+Line breaks, comments and string literals (including `${...}`) stay as
+written. Before writing, `fmt` checks that the result parses to the same
+program with the same comments; if not, it reports an error and leaves the
+file alone.
+
+### 9.2 Format Output (`--json`)
 
 ```json
-{
-  "ok": false,
-  "files": [
-    {
-      "file": "src/app/main.clk",
-      "formatted": false,
-      "diff": "--- a/src/app/main.clk\n+++ b/src/app/main.clk\n@@ -3,2 +3,2 @@\n-use std.io(print)\n+use std.io (print)\n"
-    }
-  ]
-}
+{ "ok": true, "changed": true, "file": "src/app/main.clk" }
 ```
+
+With `--check`, `ok` is false when the file would change. With `--stdin`,
+the result is in `source`. Failures are in `error`.
 
 ---
 

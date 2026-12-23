@@ -3,7 +3,7 @@
 
 type TaskResult = Ok(Str) | Fail(Str)
 
-run-task : (cmd: Str, args: [Str]) -> <io> TaskResult =
+run-task : (cmd: Str, args: [Str]) -> <io, exn> TaskResult =
   let result = proc.run(cmd, args)
   if result.code == 0
     then Ok(trim(result.stdout))
@@ -15,6 +15,6 @@ report : (name: Str, result: TaskResult) -> <io> () =
     Fail(msg) => print("${name}: FAIL — ${msg}")
   }
 
-main : () -> <io> () =
+main : () -> <io, exn> () =
   report("go-version", run-task("go", ["version"]))
   report("greeting", run-task("echo", ["hello from clank"]))

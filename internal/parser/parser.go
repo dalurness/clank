@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -969,8 +970,6 @@ func (p *parser) parseExpr() ast.Expr {
 		return p.parseMatch()
 	case p.at(token.Keyword, "for"):
 		return p.parseFor()
-	case p.at(token.Keyword, "perform"):
-		return p.parsePerform()
 	case p.at(token.Keyword, "handle"):
 		return p.parseHandle()
 	case p.at(token.Keyword, "clone"):
@@ -1198,7 +1197,16 @@ func (p *parser) parseForBody() ast.Expr {
 
 func (p *parser) parsePerform() ast.Expr {
 	loc := p.expect(token.Keyword, "perform").Loc
-	expr := p.parsePipeExpr()
+	// Takes the operation and one argument list, like a call: the rest of
+	// `perform get(()) + 1` or `perform get(()).name` works on the result.
+	expr := p.parseAtom()
+	for p.at(token.Delim, ".") {
+		p.advance()
+		expr = ast.ExprFieldAccess{Object: expr, Field: p.expectIdentOrKeyword(), Loc: expr.ExprLoc()}
+	}
+	if p.at(token.Delim, "(") && p.callParenOnSameLine() {
+		expr = ast.ExprApply{Fn: expr, Args: p.parseCallArgs(), Loc: expr.ExprLoc()}
+	}
 	return ast.ExprPerform{Expr: expr, Loc: loc}
 }
 
@@ -1238,6 +1246,20 @@ func (p *parser) parseHandle() ast.Expr {
 
 // ── Pattern ──
 
+// parseIntLiteral rejects literals outside the 64-bit range of Int instead
+// of clamping them to the nearest value.
+func parseIntLiteral(t token.Token) int64 {
+	v, err := strconv.ParseInt(t.Value, 10, 64)
+	if err != nil {
+		panic(&ParseError{
+			Code:     "E100",
+			Message:  "integer literal " + t.Value + " does not fit in Int (64-bit signed)",
+			Location: t.Loc,
+		})
+	}
+	return v
+}
+
 func (p *parser) parsePattern() ast.Pattern {
 	t := p.peek()
 
@@ -1250,7 +1272,7 @@ func (p *parser) parsePattern() ast.Pattern {
 	// Literal patterns
 	if t.Tag == token.Int {
 		p.advance()
-		v, _ := strconv.ParseInt(t.Value, 10, 64)
+		v := parseIntLiteral(t)
 		return ast.PatLiteral{Value: ast.LitInt{Value: v}, Loc: t.Loc}
 	}
 	if t.Tag == token.Rat {
@@ -1488,6 +1510,12 @@ func (p *parser) parseMulExpr() ast.Expr {
 func (p *parser) parseUnaryExpr() ast.Expr {
 	if p.at(token.Op, "-") || p.at(token.Op, "!") {
 		op := p.advance()
+		// The smallest Int is one further from zero than the largest, so
+		// its digits only fit when read together with the sign.
+		if t := p.peek(); op.Value == "-" && t.Tag == token.Int && t.Value == "9223372036854775808" {
+			p.advance()
+			return ast.ExprLiteral{Value: ast.LitInt{Value: math.MinInt64}, Loc: op.Loc}
+		}
 		operand := p.parseUnaryExpr()
 		return ast.ExprUnary{Op: op.Value, Operand: operand, Loc: op.Loc}
 	}
@@ -1515,22 +1543,26 @@ func (p *parser) callParenOnSameLine() bool {
 	return p.peek().Loc.Line == prevLine
 }
 
+func (p *parser) parseCallArgs() []ast.Expr {
+	p.expect(token.Delim, "(")
+	var args []ast.Expr
+	if !p.at(token.Delim, ")") {
+		args = append(args, p.parseExpr())
+		for p.at(token.Delim, ",") {
+			p.advance()
+			args = append(args, p.parseExpr())
+		}
+	}
+	p.expect(token.Delim, ")")
+	return args
+}
+
 // Level 9-10: f(args), expr.field
 func (p *parser) parsePostfixExpr() ast.Expr {
 	expr := p.parseAtom()
 	for {
 		if p.at(token.Delim, "(") && p.callParenOnSameLine() {
-			p.advance()
-			var args []ast.Expr
-			if !p.at(token.Delim, ")") {
-				args = append(args, p.parseExpr())
-				for p.at(token.Delim, ",") {
-					p.advance()
-					args = append(args, p.parseExpr())
-				}
-			}
-			p.expect(token.Delim, ")")
-			expr = ast.ExprApply{Fn: expr, Args: args, Loc: expr.ExprLoc()}
+			expr = ast.ExprApply{Fn: expr, Args: p.parseCallArgs(), Loc: expr.ExprLoc()}
 		} else if p.at(token.Delim, ".") {
 			p.advance()
 			field := p.expectIdentOrKeyword()
@@ -1575,7 +1607,7 @@ func (p *parser) parseAtom() ast.Expr {
 
 	if t.Tag == token.Int {
 		p.advance()
-		v, _ := strconv.ParseInt(t.Value, 10, 64)
+		v := parseIntLiteral(t)
 		return ast.ExprLiteral{Value: ast.LitInt{Value: v}, Loc: t.Loc}
 	}
 
@@ -1707,6 +1739,9 @@ func (p *parser) parseAtom() ast.Expr {
 
 	// Keyword expressions (match, if, etc.) are valid atoms so they can
 	// appear as operands:  4 + match v { ... }
+	if p.at(token.Keyword, "perform") {
+		return p.parsePerform()
+	}
 	if t.Tag == token.Keyword && exprKeywords[t.Value] {
 		return p.parseExpr()
 	}
@@ -1728,7 +1763,7 @@ func (p *parser) parseStringInterp(accumulated ast.Expr) ast.Expr {
 
 		// Wrap in show() for auto-string conversion
 		showExpr := ast.ExprApply{
-			Fn:   ast.ExprVar{Name: "show", Loc: loc},
+			Fn:   ast.ExprVar{Name: "show", Loc: loc, Builtin: true},
 			Args: []ast.Expr{expr},
 			Loc:  loc,
 		}

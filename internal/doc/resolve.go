@@ -162,7 +162,11 @@ func resolveBareName(target, baseDir string, fetch Fetcher) (ResolveResult, erro
 	if manifestPath := pkg.FindManifest(baseDir); manifestPath != "" {
 		manifest, err := pkg.LoadManifest(manifestPath)
 		if err == nil {
-			if dep, ok := manifest.Deps[name]; ok {
+			dep, ok := manifest.Deps[name]
+			if !ok {
+				dep, ok = manifest.DevDeps[name]
+			}
+			if ok {
 				return resolveManifestDep(name, version, dep, manifestPath, fetch)
 			}
 		}
@@ -181,11 +185,14 @@ func resolveBareName(target, baseDir string, fetch Fetcher) (ResolveResult, erro
 
 func resolveManifestDep(name, version string, dep pkg.Dependency, manifestPath string, fetch Fetcher) (ResolveResult, error) {
 	ver := version
-	if ver == "" {
+	switch {
+	case ver != "":
+	case dep.Rev != "":
+		ver = dep.Rev
+	case dep.HasVersion():
 		ver = dep.Constraint
-		if ver == "" || ver == "*" {
-			ver = "latest"
-		}
+	default:
+		ver = "latest"
 	}
 
 	if dep.Path != "" {
@@ -200,13 +207,16 @@ func resolveManifestDep(name, version string, dep pkg.Dependency, manifestPath s
 		return ResolveResult{Files: files, Label: name + " (path)", Kind: "dep"}, nil
 	}
 
-	if cached := pkg.CachedPackagePath(name, ver); cached != "" {
-		if _, err := os.Stat(filepath.Join(cached, "clank.pkg")); err == nil {
-			files, err := WalkClkFiles(cached)
-			if err != nil {
-				return ResolveResult{}, err
+	// The locked copy, when it is already on this machine.
+	if version == "" {
+		if res, err := pkg.ResolveCached(manifestPath, true); err == nil {
+			if p := res.Find(res.Imports[name]); p != nil {
+				files, err := WalkClkFiles(p.Path)
+				if err != nil {
+					return ResolveResult{}, err
+				}
+				return ResolveResult{Files: files, Label: name + "@" + p.Version, Kind: "dep"}, nil
 			}
-			return ResolveResult{Files: files, Label: name + "@" + ver, Kind: "dep"}, nil
 		}
 	}
 
@@ -228,22 +238,7 @@ func resolveManifestDep(name, version string, dep pkg.Dependency, manifestPath s
 }
 
 func tryCache(name, version string) (ResolveResult, bool) {
-	if version != "" {
-		cached := pkg.CachedPackagePath(name, version)
-		if cached == "" {
-			return ResolveResult{}, false
-		}
-		if _, err := os.Stat(filepath.Join(cached, "clank.pkg")); err != nil {
-			return ResolveResult{}, false
-		}
-		files, err := WalkClkFiles(cached)
-		if err != nil {
-			return ResolveResult{}, false
-		}
-		return ResolveResult{Files: files, Label: name + "@" + version, Kind: "cache"}, true
-	}
-
-	hit, hitVer := findLatestCached(name)
+	hit, hitVer := pkg.FindCachedPackage(name, version)
 	if hit == "" {
 		return ResolveResult{}, false
 	}
@@ -346,40 +341,4 @@ func splitNameVersion(target string) (name, version string) {
 		return target[:i], target[i+1:]
 	}
 	return target, ""
-}
-
-// findLatestCached returns the cache path and version of the most recently
-// modified cached package matching name. Returns empty strings on miss.
-func findLatestCached(name string) (string, string) {
-	cacheDir := pkg.GlobalCacheDir()
-	if cacheDir == "" {
-		return "", ""
-	}
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		return "", ""
-	}
-	prefix := name + "@"
-	var bestPath, bestVer string
-	var bestMod int64
-	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
-			continue
-		}
-		full := filepath.Join(cacheDir, e.Name())
-		if _, err := os.Stat(filepath.Join(full, "clank.pkg")); err != nil {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		mod := info.ModTime().Unix()
-		if bestPath == "" || mod > bestMod {
-			bestPath = full
-			bestVer = strings.TrimPrefix(e.Name(), prefix)
-			bestMod = mod
-		}
-	}
-	return bestPath, bestVer
 }

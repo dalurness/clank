@@ -69,7 +69,7 @@ Clank is implemented in Go. The execution model is: source → lexer → parser 
 - Import linking via `internal/loader` (resolves all `use` declarations before compilation)
 - `pub`/private visibility
 - Transitive imports
-- Go-style package management: GitHub URL deps, global cache, transitive resolution
+- Go-style package management: GitHub deps identified by address and commit, minimal version selection, `clank.lock` with content hashes, dev-deps, global cache
 - External package imports via the `&` sigil (`use &pkg`) with one flat namespace per package
 
 ### Tooling
@@ -81,7 +81,7 @@ Clank is implemented in Go. The execution model is: source → lexer → parser 
 - `clank doc [target]` — list/search/show docs. Target is any of: empty (current project), `/path` or `./path` (project-relative file or dir), `github.com/user/repo[@ref]` (remote fetch, prompts y/N), or an installed dep name `<lib>[@version]`
 - `clank test` — test runner with `--filter`
 - `clank spec` — print embedded language specification
-- `clank pkg init|add|install|update|list|remove` — package management (add takes a github URL/slug/@tag or local path)
+- `clank pkg init|add|install|update|list|versions|remove` — package management (add takes user/repo, a GitHub URL, `@version`, `@rev`, or a local path)
 - `clank pretty`/`clank terse` — terse/verbose identifier transformation
 - `clank skill [install]` — print/install the agent skill (SKILL.md) for the toolchain
 - `clank update` — self-update the binary from the latest GitHub release

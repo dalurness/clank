@@ -1,9 +1,10 @@
-// Package pkg implements the clank.pkg manifest parser, local dependency
-// resolution, lockfile management, and version constraint handling.
-// Registry protocol (network operations) is out of scope.
+// Package pkg implements clank's package system: the clank.pkg manifest,
+// GitHub and path dependencies, version selection, the clank.lock file and
+// the machine-wide download cache.
 package pkg
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -27,11 +28,22 @@ type Manifest struct {
 }
 
 // Dependency is a single dependency declaration.
+//
+// A GitHub dependency asks for a minimum release (Constraint "1.2.0"), for
+// one exact tag, branch or commit (Rev), or for neither, meaning the newest
+// release — or the default branch when the repository has no releases.
 type Dependency struct {
-	Name       string
-	Constraint string // version constraint, e.g. "1.2", ">= 1.2.0", "*"
+	Name       string // import name, as in `use &name`
+	Package    string // the package's own name; differs from Name only when renamed with `as`
+	Constraint string // minimum version "X.Y.Z", or "*" when none is stated
+	Rev        string // exact tag, branch or commit (GitHub deps only)
 	Path       string // local path dependency (empty if not local)
 	GitHub     string // GitHub repo slug (empty if not GitHub dep)
+}
+
+// HasVersion reports whether the dependency states a minimum version.
+func (d Dependency) HasVersion() bool {
+	return d.Constraint != "" && d.Constraint != "*"
 }
 
 // PkgError is a structured error with an error code.
@@ -42,6 +54,15 @@ type PkgError struct {
 
 func (e *PkgError) Error() string {
 	return e.Message
+}
+
+// ErrorCode returns the E5xx code carried by err, or "".
+func ErrorCode(err error) string {
+	var pe *PkgError
+	if errors.As(err, &pe) {
+		return pe.Code
+	}
+	return ""
 }
 
 var nameRe = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
@@ -73,11 +94,8 @@ func ParseManifest(source string, filePath string) (*Manifest, error) {
 	for i, raw := range lines {
 		lineNum := i + 1
 
-		// Strip comments
-		if idx := strings.Index(raw, "#"); idx >= 0 {
-			raw = raw[:idx]
-		}
-		line := strings.TrimSpace(raw)
+		code, _ := splitComment(raw)
+		line := strings.TrimSpace(code)
 		if line == "" {
 			continue
 		}
@@ -115,17 +133,13 @@ func ParseManifest(source string, filePath string) (*Manifest, error) {
 				return nil, err
 			}
 		case sectionDeps:
-			dep, err := parseDep(key, valueRaw, lineNum)
-			if err != nil {
+			if err := addDep(m.Deps, key, valueRaw, lineNum); err != nil {
 				return nil, err
 			}
-			m.Deps[key] = dep
 		case sectionDevDeps:
-			dep, err := parseDep(key, valueRaw, lineNum)
-			if err != nil {
+			if err := addDep(m.DevDeps, key, valueRaw, lineNum); err != nil {
 				return nil, err
 			}
-			m.DevDeps[key] = dep
 		case sectionEffects:
 			val, err := parseBool(valueRaw, key, lineNum)
 			if err != nil {
@@ -229,33 +243,108 @@ func parseRootField(m *Manifest, key, valueRaw string, lineNum int) error {
 	return nil
 }
 
+// splitComment splits a manifest line at the first '#' that is not inside a
+// quoted string. The comment part keeps its '#'.
+func splitComment(line string) (code, comment string) {
+	inString := false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '"':
+			inString = !inString
+		case '#':
+			if !inString {
+				return line[:i], line[i:]
+			}
+		}
+	}
+	return line, ""
+}
+
+// splitOutsideQuotes splits s on sep, ignoring separators inside strings.
+func splitOutsideQuotes(s string, sep byte) []string {
+	var parts []string
+	start, inString := 0, false
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '"':
+			inString = !inString
+		case s[i] == sep && !inString:
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
+}
+
+// parseDepKey reads the left side of a dependency line: `util`, or
+// `util as bob-util` to import package util under another name.
+func parseDepKey(key string, lineNum int) (pkgName, importName string, err error) {
+	fields := strings.Fields(key)
+	switch {
+	case len(fields) == 1:
+		pkgName, importName = fields[0], fields[0]
+	case len(fields) == 3 && fields[1] == "as":
+		pkgName, importName = fields[0], fields[2]
+	default:
+		return "", "", &PkgError{"E508", fmt.Sprintf("Expected `name` or `name as other-name` before '=' at line %d, got: %s", lineNum, key)}
+	}
+	for _, n := range []string{pkgName, importName} {
+		if !nameRe.MatchString(n) {
+			return "", "", &PkgError{"E508", fmt.Sprintf("Invalid dependency name '%s' at line %d: must match [a-z][a-z0-9-]*", n, lineNum)}
+		}
+	}
+	return pkgName, importName, nil
+}
+
+func addDep(deps map[string]Dependency, key, valueRaw string, lineNum int) error {
+	pkgName, importName, err := parseDepKey(key, lineNum)
+	if err != nil {
+		return err
+	}
+	if _, dup := deps[importName]; dup {
+		return &PkgError{"E508", fmt.Sprintf(
+			"Dependency '%s' is declared twice (second time at line %d). To use two packages with the same name, rename one: `%s as other-name = { ... }`",
+			importName, lineNum, pkgName)}
+	}
+	dep, err := parseDep(importName, valueRaw, lineNum)
+	if err != nil {
+		return err
+	}
+	dep.Package = pkgName
+	deps[importName] = dep
+	return nil
+}
+
 func parseDep(name, valueRaw string, lineNum int) (Dependency, error) {
 	// Inline table: { path = "..." } or { github = "user/repo", version = "1.2.3" }
 	if strings.HasPrefix(valueRaw, "{") {
-		lastBrace := strings.LastIndex(valueRaw, "}")
-		if lastBrace < 0 {
+		if !strings.HasSuffix(valueRaw, "}") {
 			return Dependency{}, &PkgError{"E508", fmt.Sprintf("Unclosed inline table for '%s' at line %d", name, lineNum)}
 		}
-		inner := strings.TrimSpace(valueRaw[1:lastBrace])
-		fields, err := parseInlineTable(inner, lineNum)
+		fields, err := parseInlineTable(valueRaw[1:len(valueRaw)-1], lineNum)
 		if err != nil {
 			return Dependency{}, err
 		}
-		if gh, ok := fields["github"]; ok {
-			constraint := "*"
-			if v, ok := fields["version"]; ok {
-				constraint = v
+		for _, k := range sortedKeys(fields) {
+			switch k {
+			case "github", "path", "version", "rev":
+			default:
+				return Dependency{}, &PkgError{"E508", fmt.Sprintf("Unknown field '%s' in dependency '%s' at line %d (known fields: github, path, version, rev)", k, name, lineNum)}
 			}
-			return Dependency{Name: name, Constraint: constraint, GitHub: gh}, nil
 		}
-		if p, ok := fields["path"]; ok {
-			constraint := "*"
-			if v, ok := fields["version"]; ok {
-				constraint = v
-			}
-			return Dependency{Name: name, Constraint: constraint, Path: p}, nil
+		dep := Dependency{Name: name, Constraint: "*", GitHub: fields["github"], Path: fields["path"], Rev: fields["rev"]}
+		if v := fields["version"]; v != "" {
+			dep.Constraint = v
 		}
-		return Dependency{}, &PkgError{"E508", fmt.Sprintf("Dependency '%s' missing 'path' or 'github' field at line %d", name, lineNum)}
+		switch {
+		case dep.GitHub != "" && dep.Path != "":
+			return Dependency{}, &PkgError{"E508", fmt.Sprintf("Dependency '%s' has both 'github' and 'path' at line %d; keep one", name, lineNum)}
+		case dep.GitHub == "" && dep.Path == "":
+			return Dependency{}, &PkgError{"E508", fmt.Sprintf("Dependency '%s' missing 'path' or 'github' field at line %d", name, lineNum)}
+		case dep.Rev != "" && (dep.Path != "" || dep.HasVersion()):
+			return Dependency{}, &PkgError{"E508", fmt.Sprintf("Dependency '%s' at line %d: 'rev' names one exact tag, branch or commit, so it goes with 'github' and without 'version'", name, lineNum)}
+		}
+		return dep, nil
 	}
 
 	// Regular version constraint
@@ -268,8 +357,7 @@ func parseDep(name, valueRaw string, lineNum int) (Dependency, error) {
 
 func parseInlineTable(source string, lineNum int) (map[string]string, error) {
 	result := make(map[string]string)
-	parts := strings.Split(source, ",")
-	for _, part := range parts {
+	for _, part := range splitOutsideQuotes(source, ',') {
 		trimmed := strings.TrimSpace(part)
 		if trimmed == "" {
 			continue
@@ -290,7 +378,7 @@ func parseInlineTable(source string, lineNum int) (map[string]string, error) {
 }
 
 func parseString(raw, field string, lineNum int) (string, error) {
-	if strings.HasPrefix(raw, `"`) && strings.HasSuffix(raw, `"`) {
+	if len(raw) >= 2 && strings.HasPrefix(raw, `"`) && strings.HasSuffix(raw, `"`) {
 		return raw[1 : len(raw)-1], nil
 	}
 	return "", &PkgError{"E508", fmt.Sprintf("Expected quoted string for '%s' at line %d, got: %s", field, lineNum, raw)}
@@ -314,11 +402,11 @@ func parseList(raw string, lineNum int) ([]string, error) {
 	if inner == "" {
 		return []string{}, nil
 	}
-	parts := strings.Split(inner, ",")
+	parts := splitOutsideQuotes(inner, ',')
 	result := make([]string, 0, len(parts))
 	for _, item := range parts {
 		trimmed := strings.TrimSpace(item)
-		if strings.HasPrefix(trimmed, `"`) && strings.HasSuffix(trimmed, `"`) {
+		if len(trimmed) >= 2 && strings.HasPrefix(trimmed, `"`) && strings.HasSuffix(trimmed, `"`) {
 			result = append(result, trimmed[1:len(trimmed)-1])
 		} else {
 			result = append(result, trimmed)
@@ -330,17 +418,24 @@ func parseList(raw string, lineNum int) ([]string, error) {
 // ── Serialization ──
 
 func serializeDep(dep Dependency) string {
+	key := dep.Name
+	if dep.Package != "" && dep.Package != dep.Name {
+		key = dep.Package + " as " + dep.Name
+	}
 	if dep.GitHub != "" {
 		parts := []string{fmt.Sprintf(`github = "%s"`, dep.GitHub)}
-		if dep.Constraint != "" && dep.Constraint != "*" {
+		if dep.HasVersion() {
 			parts = append(parts, fmt.Sprintf(`version = "%s"`, dep.Constraint))
 		}
-		return fmt.Sprintf("%s = { %s }", dep.Name, strings.Join(parts, ", "))
+		if dep.Rev != "" {
+			parts = append(parts, fmt.Sprintf(`rev = "%s"`, dep.Rev))
+		}
+		return fmt.Sprintf("%s = { %s }", key, strings.Join(parts, ", "))
 	}
 	if dep.Path != "" {
-		return fmt.Sprintf(`%s = { path = "%s" }`, dep.Name, dep.Path)
+		return fmt.Sprintf(`%s = { path = "%s" }`, key, dep.Path)
 	}
-	return fmt.Sprintf(`%s = "%s"`, dep.Name, dep.Constraint)
+	return fmt.Sprintf(`%s = "%s"`, key, dep.Constraint)
 }
 
 // SerializeManifest converts a Manifest back to clank.pkg format.

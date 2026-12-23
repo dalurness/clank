@@ -1,6 +1,7 @@
 package parser_test
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -873,5 +874,28 @@ func TestMatchInlineCommaArms(t *testing.T) {
 	}
 	if _, ok := somePat.Args[0].(ast.PatLiteral); !ok {
 		t.Fatalf("arm 0: expected literal sub-pattern, got %T", somePat.Args[0])
+	}
+}
+
+func TestIntLiteralRange(t *testing.T) {
+	for src, want := range map[string]int64{
+		"9223372036854775807":  math.MaxInt64,
+		"-9223372036854775808": math.MinInt64,
+	} {
+		tokens, _ := lexer.Lex(src)
+		expr, err := parser.ParseExpression(tokens)
+		if err != nil {
+			t.Fatalf("%s: %s", src, err.Message)
+		}
+		lit, ok := expr.(ast.ExprLiteral)
+		if !ok || lit.Value != (ast.LitInt{Value: want}) {
+			t.Errorf("%s: got %#v", src, expr)
+		}
+	}
+	for _, src := range []string{"9223372036854775808", "99999999999999999999"} {
+		tokens, _ := lexer.Lex(src)
+		if _, err := parser.ParseExpression(tokens); err == nil {
+			t.Errorf("%s: want a parse error", src)
+		}
 	}
 }

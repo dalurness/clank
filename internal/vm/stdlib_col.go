@@ -27,15 +27,20 @@ func (vm *VM) builtinColSort() error {
 	}
 	result := make([]Value, len(list))
 	copy(result, list)
+	var sortErr error
 	sort.SliceStable(result, func(i, j int) bool {
-		a, b := result[i], result[j]
-		if a.Tag == TagSTR && b.Tag == TagSTR {
-			return a.StrVal < b.StrVal
+		if sortErr != nil {
+			return false
 		}
-		av, _ := NumericValue(a)
-		bv, _ := NumericValue(b)
-		return av < bv
+		c, cmpErr := vm.compareValues(result[i], result[j])
+		if cmpErr != nil {
+			sortErr = cmpErr
+		}
+		return c < 0
 	})
+	if sortErr != nil {
+		return sortErr
+	}
 	vm.push(ValList(result))
 	return nil
 }
@@ -61,7 +66,14 @@ func (vm *VM) builtinColSortBy() error {
 			sortErr = callErr
 			return false
 		}
-		return numVal(res) < 0
+		if c, ok := vm.orderingValue(res); ok {
+			return c < 0
+		}
+		if !isNumber(res) {
+			sortErr = vm.trap("E002", "col.sortby: comparator must return Int or Ordering, got "+vm.runtimeTypeTag(res))
+			return false
+		}
+		return compareNumbers(res, ValInt(0)) < 0
 	})
 	if sortErr != nil {
 		return sortErr
@@ -455,12 +467,7 @@ func (vm *VM) builtinColSum() error {
 	if err != nil {
 		return err
 	}
-	sum := 0
-	for _, v := range list {
-		sum += numVal(v)
-	}
-	vm.push(ValInt(sum))
-	return nil
+	return vm.foldArith('+', ValInt(0), list)
 }
 
 func (vm *VM) builtinColProd() error {
@@ -468,12 +475,7 @@ func (vm *VM) builtinColProd() error {
 	if err != nil {
 		return err
 	}
-	prod := 1
-	for _, v := range list {
-		prod *= numVal(v)
-	}
-	vm.push(ValInt(prod))
-	return nil
+	return vm.foldArith('*', ValInt(1), list)
 }
 
 func (vm *VM) builtinColMin() error {
@@ -484,14 +486,7 @@ func (vm *VM) builtinColMin() error {
 	if len(list) == 0 {
 		return vm.trap("E004", "col.min: empty list")
 	}
-	min := list[0]
-	for _, v := range list[1:] {
-		if valLess(v, min) {
-			min = v
-		}
-	}
-	vm.push(min)
-	return nil
+	return vm.pushExtreme(list, -1)
 }
 
 func (vm *VM) builtinColMax() error {
@@ -502,13 +497,36 @@ func (vm *VM) builtinColMax() error {
 	if len(list) == 0 {
 		return vm.trap("E004", "col.max: empty list")
 	}
-	max := list[0]
+	return vm.pushExtreme(list, 1)
+}
+
+// pushExtreme pushes the first smallest (sign -1) or largest (sign 1) value
+// of a non-empty list.
+func (vm *VM) pushExtreme(list []Value, sign int) error {
+	best := list[0]
 	for _, v := range list[1:] {
-		if valLess(max, v) {
-			max = v
+		c, err := vm.compareValues(v, best)
+		if err != nil {
+			return err
+		}
+		if c*sign > 0 {
+			best = v
 		}
 	}
-	vm.push(max)
+	vm.push(best)
+	return nil
+}
+
+// foldArith pushes acc combined with every number in list. The result is an
+// Int while all of them are, and a Rat otherwise.
+func (vm *VM) foldArith(op byte, acc Value, list []Value) error {
+	for _, v := range list {
+		var err error
+		if acc, err = vm.arith(op, acc, v); err != nil {
+			return err
+		}
+	}
+	vm.push(acc)
 	return nil
 }
 
@@ -575,16 +593,6 @@ func (vm *VM) builtinColScan() error {
 	}
 	vm.push(ValList(result))
 	return nil
-}
-
-// valLess compares two values for ordering.
-func valLess(a, b Value) bool {
-	if a.Tag == TagSTR && b.Tag == TagSTR {
-		return a.StrVal < b.StrVal
-	}
-	av, _ := NumericValue(a)
-	bv, _ := NumericValue(b)
-	return av < bv
 }
 
 // valShow returns a display string for a value (used by iter.join etc).

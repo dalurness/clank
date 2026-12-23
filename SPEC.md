@@ -15,6 +15,10 @@ comment     = '#' ... newline
 
 Primitives: `Int` (64-bit signed, overflow traps), `Rat` (IEEE 754 double, overflow traps), `Bool`, `Str` (UTF-8), `Byte`, `()` (unit).
 
+`Int` arithmetic is exact over the full 64-bit range; `/` truncates toward zero and `%` takes the sign of the dividend. If either operand is a `Rat`, so is the result. A literal outside the `Int` range is a parse error.
+
+Ordering: `<`, `>`, `<=`, `>=`, `cmp`, `col.sort`, `col.min`/`col.max` and `iter.min`/`iter.max` share one order. Numbers compare by exact value, also between `Int` and `Rat` (`1 == 1.0` is `true`); strings compare by bytes; `false < true`; tuples and lists compare element by element, and a list that is a prefix of another comes first; records compare field by field in name order; variants use their `Ord` impl. Comparing values that have no order, such as a `Str` with an `Int`, traps.
+
 Compounds: `[T]` (list), `(T, U)` (tuple), `{k: T}` (record), `T | U` (tagged union), `T -> <E> U` (function with effects E).
 
 Functions are curried: `(A, B) -> C` in type position means `A -> (B -> C)`, matching `fn(a, b)` lambdas and `f(x, y)` calls. Partial application (`f(x)`) and over-application of a curried chain (`g(x, y)` where `g : A -> (B -> C)`) both work. A function taking an actual tuple is written `((A, B)) -> C` and called `f((x, y))`. In multi-arg annotations, effects attach to the last arrow: `(A, B) -> <io> C` is `A -> (B -> <io> C)`.
@@ -91,17 +95,58 @@ Every function type includes an effect annotation: `T -> <effects> U`.
 ```
 <>              -- pure
 <io>            -- I/O (print, fs, http, proc, env)
-<exn[E]>        -- may raise E
+<exn>           -- may raise
 <async>         -- async operations (spawn, await, channels)
 ```
 
-Built-in effects: `io`, `exn[E]`, `async`. User-defined via `effect Name { op : T -> U }`. Effect aliases: `effect alias Pure = <>`.
+Built-in effects: `io`, `exn`, `async`. User-defined via `effect Name { op : T -> U }`. Effect aliases: `effect alias Pure = <>`.
+
+Effect rows are **inferred and enforced**, not decorative. Builtins carry
+their rows (`print : Str -> <io> ()`, `fs.read : Str -> <io, exn> Str`,
+`spawn : (() -> <e> a) -> <e, async> Future[a]`), and a function's declared
+row must cover every effect its body performs — directly, transitively
+through calls, or through a callback. Higher-order functions are
+effect-polymorphic: `map : ([a], (a -> <e> b)) -> <e> [b]` propagates the
+callback's effect. Declaring more effects than you perform is allowed
+(`<> ⊆ <io>`); performing an undeclared effect is error **E401**. A `handle`
+with an arm for every operation of an effect discharges that effect from the
+row; if an arm is missing, the effect stays. Nothing runs `main` that could
+handle a user-defined effect, so `main` may not declare one (**E403**).
+
+`for` loops, `|>` pipelines, and every callback-taking builtin (`map`,
+`col.*`, `iter.*`, `ref-modify`, `spawn`, `select-wait`, ...) propagate the
+effects of the code they run. An uppercase name in a row (`<E>`) stands for
+the effects of whichever callback the caller passes:
+
+```
+each : (xs: [A], f: (A) -> <E> ()) -> <E> () = {
+  for x in xs do f(x)
+  ()
+}
+both : (f: () -> <E> (), g: () -> <F> ()) -> <E, F> () = { f()  g() }
+```
+
+The function's own row must name every such variable it runs, plus its own
+effects (`<io, E>`). Two callbacks may share one variable; it then stands for
+both. Rules worth knowing:
+
+- Lazy `iter.*` combinators are charged where the iterator is built, although
+  the callback runs when it is pulled.
+- `div` and `mod` are pure: division by zero can be caught with a `raise` arm
+  but does not add `exn`. Likewise `<async>` already includes a closed channel
+  or a failed task, so `recv` and `await` do not add `exn`.
+- Registering a `srv.*` handler is pure; it runs under `srv.start`, and a
+  raise inside it becomes a 500 response.
+- Not tracked: a function that has become an `Any` value, for example one read
+  out of an `Option` by an unannotated lambda.
+- A name in a row must be a built-in effect, a declared or imported one, or an
+  uppercase variable; anything else is error **E402**.
 
 Each effect operation takes exactly one parameter — for multiple values,
 declare a tuple type and perform with a tuple: `put : ((Str, Str)) -> ()`,
 `perform put(("k", "v"))`.
 
-Handlers interpret effects. The `return` clause transforms the final value. Operation clauses bind the operation's arguments, then the `resume` keyword, then a continuation identifier `k`. Use `k(value)` to resume the computation, or omit it to abort:
+Handlers interpret effects. The `return` arm transforms the final value; without it the value passes through. An operation arm binds the operation's argument, then `resume` and a name for the continuation. The arm's value is the value of the whole `handle`, so it must have the same type as the `return` arm:
 ```
 handle computation {
   return x -> result-expr,
@@ -110,7 +155,38 @@ handle computation {
 }
 ```
 
-Note: `k(value)` transfers control back into the handled computation — it does not return a value to the handler arm. The result of the entire `handle` expression flows through the `return` clause. To perform side effects before resuming, use `let ... in`: `let _ = print("log") in k(value)`.
+`k(value)` runs the rest of the computation, with `value` as the result of the `perform`, and returns what the `handle` would: the result of the `return` arm. `k` is an ordinary function, so an arm can do work after it, call it many times, pass it on, or return it. The handler stays in force while the rest runs:
+
+```
+effect gen { yield : Int -> () }
+collect : (f: () -> <gen, E> ()) -> <E> [Int] =
+  handle f() { return _ -> [], yield v resume k -> [v] ++ k(()) }
+
+effect amb { flip : () -> Bool }
+all : (f: () -> <amb, E> A) -> <E> [A] =
+  handle f() { return x -> [x], flip _ resume k -> k(true) ++ k(false) }
+```
+
+State is a handler whose arms return functions of the state:
+
+```
+effect st { get : () -> Int, put : Int -> () }
+run : (s: Int, f: () -> <st, E> Int) -> <E> Int = {
+  let g = handle f() {
+    return x -> fn(_) => x,
+    get _ resume k -> fn(s) => k(s)(s),
+    put v resume k -> fn(_) => k(())(v)
+  }
+  g(s)
+}
+```
+
+`for` loops, `map`, `filter`, `fold` and `flat-map` can be resumed into. Resuming twice into a loop over an iterator does not rewind the iterator. Any other library function that takes a callback (`col.sortby`, `iter.map`, …) stops when its callback performs an effect that is handled outside it: aborting works as usual, but calling `k` stops the program with E026.
+
+A task started by `spawn` does not see the handlers around it; handle its
+effects inside the task.
+
+`perform op(arg)` takes exactly one call, so it can be part of a larger expression: `perform get(()) + 1`.
 
 ### 3.2 Records
 Structural key-value maps with row polymorphism:
@@ -119,6 +195,12 @@ Structural key-value maps with row polymorphism:
 rec.name                        -- access
 {age: 31, ..rec}                -- spread (new record, override age)
 ```
+
+A library function's name always wins over a field: in `let str = {len: 3}`,
+`str.len` is still the string function. The checker reports the clash (E312)
+so you can rename the variable; a local such as `json` or `env` that is not a
+record with that field causes no trouble. Reading a field of a value that is
+not a record is error E301.
 
 ### 3.3 Interfaces & Deriving
 ```
@@ -163,8 +245,11 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 - **Unqualified import**: `use foo (x, y)` — call as `x()`, `y()`
 - **Qualified import**: `use foo` — call as `foo.x()`, `foo.y()`
 - **Aliased import**: `use foo as f` — call as `f.x()`, `f.y()`
-- **Importing a type** automatically includes its constructors
+- **Importing a type** automatically includes its constructors, importing an effect its operations, and importing an interface its methods
 - **Visibility**: private by default, `pub` to export
+- **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it
+- **Type parameters**: an uppercase name in a signature that is no type of the file, of a module it uses or of the library is a type parameter (`T`, `Elem`)
+- **Duplicates**: defining a function, type, constructor or effect operation twice in one file is error **E309**
 - **Builtins need no import**: `print`, `show`, `map`, `filter`, etc. and all `std.*` modules are always available
 - **Cross-directory resolution**: modules resolve relative to the importing file, then fall back to the project root (entry file's directory)
 
@@ -185,8 +270,9 @@ literals, variables, tuples, records, variants, lists, and `_`; all of
 them nest, so `Some(true)`, `Ok("done")`, and `Some([1, x])` are valid
 arms. Arms are separated by newlines or optional commas. When the
 subject is `Any`, an arm whose pattern needs a different runtime shape
-(list vs tuple vs record vs variant) simply doesn't match — it never
-traps.
+(list vs tuple vs record vs variant) simply doesn't match. When no arm
+matches, the program stops with E023 and shows the value and the line; the
+same holds for a pattern in `let` or `for`.
 
 List patterns match on structure and length:
 
@@ -208,11 +294,40 @@ match xs {
 
 At most one `..` per pattern; `..` alone discards the remainder, `..name`
 binds it as a list. Elements after the `..` match from the end of the list.
-A match on lists is exhaustive when a `[..rest]`-style arm (or `_`) covers
-all lengths not handled by fixed-length arms; otherwise you get W400.
+
+A constructor in a pattern must belong to the matched value's type.
+
+**Matches must be exhaustive.** A value no arm covers is error **E308**,
+which names an example (`missing None`, `missing Some(false)`, `missing
+[_, _]`). Nested patterns are checked too. Lists need a `[..rest]`-style arm
+for the lengths the fixed-length arms leave out; Int, Rat and Str literals
+always need a `_` or variable arm. The same applies to a refutable pattern in
+`let` and `for`, except that a list pattern in `for`
+(`for [name, age] in csv.dec(text) do ...`) is accepted: only the data can say
+how long each list is, and a row of another length stops the program with
+E023. Over an `Any` subject whose arms have different shapes the checker
+cannot tell, so add a `_` arm.
+
+**Any.** Dynamic values (`json.dec`, iterators) have type `Any`, which fits
+everywhere and is not checked. A function declared to return `Any` may return
+different types from its branches; elsewhere branches must agree.
+
+**Ordering.** `<`, `<=`, `>`, `>=`, `cmp`, `col.sort`, `col.min` and `col.max`
+take two values of one type: numbers (Int and Rat mix), Str, Bool, and tuples
+and lists of those. Ordering functions is error **E205**.
+
+`col.sum`, `col.prod` and `iter.sum` return an `Int` while every element is
+one, and a `Rat` otherwise. The comparator of `col.sortby` returns an `Int`
+(negative, zero, positive) or an `Ordering`, so `fn(a, b) => cmp(a, b)` works.
+`json.dec` keeps whole numbers in the `Int` range exact; larger ones become
+the nearest `Rat`.
+
+| Category | Functions |
+|----------|-----------|
 | Tuples | `fst`, `snd`, `tuple.get` |
 | Concat | `concat` (`++` operator — works on strings and lists) |
 | Effects | `raise` |
+| Assertions | `assert(cond)`, `assert-eq(actual, expected)` — failure stops the program with both values shown; `handle` cannot catch it, so no effect is needed |
 | For-loops | `for x in list do expr`, `for x in list if pred do expr`, `for x in list fold acc = init do expr` |
 
 ### Standard Library (module-qualified, always available)
@@ -241,7 +356,7 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 
 | Function | Signature | Purpose |
 |----------|-----------|---------|
-| `spawn` | `(() -> a) -> <async> Future[a]` | Spawn task (runs in parallel goroutine) |
+| `spawn` | `(() -> <e> a) -> <e, async> Future[a]` | Spawn task (runs in parallel goroutine) |
 | `await` | `Future[a] -> <async> a` | Wait for result |
 | `channel` | `Int -> <async> (Sender[a], Receiver[a])` | Create channel with buffer capacity n; `channel(0)` is a rendezvous channel (send blocks until a receiver is ready — real backpressure) |
 | `send` | `(Sender[a], a) -> <async> ()` | Send value (blocks when buffer full; raises `"channel closed"` if closed) |
@@ -249,12 +364,12 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 | `try-recv` | `Receiver[a] -> <async> Option[a]` | Non-blocking receive |
 | `recv-opt` | `Receiver[a] -> <async> Option[a]` | Blocking receive: `Some(v)`, or `None` once closed and drained — the idiomatic drain loop |
 | `iter-recv` | `Receiver[a] -> <async> Iterator[a]` | Channel as lazy iterator (receivers also work directly in `for x in rx` and all `iter.*` combinators) |
-| `select-wait` | `[(source, a -> b)] -> <async> b` | Block until first ready arm; source is a `Receiver` (handler gets value), `Future` (handler gets result), or `Int` timeout in ms (handler gets `()`). Raises `"channel closed"` if every channel arm closes with no timeout arm |
+| `select-wait` | `[(source, a -> <e> b)] -> <e, async> b` | Block until first ready arm; source is a `Receiver` (handler gets value), `Future` (handler gets result), or `Int` timeout in ms (handler gets `()`). Raises `"channel closed"` if every channel arm closes with no timeout arm |
 | `close-sender` | `Sender[a] -> <async> ()` | Close sender half (wakes blocked senders/receivers) |
 | `close-receiver` | `Receiver[a] -> <async> ()` | Close receiver half |
 | `sleep` | `Int -> <async> ()` | Sleep milliseconds (interruptible) |
-| `task-group` | `(() -> a) -> <async> a` | Structured concurrency (cancels children on failure) |
-| `shield` | `(() -> a) -> <async> a` | Cancellation protection |
+| `task-group` | `(() -> <e> a) -> <e, async> a` | Structured concurrency (cancels children on failure) |
+| `shield` | `(() -> <e> a) -> <e, async> a` | Cancellation protection |
 | `http.set-timeout` | `Int -> <io> ()` | Set HTTP timeout in ms (default: 30000) |
 
 ### Mutable State (Refs & TVars)
@@ -267,7 +382,7 @@ Refs are mutable reference cells. TVars are transactional variables for STM.
 | `ref-read` | `Ref[a] -> a` | Read current value |
 | `ref-write` | `(Ref[a], a) -> ()` | Overwrite value |
 | `ref-cas` | `(Ref[a], a, a) -> (Bool, a)` | Compare-and-swap: if current == expected, set new; returns (success, old) |
-| `ref-modify` | `(Ref[a], (a) -> a) -> a` | Apply function to ref value, return new value |
+| `ref-modify` | `(Ref[a], a -> <e> a) -> <e> a` | Apply function to ref value, return new value |
 | `ref-close` | `Ref[a] -> ()` | Close ref (affine cleanup) |
 | `ref-swap` | `(Ref[a], a) -> a` | Swap value, return old |
 | `tvar-new` | `a -> TVar[a]` | Create transactional variable |
@@ -275,20 +390,22 @@ Refs are mutable reference cells. TVars are transactional variables for STM.
 | `tvar-write` | `(TVar[a], a) -> ()` | Write (inside `atomically`) |
 | `tvar-take` | `TVar[a] -> a` | Take value (empties cell) |
 | `tvar-put` | `(TVar[a], a) -> ()` | Put value (cell must be empty) |
-| `atomically` | `(() -> a) -> a` | Run STM transaction |
-| `or-else` | `(() -> a, () -> a) -> a` | Try first, fall back to second on `retry()` |
+| `atomically` | `(() -> <e> a) -> <e> a` | Run STM transaction |
+| `or-else` | `(() -> <e> a, () -> <f> a) -> <e, f> a` | Try first, fall back to second on `retry()` |
 | `retry` | `() -> a` | Abort current STM branch |
 
 ### Common Types
 
-`Option` and `Ordering` are used by many builtins but must be declared in your program if you pattern match on them:
+`Option` and `Ordering` are built in: construct them and match on them without declaring them.
 
 ```
 type Option<a> = Some(a) | None
 type Ordering = Lt | Eq_ | Gt
 ```
 
-Functions that return `Option`: `json.get`, `env.get`, `col.nth`, `col.find`, `iter.find`, `iter.first`, `iter.last`, `iter.nth`, `iter.min`, `iter.max`, `str.int`, `str.rat`, `cli.get`, `cli.pos`, `try-recv`, `recv-opt`.
+Functions that return `Option`: `json.get`, `env.get`, `col.nth`, `col.find`, `iter.find`, `iter.first`, `iter.last`, `iter.nth`, `iter.min`, `iter.max`, `str.int`, `str.rat`, `cli.get`, `cli.pos`, `try-recv`, `recv-opt`. Unwrap the result before using it: `col.nth(xs, 0) + 1` is a type error. By contrast `head`, `get`, `str.get`, `col.min` and `col.max` stop the program when there is no such element, and `str.idx`/`str.ridx` return -1.
+
+Record results: `proc.run` returns `{code: Int, stdout: Str, stderr: Str}`, the `http` calls `{status: Int, body: Str, headers: [(Str, Str)]}`, and `dt` functions `{year, month, day, hour, min, sec: Int, tz: Str}`.
 
 ### Error Handling
 
@@ -310,6 +427,25 @@ fetch : (url: Str) -> <io> Str =
   }
 ```
 
+A `raise` that no `handle` catches stops the program with exit code 1 and
+`uncaught raise: <message>`. `proc.exit(code)` ends the program from any
+task: printed output is kept, handlers do not see it, and with `--json` the
+envelope carries `"exit_code"`.
+
+### Testing
+
+```
+test "adds" = assert-eq(add(1, 2), 3)
+test "positive" = add(1, 2) > 0
+```
+
+`clank test` runs every `test` declaration and every `test_*` function. A
+test fails when its body is `false`, when an assertion fails, or when it
+stops with an error. Test bodies are type-checked and may perform any
+effect. A file that does not parse, link or type-check fails the run. With
+no arguments it covers all files under `test/` plus any other `.clk` file
+in the project that declares tests.
+
 ### Package Management
 
 Packages are declared in `clank.pkg` at the project root:
@@ -320,13 +456,30 @@ version = "0.1.0"
 
 [deps]
 utils = { github = "user/clank-utils", version = "1.2.0" }
+nightly = { github = "user/nightly", rev = "main" }
+utils as other-utils = { github = "someone/utils", version = "0.3.0" }
 local-lib = { path = "../lib" }
+
+[dev-deps]
+check = { github = "user/check" }
 ```
 
 Dependencies come straight from GitHub URLs or local paths — no registry,
-no package manager account. `clank pkg add github.com/user/repo` fetches,
-caches, and records the dep in one step; `clank pkg install` restores
-everything after a fresh clone.
+no package manager account. `clank pkg add user/repo` picks the newest
+release, downloads it with everything it needs, and prints the `use` line and
+the exported functions. `clank pkg install` restores everything after a clone.
+
+- `version` is always one full `X.Y.Z` and means "this or later, same major".
+  The highest minimum anyone asks for is used, never something newer. Ranges
+  are errors. Two majors of one repository in one program are a conflict.
+- `rev` is one exact tag, branch or commit; with neither, the newest release
+  (or the default branch, if there are none), unless another package asks for
+  a version. A `rev` in your own `clank.pkg` overrides what packages ask for.
+- `clank.lock` records the commit and content hash of every package. Commit
+  it. `run`, `check` and `test` use exactly what it says and never change it;
+  `pkg add`, `install`, `update` and `remove` do.
+- `[dev-deps]` are importable only from `clank test`.
+- A program can import only what its own `clank.pkg` declares.
 
 Importing an external package uses the `&` sigil, keeping external names
 visually distinct from local modules. A package is one flat namespace —
@@ -358,7 +511,7 @@ area : (s: Shape) -> <> Rat =
     Rect(w, h) => w * h
   }
 
-main : () -> <io> () =
+main : () -> <io, exn> () =
   let shapes = [Circle(5.0), Rect(3.0, 4.0)]
   let areas = map(shapes, fn(s) => area(s))
   for a in areas do print("area: ${a}")

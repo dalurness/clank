@@ -82,7 +82,7 @@ main : () -> <io> () =
   print(show(factorial(10)))
 ```
 
-Every function declares its effect row. `<>` means pure; `<io>` means performs I/O.
+Every function declares its effect row. `<>` means pure; `<io>` means performs I/O. Effect rows are inferred and enforced: the checker tracks the effects of builtin calls (`print`→`<io>`, `fs.read`→`<io, exn>`, `spawn`→`<async>`) and propagates them through calls and higher-order functions, so an under-declared row is a compile error (E401).
 
 ### Sum types and pattern matching
 
@@ -103,7 +103,7 @@ main : () -> <io> () =
 ### Pipelines, lambdas, and stdlib
 
 ```clank
-main : () -> <io> () =
+main : () -> <io, exn> () =
   # Read a JSON config file
   let data = fs.read("config.json")
   let config = json.dec(data)
@@ -197,10 +197,11 @@ clank lint <file>                      # Lint source code
 clank test [files...]                  # Run tests
 clank doc [target]                     # List/search/show docs
 clank pkg init [<name>]                # Create a new clank.pkg
-clank pkg add <target>                 # Add a dep (github URL/slug or ./path)
-clank pkg install                      # Fetch + resolve + lockfile + lint
-clank pkg update [<name>]              # Refresh unpinned deps to latest
-clank pkg list                         # List resolved deps
+clank pkg add <target>                 # Add a dep (user/repo[@1.2.0] or ./path)
+clank pkg install [--locked]           # Download what clank.lock lists
+clank pkg update [<name>]              # Move deps to newest compatible release
+clank pkg list                         # List every package in use
+clank pkg versions <user/repo>         # List a repository's releases
 clank pkg remove <name>                # Remove a dep
 clank pretty <file>                    # Expand terse identifiers
 clank terse <file>                     # Compress to terse form
@@ -213,12 +214,16 @@ clank update                           # Self-update to the latest release
 All commands support `--json` for structured output. Use
 `clank <command> --help` for per-command documentation.
 
-Adding a github dep fetches it immediately — no `--name`, no
-separate `install`/`resolve` steps:
+Adding a GitHub dep downloads it and everything it needs, then prints how to
+import it and what it exports:
 
 ```bash
-clank pkg add github.com/user/repo       # fetches, caches, resolves, done
+clank pkg add user/repo                  # newest release
+clank pkg add user/repo@1.2.0            # 1.2.0 or later, same major version
 ```
+
+`clank.lock` records the exact commit and content hash of every package, so a
+program runs with the same code everywhere. Commit it with `clank.pkg`.
 
 Importing an external package uses the `&` sigil so it's always
 visually distinct from local files:

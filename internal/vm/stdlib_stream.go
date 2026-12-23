@@ -29,7 +29,7 @@ func (vm *VM) builtinFsStreamLines() error {
 	}
 	scanner := bufio.NewScanner(f)
 	done := false
-	vm.push(vm.newIterWithCleanup(func() *Value {
+	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
@@ -73,7 +73,7 @@ func (vm *VM) builtinHttpStreamLines() error {
 	}
 	scanner := bufio.NewScanner(resp.Body)
 	done := false
-	vm.push(vm.newIterWithCleanup(func() *Value {
+	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
@@ -112,7 +112,7 @@ func (vm *VM) builtinProcStream() error {
 	}
 	scanner := bufio.NewScanner(stdout)
 	done := false
-	vm.push(vm.newIterWithCleanup(func() *Value {
+	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
@@ -147,7 +147,7 @@ func (vm *VM) builtinStdinLines() error {
 		scanner = bufio.NewScanner(reader)
 	}
 	done := false
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if done {
 			return nil
 		}

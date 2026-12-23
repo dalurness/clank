@@ -1,1016 +1,718 @@
-// Package formatter pretty-prints a Clank AST back to canonical source.
-// Enforces: 2-space indent, blank lines between top-level defs,
-// sorted imports, one-per-line params if >80 chars, aligned match arms.
+// Package formatter lays out Clank source canonically.
+//
+// It works on tokens, not on the syntax tree: every token and comment is
+// written back exactly as it was, in the same order and with the author's
+// line breaks. Only the whitespace between them changes. That keeps comments
+// where they are and string literals (including interpolation) as written.
+//
+// The rules: 2-space indentation, one blank line between top-level
+// declarations and at most one elsewhere, normal operator and comma spacing,
+// aligned match arms, sorted import lists, and one parameter per line for
+// signatures over 80 characters.
 package formatter
 
 import (
-	"fmt"
+	"errors"
+	"reflect"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dalurness/clank/internal/ast"
+	"github.com/dalurness/clank/internal/lexer"
+	"github.com/dalurness/clank/internal/parser"
+	"github.com/dalurness/clank/internal/token"
 )
 
-// Comment is a source comment with its line number.
-type Comment struct {
-	Line int
-	Text string
+const maxWidth = 80
+
+// ErrUnsafe means the formatted text did not read back as the same program.
+// It is a formatter bug; the caller must keep the original source.
+var ErrUnsafe = errors.New("formatting would change the program; file left as it was (this is a bug in clank fmt)")
+
+// Format returns the canonical layout of source. It fails when source does
+// not parse, or with ErrUnsafe when the result does not parse to the same
+// program with the same comments. A file with Windows line endings keeps
+// them.
+func Format(source string) (string, error) {
+	source = strings.TrimPrefix(source, "\xef\xbb\xbf")
+	if n := strings.Count(source, "\r\n"); n > 0 && n == strings.Count(source, "\n") {
+		out, err := Format(strings.ReplaceAll(source, "\r\n", "\n"))
+		return strings.ReplaceAll(out, "\n", "\r\n"), err
+	}
+	before, err := read(source)
+	if err != nil {
+		return "", err
+	}
+	out := layout(before)
+	after, err := read(out)
+	if err != nil || !sameProgram(before, after) {
+		return "", ErrUnsafe
+	}
+	return out, nil
 }
 
-// ExtractComments extracts comments from source, preserving their line numbers.
-func ExtractComments(source string) []Comment {
-	var comments []Comment
-	lines := strings.Split(source, "\n")
-	for i, line := range lines {
-		trimmed := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(trimmed, "#") {
-			comments = append(comments, Comment{Line: i + 1, Text: line})
+// file is a source file read into the form the layout works on.
+type file struct {
+	program *ast.Program
+	items   []item
+}
+
+// item is a token, a whole string literal, or a comment.
+type item struct {
+	text    string
+	tag     token.Tag
+	comment bool
+	line    int // source line it starts on
+	col     int // source column it starts at
+	breaks  int // newlines between the previous item and this one
+	gap     int // blanks between them when breaks is 0
+	pad     int // extra spaces in front, for alignment
+}
+
+func (it item) is(text string) bool {
+	return !it.comment && it.tag != token.Str && it.text == text
+}
+
+func (it item) isOpen() bool  { return it.is("(") || it.is("[") || it.is("{") }
+func (it item) isClose() bool { return it.is(")") || it.is("]") || it.is("}") }
+
+// endsValue reports whether an operator after it is binary.
+func (it item) endsValue() bool {
+	switch it.tag {
+	case token.Int, token.Rat, token.Str, token.Bool, token.Ident:
+		return !it.comment
+	}
+	return it.isClose() || it.is("Self")
+}
+
+func read(source string) (*file, error) {
+	tokens, lexErr := lexer.Lex(source)
+	if lexErr != nil {
+		return nil, lexErr
+	}
+	program, parseErr := parser.Parse(tokens)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+
+	lineStart := []int{0}
+	for i := 0; i < len(source); i++ {
+		if source[i] == '\n' {
+			lineStart = append(lineStart, i+1)
 		}
 	}
-	return comments
-}
+	offset := func(line, col int) int { return lineStart[line-1] + col - 1 }
 
-// Format formats a program AST back to canonical source, preserving comments.
-func Format(program *ast.Program, source string) string {
-	comments := ExtractComments(source)
-	var out []string
-	topLevels := program.TopLevels
-	commentIdx := 0
-
-	for i, tl := range topLevels {
-		tlLine := tl.TopLoc().Line
-
-		// Collect comments that belong before this top-level
-		var preComments []Comment
-		for commentIdx < len(comments) && comments[commentIdx].Line < tlLine {
-			preComments = append(preComments, comments[commentIdx])
-			commentIdx++
-		}
-
-		if i > 0 {
-			out = append(out, "")
-		}
-
-		// Emit pre-comments with internal blank lines preserved
-		for c, cm := range preComments {
-			if c > 0 {
-				prevLine := preComments[c-1].Line
-				if cm.Line-prevLine > 1 {
-					out = append(out, "")
+	f := &file{program: program}
+	pos := 0
+	// readGap turns the text between two tokens into comments, and returns
+	// the line breaks and blanks left in front of the next token.
+	readGap := func(end int) (breaks, gap int) {
+		for pos < end {
+			switch source[pos] {
+			case '\n':
+				breaks++
+				gap = 0
+			case '#':
+				stop := pos
+				for stop < end && source[stop] != '\n' {
+					stop++
 				}
+				line := sort.SearchInts(lineStart, pos+1) // count of starts <= pos
+				f.items = append(f.items, item{
+					text:    strings.TrimRight(source[pos:stop], " \t\r"),
+					comment: true,
+					line:    line,
+					col:     pos - lineStart[line-1] + 1,
+					breaks:  breaks,
+					gap:     gap,
+				})
+				breaks, gap = 0, 0
+				pos = stop
+				continue
+			default:
+				gap++
 			}
-			out = append(out, cm.Text)
+			pos++
 		}
-
-		// Gap between comments and definition
-		if len(preComments) > 0 {
-			lastCommentLine := preComments[len(preComments)-1].Line
-			if tlLine-lastCommentLine > 1 {
-				out = append(out, "")
-			}
-		}
-
-		out = append(out, formatTopLevel(tl))
+		return breaks, gap
 	}
 
-	// Trailing comments
-	if commentIdx < len(comments) {
-		out = append(out, "")
-		for commentIdx < len(comments) {
-			out = append(out, comments[commentIdx].Text)
-			commentIdx++
-		}
-	}
-
-	return strings.Join(out, "\n") + "\n"
-}
-
-// ── Effect ref helpers ──
-
-func formatEffectRef(ref ast.EffectRef) string {
-	if len(ref.Args) > 0 {
-		return fmt.Sprintf("%s<%s>", ref.Name, strings.Join(ref.Args, ", "))
-	}
-	return ref.Name
-}
-
-// ── Top-level formatters ──
-
-func formatTopLevel(tl ast.TopLevel) string {
-	switch d := tl.(type) {
-	case ast.TopModDecl:
-		return "mod " + strings.Join(d.Path, ".")
-	case ast.TopUseDecl:
-		return formatUseDecl(d)
-	case ast.TopDefinition:
-		return formatDefinition(d)
-	case ast.TopTypeDecl:
-		return formatTypeDecl(d)
-	case ast.TopEffectDecl:
-		return formatEffectDecl(d)
-	case ast.TopEffectAlias:
-		return formatEffectAlias(d)
-	case ast.TopTestDecl:
-		return formatTestDecl(d)
-	case ast.TopInterfaceDecl:
-		return formatInterfaceDecl(d)
-	case ast.TopImplBlock:
-		return formatImplBlock(d)
-	}
-	return ""
-}
-
-func formatUseDecl(d ast.TopUseDecl) string {
-	path := strings.Join(d.Path, ".")
-	sorted := make([]ast.ImportItem, len(d.Imports))
-	copy(sorted, d.Imports)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Name < sorted[j].Name
-	})
-	var parts []string
-	for _, item := range sorted {
-		if item.Alias != "" {
-			parts = append(parts, fmt.Sprintf("%s as %s", item.Name, item.Alias))
-		} else {
-			parts = append(parts, item.Name)
-		}
-	}
-	return fmt.Sprintf("use %s (%s)", path, strings.Join(parts, ", "))
-}
-
-func formatDefinition(d ast.TopDefinition) string {
-	pub := ""
-	if d.Pub {
-		pub = "pub "
-	}
-	sig := formatTypeSig(d.Sig)
-	header := fmt.Sprintf("%s%s : %s =", pub, d.Name, sig)
-
-	// Special case: body is a block
-	if blk, ok := d.Body.(ast.ExprBlock); ok {
-		blkInline := formatBlock(blk, 0)
-		if !strings.Contains(blkInline, "\n") && len(header)+1+len(blkInline) <= 80 {
-			return header + " " + blkInline
-		}
-		blkStr := formatBlock(blk, 2)
-		return header + " " + strings.TrimLeft(blkStr, " ")
-	}
-
-	body := formatExprBody(d.Body, 2, true)
-	return header + "\n" + body
-}
-
-func formatTestDecl(d ast.TopTestDecl) string {
-	header := fmt.Sprintf("test %q =", d.Name)
-	body := formatExprBody(d.Body, 2, true)
-	return header + "\n" + body
-}
-
-func formatInterfaceDecl(d ast.TopInterfaceDecl) string {
-	pub := ""
-	if d.Pub {
-		pub = "pub "
-	}
-	typeParams := ""
-	if len(d.TypeParams) > 0 {
-		typeParams = "<" + strings.Join(d.TypeParams, ", ") + ">"
-	}
-	supers := ""
-	if len(d.Supers) > 0 {
-		supers = " : " + strings.Join(d.Supers, " + ")
-	}
-	var methods []string
-	for _, m := range d.Methods {
-		methods = append(methods, fmt.Sprintf("  %s : %s", m.Name, formatTypeSig(m.Sig)))
-	}
-	return fmt.Sprintf("%sinterface %s%s%s {\n%s\n}", pub, d.Name, typeParams, supers, strings.Join(methods, ",\n"))
-}
-
-func formatImplBlock(d ast.TopImplBlock) string {
-	typeArgs := ""
-	if len(d.TypeArgs) > 0 {
-		var parts []string
-		for _, ta := range d.TypeArgs {
-			parts = append(parts, formatTypeExpr(ta))
-		}
-		typeArgs = "<" + strings.Join(parts, ", ") + ">"
-	}
-	forType := formatTypeExpr(d.ForType)
-	constraints := ""
-	if len(d.Constraints) > 0 {
-		var parts []string
-		for _, c := range d.Constraints {
-			parts = append(parts, fmt.Sprintf("%s %s", c.Interface, c.TypeParam))
-		}
-		constraints = " where " + strings.Join(parts, ", ")
-	}
-	var methods []string
-	for _, m := range d.Methods {
-		body := formatExprBody(m.Body, 2, false)
-		methods = append(methods, fmt.Sprintf("  %s = %s", m.Name, strings.TrimSpace(body)))
-	}
-	return fmt.Sprintf("impl %s%s for %s%s {\n%s\n}", d.Interface, typeArgs, forType, constraints, strings.Join(methods, "\n"))
-}
-
-func formatTypeDecl(d ast.TopTypeDecl) string {
-	pub := ""
-	if d.Pub {
-		pub = "pub "
-	}
-	typeParams := ""
-	if len(d.TypeParams) > 0 {
-		typeParams = "<" + strings.Join(d.TypeParams, ", ") + ">"
-	}
-	var variants []string
-	for _, v := range d.Variants {
-		variants = append(variants, formatVariant(v))
-	}
-
-	singleLine := fmt.Sprintf("%stype %s%s = %s", pub, d.Name, typeParams, strings.Join(variants, " | "))
-	if len(singleLine) <= 80 {
-		return singleLine
-	}
-
-	lines := []string{fmt.Sprintf("%stype %s%s", pub, d.Name, typeParams)}
-	for i, v := range variants {
-		prefix := "  | "
-		if i == 0 {
-			prefix = "  = "
-		}
-		lines = append(lines, prefix+v)
-	}
-	return strings.Join(lines, "\n")
-}
-
-func formatVariant(v ast.Variant) string {
-	if len(v.Fields) == 0 {
-		return v.Name
-	}
-	var parts []string
-	for _, f := range v.Fields {
-		parts = append(parts, formatTypeExpr(f))
-	}
-	return fmt.Sprintf("%s(%s)", v.Name, strings.Join(parts, ", "))
-}
-
-func formatEffectDecl(d ast.TopEffectDecl) string {
-	pub := ""
-	if d.Pub {
-		pub = "pub "
-	}
-	if len(d.Ops) == 0 {
-		return fmt.Sprintf("%seffect %s {}", pub, d.Name)
-	}
-	lines := []string{fmt.Sprintf("%seffect %s {", pub, d.Name)}
-	for i, op := range d.Ops {
-		comma := ""
-		if i < len(d.Ops)-1 {
-			comma = ","
-		}
-		lines = append(lines, "  "+formatOpSig(op)+comma)
-	}
-	lines = append(lines, "}")
-	return strings.Join(lines, "\n")
-}
-
-func formatEffectAlias(d ast.TopEffectAlias) string {
-	pub := ""
-	if d.Pub {
-		pub = "pub "
-	}
-	params := ""
-	if len(d.Params) > 0 {
-		params = "<" + strings.Join(d.Params, ", ") + ">"
-	}
-	var effs []string
-	for _, e := range d.Effects {
-		effs = append(effs, formatEffectRef(e))
-	}
-	effects := strings.Join(effs, ", ")
-	if len(d.Subtracted) > 0 {
-		var subs []string
-		for _, s := range d.Subtracted {
-			subs = append(subs, formatEffectRef(s))
-		}
-		effects += " \\ " + strings.Join(subs, ", ")
-	}
-	return fmt.Sprintf("%seffect alias %s%s = <%s>", pub, d.Name, params, effects)
-}
-
-func formatOpSig(op ast.OpSig) string {
-	sig := op.Sig
-	if len(sig.Params) == 0 {
-		return fmt.Sprintf("%s : () -> %s", op.Name, formatTypeExpr(sig.ReturnType))
-	}
-	paramType := sig.Params[0].Type
-	return fmt.Sprintf("%s : %s -> %s", op.Name, formatTypeExpr(paramType), formatTypeExpr(sig.ReturnType))
-}
-
-// ── Type signature ──
-
-func formatTypeSig(sig ast.TypeSig) string {
-	var params []string
-	for _, p := range sig.Params {
-		params = append(params, fmt.Sprintf("%s: %s", p.Name, formatTypeExprAsParam(p.Type)))
-	}
-	effects := ""
-	if len(sig.Effects) > 0 {
-		var effs []string
-		for _, e := range sig.Effects {
-			effs = append(effs, formatEffectRef(e))
-		}
-		effects = strings.Join(effs, ", ")
-	}
-	if len(sig.Subtracted) > 0 {
-		var subs []string
-		for _, s := range sig.Subtracted {
-			subs = append(subs, formatEffectRef(s))
-		}
-		effects += " \\ " + strings.Join(subs, ", ")
-	}
-	ret := formatTypeExpr(sig.ReturnType)
-
-	singleLine := fmt.Sprintf("(%s) -> <%s> %s", strings.Join(params, ", "), effects, ret)
-	if len(singleLine) <= 80 {
-		return singleLine
-	}
-
-	// Multi-line params
-	var paramLines []string
-	for i, p := range params {
-		suffix := ","
-		if i == len(params)-1 {
-			suffix = ""
-		}
-		paramLines = append(paramLines, "  "+p+suffix)
-	}
-	return fmt.Sprintf("(\n%s\n) -> <%s> %s", strings.Join(paramLines, "\n"), effects, ret)
-}
-
-// ── Type expressions ──
-
-func formatTypeExprAsParam(t ast.TypeExpr) string {
-	if _, ok := t.(ast.TypeFn); ok {
-		return "(" + formatTypeExpr(t) + ")"
-	}
-	return formatTypeExpr(t)
-}
-
-func formatTypeExpr(t ast.TypeExpr) string {
-	switch te := t.(type) {
-	case ast.TypeName:
-		return te.Name
-	case ast.TypeList:
-		return "[" + formatTypeExpr(te.Element) + "]"
-	case ast.TypeTuple:
-		if len(te.Elements) == 0 {
-			return "()"
-		}
-		var parts []string
-		for _, el := range te.Elements {
-			parts = append(parts, formatTypeExpr(el))
-		}
-		return "(" + strings.Join(parts, ", ") + ")"
-	case ast.TypeRecord:
-		var fields []string
-		for _, f := range te.Fields {
-			tagPrefix := ""
-			for _, tag := range f.Tags {
-				tagPrefix += "@" + tag + " "
-			}
-			fields = append(fields, tagPrefix+f.Name+": "+formatTypeExpr(f.Type))
-		}
-		fieldStr := strings.Join(fields, ", ")
-		if te.RowVar != "" {
-			if fieldStr != "" {
-				return "{" + fieldStr + " | " + te.RowVar + "}"
-			}
-			return "{" + te.RowVar + "}"
-		}
-		return "{" + fieldStr + "}"
-	case ast.TypeTagProject:
-		return formatTypeExpr(te.Base) + " @" + te.TagName
-	case ast.TypeTypeFilter:
-		return formatTypeExpr(te.Base) + " : " + formatTypeExpr(te.FilterType)
-	case ast.TypePick:
-		var names []string
-		for _, n := range te.FieldNames {
-			names = append(names, fmt.Sprintf("%q", n))
-		}
-		return fmt.Sprintf("Pick<%s, %s>", formatTypeExpr(te.Base), strings.Join(names, " | "))
-	case ast.TypeOmit:
-		var names []string
-		for _, n := range te.FieldNames {
-			names = append(names, fmt.Sprintf("%q", n))
-		}
-		return fmt.Sprintf("Omit<%s, %s>", formatTypeExpr(te.Base), strings.Join(names, " | "))
-	case ast.TypeUnion:
-		return formatTypeExpr(te.Left) + " | " + formatTypeExpr(te.Right)
-	case ast.TypeFn:
-		param := formatTypeExpr(te.Param)
-		result := formatTypeExpr(te.Result)
-		if len(te.Effects) > 0 {
-			var effs []string
-			for _, e := range te.Effects {
-				effs = append(effs, formatEffectRef(e))
-			}
-			effStr := strings.Join(effs, ", ")
-			if len(te.Subtracted) > 0 {
-				var subs []string
-				for _, s := range te.Subtracted {
-					subs = append(subs, formatEffectRef(s))
-				}
-				effStr += " \\ " + strings.Join(subs, ", ")
-			}
-			return fmt.Sprintf("%s -> <%s> %s", param, effStr, result)
-		}
-		return param + " -> " + result
-	case ast.TypeGeneric:
-		var args []string
-		for _, a := range te.Args {
-			args = append(args, formatTypeExpr(a))
-		}
-		return fmt.Sprintf("%s<%s>", te.Name, strings.Join(args, ", "))
-	case ast.TypeRefined:
-		return formatTypeExpr(te.Base) + " where " + te.Predicate
-	case ast.TypeBorrow:
-		return "&" + formatTypeExpr(te.Inner)
-	}
-	return ""
-}
-
-// ── Expression formatting ──
-
-func formatExpr(expr ast.Expr, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	switch e := expr.(type) {
-	case ast.ExprLiteral:
-		return pad + formatLiteral(e)
-	case ast.ExprVar:
-		return pad + e.Name
-	case ast.ExprLet:
-		return formatLet(e, indent, false)
-	case ast.ExprLetPattern:
-		return formatLetPattern(e, indent, false)
-	case ast.ExprIf:
-		return formatIf(e, indent)
-	case ast.ExprMatch:
-		return formatMatch(e, indent)
-	case ast.ExprLambda:
-		return formatLambda(e, indent)
-	case ast.ExprApply:
-		return formatApply(e, indent)
-	case ast.ExprPipeline:
-		return formatPipeline(e, indent)
-	case ast.ExprInfix:
-		return formatInfix(e, indent)
-	case ast.ExprUnary:
-		return pad + e.Op + formatExprInline(e.Operand)
-	case ast.ExprBlock:
-		return formatBlock(e, indent)
-	case ast.ExprFor:
-		return formatFor(e, indent)
-	case ast.ExprHandle:
-		return formatHandle(e, indent)
-	case ast.ExprPerform:
-		return pad + "perform " + formatExprInline(e.Expr)
-	case ast.ExprList:
-		return formatList(e, indent)
-	case ast.ExprTuple:
-		var parts []string
-		for _, el := range e.Elements {
-			parts = append(parts, formatExprInline(el))
-		}
-		return pad + "(" + strings.Join(parts, ", ") + ")"
-	case ast.ExprRecord:
-		return formatRecord(e, indent)
-	case ast.ExprRecordUpdate:
-		return formatRecordUpdate(e, indent)
-	case ast.ExprFieldAccess:
-		return pad + formatExprInline(e.Object) + "." + e.Field
-	case ast.ExprRange:
-		op := ".."
-		if e.Inclusive {
-			op = "..="
-		}
-		return pad + formatExprInline(e.Start) + op + formatExprInline(e.End)
-	case ast.ExprBorrow:
-		return pad + "&" + formatExprInline(e.Expr)
-	case ast.ExprClone:
-		return pad + "clone " + formatExprInline(e.Expr)
-	case ast.ExprDiscard:
-		return pad + "discard " + formatExprInline(e.Expr)
-	}
-	return ""
-}
-
-func formatExprInline(expr ast.Expr) string {
-	return formatExpr(expr, 0)
-}
-
-func formatLiteral(e ast.ExprLiteral) string {
-	switch lit := e.Value.(type) {
-	case ast.LitInt:
-		return fmt.Sprintf("%d", lit.Value)
-	case ast.LitRat:
-		s := fmt.Sprintf("%g", lit.Value)
-		if !strings.Contains(s, ".") {
-			s += ".0"
-		}
-		return s
-	case ast.LitBool:
-		if lit.Value {
-			return "true"
-		}
-		return "false"
-	case ast.LitStr:
-		return fmt.Sprintf("%q", lit.Value)
-	case ast.LitUnit:
-		return "()"
-	}
-	return ""
-}
-
-func escapeStr(s string) string {
-	s = strings.ReplaceAll(s, "\\", "\\\\")
-	s = strings.ReplaceAll(s, "\"", "\\\"")
-	s = strings.ReplaceAll(s, "\n", "\\n")
-	s = strings.ReplaceAll(s, "\t", "\\t")
-	return s
-}
-
-func formatLet(e ast.ExprLet, indent int, isTopBody bool) string {
-	pad := strings.Repeat(" ", indent)
-
-	// Implicit sequence: let _ = expr in body
-	if e.Name == "_" && e.Body != nil {
-		valStr := formatExprInline(e.Value)
-		bodyStr := formatExprBody(e.Body, indent, isTopBody)
-		return pad + valStr + "\n" + bodyStr
-	}
-
-	if e.Body == nil {
-		valStr := formatExprAtIndent(e.Value, indent+2)
-		return pad + "let " + e.Name + " = " + valStr
-	}
-
-	if isTopBody {
-		valStr := formatExprAtIndent(e.Value, indent+2)
-		bodyStr := formatExprBody(e.Body, indent, true)
-		return pad + "let " + e.Name + " = " + valStr + "\n" + bodyStr
-	}
-
-	// Inline let-in
-	valStr := formatExprInline(e.Value)
-	bodyStr := formatExprInline(e.Body)
-	return pad + "let " + e.Name + " = " + valStr + " in " + bodyStr
-}
-
-func formatLetPattern(e ast.ExprLetPattern, indent int, isTopBody bool) string {
-	pad := strings.Repeat(" ", indent)
-	patStr := formatPatternInline(e.Pattern)
-
-	if e.Body == nil {
-		valStr := formatExprAtIndent(e.Value, indent+2)
-		return pad + "let " + patStr + " = " + valStr
-	}
-
-	if isTopBody {
-		valStr := formatExprAtIndent(e.Value, indent+2)
-		bodyStr := formatExprBody(e.Body, indent, true)
-		return pad + "let " + patStr + " = " + valStr + "\n" + bodyStr
-	}
-
-	valStr := formatExprInline(e.Value)
-	bodyStr := formatExprInline(e.Body)
-	return pad + "let " + patStr + " = " + valStr + " in " + bodyStr
-}
-
-func formatExprAtIndent(expr ast.Expr, indent int) string {
-	inline := formatExprInline(expr)
-	if !strings.Contains(inline, "\n") {
-		return inline
-	}
-	full := formatExpr(expr, indent)
-	return strings.TrimLeft(full, " ")
-}
-
-func formatExprBody(expr ast.Expr, indent int, isTopBody bool) string {
-	if e, ok := expr.(ast.ExprLet); ok {
-		return formatLet(e, indent, isTopBody)
-	}
-	if e, ok := expr.(ast.ExprLetPattern); ok {
-		return formatLetPattern(e, indent, isTopBody)
-	}
-	return formatExpr(expr, indent)
-}
-
-func formatIf(e ast.ExprIf, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	cond := formatExprInline(e.Cond)
-	then := formatExprInline(e.Then)
-
-	// Chain if-else
-	if elseIf, ok := e.Else.(ast.ExprIf); ok {
-		elseStr := formatIf(elseIf, 0)
-		return pad + "if " + cond + " then " + then + "\n" + pad + "else " + elseStr
-	}
-
-	else_ := formatExprInline(e.Else)
-
-	singleLine := pad + "if " + cond + " then " + then + " else " + else_
-	if len(singleLine) <= 80 && !strings.Contains(then, "\n") && !strings.Contains(else_, "\n") {
-		return singleLine
-	}
-
-	return pad + "if " + cond + " then " + then + "\n" + pad + "else " + else_
-}
-
-func formatMatch(e ast.ExprMatch, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	subject := formatExprInline(e.Subject)
-	lines := []string{pad + "match " + subject + " {"}
-
-	type armText struct {
-		pattern string
-		body    string
-	}
-	var armTexts []armText
-	maxPatLen := 0
-	for _, arm := range e.Arms {
-		p := formatPattern(arm.Pattern)
-		b := formatExprInline(arm.Body)
-		armTexts = append(armTexts, armText{p, b})
-		if len(p) > maxPatLen {
-			maxPatLen = len(p)
-		}
-	}
-
-	for _, arm := range armTexts {
-		padded := arm.pattern + strings.Repeat(" ", maxPatLen-len(arm.pattern))
-		lines = append(lines, pad+"  "+padded+" => "+arm.body)
-	}
-
-	lines = append(lines, pad+"}")
-	return strings.Join(lines, "\n")
-}
-
-func formatLambda(e ast.ExprLambda, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	var params []string
-	for _, p := range e.Params {
-		params = append(params, formatParam(p))
-	}
-	body := formatExprInline(e.Body)
-	return pad + "fn(" + strings.Join(params, ", ") + ") => " + body
-}
-
-func formatParam(p ast.Param) string {
-	if p.Type != nil {
-		return p.Name + ": " + formatTypeExpr(p.Type)
-	}
-	return p.Name
-}
-
-func formatApply(e ast.ExprApply, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	fn := formatExprInline(e.Fn)
-	var args []string
-	for _, a := range e.Args {
-		args = append(args, formatExprInline(a))
-	}
-	return pad + fn + "(" + strings.Join(args, ", ") + ")"
-}
-
-func formatPipeline(e ast.ExprPipeline, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	var parts []string
-	var current ast.Expr = e
-	for {
-		if p, ok := current.(ast.ExprPipeline); ok {
-			parts = append(parts, formatExprInline(p.Right))
-			current = p.Left
-		} else {
-			parts = append(parts, formatExprInline(current))
+	for i := 0; i < len(tokens); {
+		first := tokens[i]
+		if first.Tag == token.EOF {
 			break
 		}
-	}
-	// Reverse
-	for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
-		parts[i], parts[j] = parts[j], parts[i]
-	}
-
-	singleLine := pad + strings.Join(parts, " |> ")
-	if len(singleLine) <= 80 {
-		return singleLine
-	}
-
-	lines := []string{pad + parts[0]}
-	for i := 1; i < len(parts); i++ {
-		lines = append(lines, pad+"  |> "+parts[i])
-	}
-	return strings.Join(lines, "\n")
-}
-
-var precedence = map[string]int{
-	"||": 1,
-	"&&": 2,
-	"==": 3, "!=": 3, "<": 3, ">": 3, "<=": 3, ">=": 3,
-	"++": 4,
-	"+": 5, "-": 5,
-	"*": 6, "/": 6, "%": 6,
-}
-
-func isRightAssoc(op string) bool {
-	return op == "++"
-}
-
-func formatInfix(e ast.ExprInfix, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	left := formatInfixOperand(e.Left, e.Op, "left")
-	right := formatInfixOperand(e.Right, e.Op, "right")
-	return pad + left + " " + e.Op + " " + right
-}
-
-func formatInfixOperand(expr ast.Expr, parentOp string, side string) string {
-	if inf, ok := expr.(ast.ExprInfix); ok {
-		childPrec := precedence[inf.Op]
-		parentPrec := precedence[parentOp]
-		needParens := childPrec < parentPrec ||
-			(childPrec == parentPrec && side == "right" && !isRightAssoc(parentOp)) ||
-			(childPrec == parentPrec && side == "left" && isRightAssoc(parentOp) && inf.Op != parentOp)
-		if needParens {
-			return "(" + formatExprInline(expr) + ")"
+		next := i + 1
+		if first.Tag == token.Str {
+			next = skipString(tokens, i)
 		}
+		last := tokens[next-1]
+		start := offset(first.Loc.Line, first.Loc.Col)
+		end := offset(last.Loc.EndLine, last.Loc.EndCol)
+		breaks, gap := readGap(start)
+		f.items = append(f.items, item{
+			text:   source[start:end],
+			tag:    first.Tag,
+			line:   first.Loc.Line,
+			col:    first.Loc.Col,
+			breaks: breaks,
+			gap:    gap,
+		})
+		pos = end
+		i = next
 	}
-	return formatExprInline(expr)
+	readGap(len(source))
+	return f, nil
 }
 
-func formatBlock(e ast.ExprBlock, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	lines := []string{pad + "{"}
-	for _, expr := range e.Exprs {
-		lines = append(lines, formatExpr(expr, indent+2))
-	}
-	lines = append(lines, pad+"}")
-	return strings.Join(lines, "\n")
-}
-
-func formatFor(e ast.ExprFor, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	result := pad + "for " + formatPatternInline(e.Bind) + " in " + formatExprInline(e.Collection)
-	if e.Guard != nil {
-		result += " if " + formatExprInline(e.Guard)
-	}
-	if e.Fold != nil {
-		result += " fold " + e.Fold.Acc + " = " + formatExprInline(e.Fold.Init)
-	}
-	result += " do " + formatExprInline(e.Body)
-	return result
-}
-
-func formatHandle(e ast.ExprHandle, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	var subjectStr string
-	if nested, ok := e.Expr.(ast.ExprHandle); ok {
-		inner := formatHandle(nested, indent)
-		subjectStr = "(" + strings.TrimLeft(inner, " ") + ")"
-	} else {
-		subjectStr = formatExprInline(e.Expr)
-		if needsParens(e.Expr) {
-			subjectStr = "(" + subjectStr + ")"
-		}
-	}
-	lines := []string{pad + "handle " + subjectStr + " {"}
-	for i, arm := range e.Arms {
-		comma := ""
-		if i < len(e.Arms)-1 {
-			comma = ","
-		}
-		if arm.Name == "return" {
-			paramName := "_"
-			if len(arm.Params) > 0 {
-				paramName = arm.Params[0].Name
+// skipString returns the index after the string literal starting at i. An
+// interpolated string spans many tokens: Str (InterpStart ... InterpEnd Str)*.
+func skipString(tokens []token.Token, i int) int {
+	i++
+	for tokens[i].Tag == token.InterpStart {
+		i++
+		for tokens[i].Tag != token.InterpEnd {
+			if tokens[i].Tag == token.Str {
+				i = skipString(tokens, i)
+			} else {
+				i++
 			}
-			body := formatExprInline(arm.Body)
-			lines = append(lines, pad+"  return "+paramName+" -> "+body+comma)
+		}
+		i += 2 // InterpEnd and the Str that resumes the literal
+	}
+	return i
+}
+
+// ── Layout ──
+
+// line is one output line.
+type line struct {
+	items  []item
+	level  int
+	blank  bool // preceded by a blank line
+	decl   bool // starts a top-level declaration
+	srcCol int
+}
+
+func (l line) commentOnly() bool { return l.items[0].comment }
+
+func layout(f *file) string {
+	if len(f.items) == 0 {
+		return ""
+	}
+	items := append([]item(nil), f.items...)
+	sortImports(items)
+	decls := declLines(f.program)
+	splitLongSignatures(items, decls)
+	lines := splitLines(items, decls)
+	indent(lines)
+	placeBlankLines(lines)
+	alignTrailingComments(lines)
+
+	var b strings.Builder
+	for i, l := range lines {
+		if l.blank && i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(strings.Repeat("  ", l.level))
+		b.WriteString(render(l.items))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func declLines(program *ast.Program) map[int]bool {
+	starts := make(map[int]bool, len(program.TopLevels))
+	for _, tl := range program.TopLevels {
+		starts[tl.TopLoc().Line] = true
+	}
+	return starts
+}
+
+func splitLines(items []item, decls map[int]bool) []line {
+	var lines []line
+	depth := 0
+	for i, it := range items {
+		if i == 0 || it.breaks > 0 || items[i-1].comment {
+			lines = append(lines, line{
+				blank:  it.breaks > 1,
+				decl:   depth == 0 && !it.comment && decls[it.line],
+				srcCol: it.col,
+			})
+		}
+		last := &lines[len(lines)-1]
+		last.items = append(last.items, it)
+		if it.isOpen() {
+			depth++
+		} else if it.isClose() {
+			depth--
+		}
+	}
+	return lines
+}
+
+// frame tracks indentation inside one bracket pair, or at the top of a
+// declaration. Lines directly inside sit one level below the line holding
+// the opening bracket; lines the author indented further sit deeper.
+type frame struct {
+	outer     int   // level of the line holding the opening bracket
+	cols      []int // source columns of the levels in use, shallowest first
+	sawMatch  bool  // a `match` here is waiting for its brace
+	matchBody bool  // the braces of a match
+	arms      []arm
+}
+
+// arm locates the `=>` of a match arm.
+type arm struct {
+	line, arrow, width int
+}
+
+// level places a code line that starts at source column col.
+func (f *frame) level(col int) int {
+	for len(f.cols) > 0 && f.cols[len(f.cols)-1] > col {
+		f.cols = f.cols[:len(f.cols)-1]
+	}
+	if len(f.cols) == 0 || f.cols[len(f.cols)-1] < col {
+		f.cols = append(f.cols, col)
+	}
+	return f.outer + len(f.cols)
+}
+
+// commentLevel places a comment that ends the frame rather than leading into
+// a code line.
+func (f *frame) commentLevel(col int) int {
+	n := 0
+	for n < len(f.cols) && f.cols[n] <= col {
+		n++
+	}
+	return f.outer + max(n, 1)
+}
+
+func indent(lines []line) {
+	frames := []*frame{{}}
+	pending := 0 // first comment line not placed yet
+	inDecl := false
+
+	for i := range lines {
+		l := &lines[i]
+		if l.commentOnly() {
+			continue
+		}
+		if l.decl {
+			placeOuterComments(lines[pending:i], inDecl, frames[0])
+			frames = []*frame{{}}
+		}
+		top := frames[len(frames)-1]
+		closes := l.items[0].isClose()
+		switch {
+		case l.decl:
+			l.level = 0
+		case closes:
+			l.level = top.outer
+		default:
+			l.level = top.level(l.srcCol)
+		}
+		if !l.decl {
+			for c := pending; c < i; c++ {
+				if closes {
+					lines[c].level = top.commentLevel(lines[c].srcCol)
+				} else {
+					lines[c].level = l.level
+				}
+			}
+		}
+		pending = i + 1
+		inDecl = true
+
+		wantArrow := top.matchBody && l.level == top.outer+1 && !l.items[0].is("fn")
+		for j, it := range l.items {
+			cur := frames[len(frames)-1]
+			switch {
+			case it.is("match"):
+				cur.sawMatch = true
+			case it.isOpen():
+				// The brace right after `match` opens a record subject.
+				body := it.is("{") && cur.sawMatch && !(j > 0 && l.items[j-1].is("match"))
+				if body {
+					cur.sawMatch = false
+				}
+				frames = append(frames, &frame{outer: l.level, matchBody: body})
+			case it.isClose():
+				alignArms(lines, cur.arms)
+				frames = frames[:len(frames)-1]
+			case it.is("=>") && wantArrow && cur == top:
+				wantArrow = false
+				top.arms = append(top.arms, arm{i, j, width(render(l.items[:j]))})
+			}
+		}
+	}
+	placeOuterComments(lines[pending:], inDecl, frames[0])
+}
+
+// placeOuterComments places comments between declarations. Indented ones
+// still belong to the declaration above; the first at the left margin and
+// everything after it introduce the next one.
+func placeOuterComments(comments []line, inDecl bool, above *frame) {
+	for i := range comments {
+		if comments[i].srcCol == 1 {
+			inDecl = false
+		}
+		if inDecl {
+			comments[i].level = above.commentLevel(comments[i].srcCol)
 		} else {
-			var paramNames []string
-			for _, p := range arm.Params {
-				paramNames = append(paramNames, p.Name)
+			comments[i].level = 0
+		}
+	}
+}
+
+func alignArms(lines []line, arms []arm) {
+	widest := 0
+	for _, a := range arms {
+		widest = max(widest, a.width)
+	}
+	for _, a := range arms {
+		lines[a.line].items[a.arrow].pad = widest - a.width
+	}
+}
+
+func placeBlankLines(lines []line) {
+	prevDecl := -1
+	margin := -1 // first comment at the left margin since the last code line
+	for i := range lines {
+		l := &lines[i]
+		if i > 0 {
+			prev := lines[i-1].items
+			if prev[len(prev)-1].isOpen() || l.items[0].isClose() {
+				l.blank = false
 			}
-			resume := ""
-			if arm.ResumeName != "" {
-				resume = " resume " + arm.ResumeName
+		}
+		if l.commentOnly() {
+			if l.level == 0 && margin < 0 {
+				margin = i
 			}
-			body := formatExprInline(arm.Body)
-			lines = append(lines, pad+"  "+arm.Name+" "+strings.Join(paramNames, " ")+resume+" -> "+body+comma)
+			continue
+		}
+		if l.decl {
+			if margin >= 0 {
+				lines[margin].blank = true
+			} else if prevDecl < 0 || !(lines[prevDecl].isImport() && l.isImport()) {
+				l.blank = true
+			}
+			prevDecl = i
+		}
+		margin = -1
+	}
+	if margin >= 0 {
+		lines[margin].blank = true
+	}
+}
+
+func (l line) isImport() bool {
+	return l.items[0].is("use") || l.items[0].is("mod")
+}
+
+// alignTrailingComments keeps comments that were aligned on consecutive
+// lines aligned after the code in front of them has changed width.
+func alignTrailingComments(lines []line) {
+	codeWidth := func(l line) int {
+		return 2*l.level + width(render(l.items[:len(l.items)-1]))
+	}
+	for i := 0; i < len(lines); {
+		first := lines[i].trailingComment()
+		if first == nil {
+			i++
+			continue
+		}
+		widest, gap := codeWidth(lines[i]), max(first.gap, 1)
+		end := i + 1
+		for end < len(lines) {
+			c := lines[end].trailingComment()
+			if c == nil || c.col != first.col {
+				break
+			}
+			widest = max(widest, codeWidth(lines[end]))
+			gap = min(gap, max(c.gap, 1))
+			end++
+		}
+		for ; i < end; i++ {
+			lines[i].trailingComment().gap = widest + gap - codeWidth(lines[i])
 		}
 	}
-	lines = append(lines, pad+"}")
-	return strings.Join(lines, "\n")
 }
 
-func formatList(e ast.ExprList, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	if len(e.Elements) == 0 {
-		return pad + "[]"
+func (l line) trailingComment() *item {
+	if n := len(l.items); n > 1 && l.items[n-1].comment {
+		return &l.items[n-1]
 	}
-	var items []string
-	for _, el := range e.Elements {
-		items = append(items, formatExprInline(el))
-	}
-	singleLine := pad + "[" + strings.Join(items, ", ") + "]"
-	if len(singleLine) <= 80 {
-		return singleLine
-	}
+	return nil
+}
 
-	lines := []string{pad + "["}
-	for i, item := range items {
-		comma := ""
-		if i < len(items)-1 {
-			comma = ","
+// sortImports orders the names in each `use path (...)` list. Lists with
+// comments in them are left alone.
+func sortImports(items []item) {
+	for i := range items {
+		if !items[i].is("use") {
+			continue
 		}
-		lines = append(lines, pad+"  "+item+comma)
-	}
-	lines = append(lines, pad+"]")
-	return strings.Join(lines, "\n")
-}
-
-func formatRecord(e ast.ExprRecord, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	if len(e.Fields) == 0 && e.Spread == nil {
-		return pad + "{}"
-	}
-	var items []string
-	for _, f := range e.Fields {
-		tagPrefix := ""
-		for _, t := range f.Tags {
-			tagPrefix += "@" + t + " "
+		open := i + 1
+		for open < len(items) && items[open].breaks == 0 && !items[open].is("(") {
+			open++
 		}
-		items = append(items, tagPrefix+f.Name+": "+formatExprInline(f.Value))
+		if open == len(items) || !items[open].is("(") {
+			continue
+		}
+		var names [][]item
+		current := []item{}
+		j, sortable := open+1, true
+		for ; j < len(items) && !items[j].is(")"); j++ {
+			if items[j].comment {
+				sortable = false
+			}
+			if items[j].is(",") {
+				names = append(names, current)
+				current = []item{}
+			} else {
+				current = append(current, items[j])
+			}
+		}
+		names = append(names, current)
+		for _, n := range names {
+			sortable = sortable && len(n) > 0
+		}
+		if !sortable {
+			continue
+		}
+
+		// Line breaks stay with the position, not with the name.
+		places := make([]item, len(names))
+		for k, n := range names {
+			places[k] = n[0]
+		}
+		sort.SliceStable(names, func(a, b int) bool { return names[a][0].text < names[b][0].text })
+		at := open + 1
+		for k, n := range names {
+			n[0].breaks, n[0].gap, n[0].line, n[0].col = places[k].breaks, places[k].gap, places[k].line, places[k].col
+			at += copy(items[at:], n)
+			if k < len(names)-1 {
+				items[at] = item{text: ",", tag: token.Delim, line: n[0].line, col: n[0].col}
+				at++
+			}
+		}
 	}
-	if e.Spread != nil {
-		items = append(items, ".."+formatExprInline(e.Spread))
-	}
-	return pad + "{" + strings.Join(items, ", ") + "}"
 }
 
-func formatRecordUpdate(e ast.ExprRecordUpdate, indent int) string {
-	pad := strings.Repeat(" ", indent)
-	base := formatExprInline(e.Base)
-	var fields []string
-	for _, f := range e.Fields {
-		fields = append(fields, f.Name+": "+formatExprInline(f.Value))
+// splitLongSignatures puts each parameter of a definition on its own line
+// when the signature does not fit in maxWidth.
+func splitLongSignatures(items []item, decls map[int]bool) {
+	depth := 0
+	for i := range items {
+		atDecl := depth == 0 && decls[items[i].line] && !items[i].comment && (i == 0 || items[i].breaks > 0 || items[i-1].comment)
+		if items[i].isOpen() {
+			depth++
+		} else if items[i].isClose() {
+			depth--
+		}
+		if !atDecl {
+			continue
+		}
+
+		open := i
+		if items[open].is("pub") {
+			open++
+		}
+		open += 2 // name, ':'
+		if open >= len(items) || !items[open-1].is(":") || !items[open].is("(") {
+			continue
+		}
+		var starts []int // first item of each parameter
+		inner, end, closeAt := 0, i+1, -1
+		for ; end < len(items) && items[end].breaks == 0 && !items[end].comment; end++ {
+			switch it := items[end]; {
+			case it.isOpen():
+				inner++
+				if end == open {
+					starts = append(starts, end+1)
+				}
+			case it.isClose():
+				inner--
+				if inner == 0 && closeAt < 0 {
+					closeAt = end
+				}
+			case it.is(",") && inner == 1 && closeAt < 0:
+				starts = append(starts, end+1)
+			}
+			if inner == 0 && items[end].is("=") {
+				end++
+				break
+			}
+		}
+		if closeAt <= open+1 || width(render(items[i:end])) <= maxWidth {
+			continue
+		}
+		for _, s := range starts {
+			items[s].breaks, items[s].col = 1, 3
+		}
+		items[closeAt].breaks = 1
 	}
-	return pad + "{" + base + " | " + strings.Join(fields, ", ") + "}"
 }
 
-func needsParens(expr ast.Expr) bool {
-	switch expr.(type) {
-	case ast.ExprPerform, ast.ExprHandle, ast.ExprIf, ast.ExprMatch, ast.ExprLet, ast.ExprBlock:
+// ── Spacing ──
+
+func width(s string) int { return utf8.RuneCountInString(s) }
+
+func render(items []item) string {
+	var b strings.Builder
+	for i, it := range items {
+		if i > 0 {
+			b.WriteString(strings.Repeat(" ", spaces(items, i)+it.pad))
+		}
+		b.WriteString(it.text)
+	}
+	return b.String()
+}
+
+// spacedOps always have a space on both sides.
+var spacedOps = map[string]bool{
+	"=": true, "->": true, "=>": true, "|>": true, "++": true,
+	"==": true, "!=": true, "<=": true, ">=": true, "&&": true, "||": true,
+	"|": true, "+": true, "*": true, "/": true, "%": true,
+}
+
+// wordOps are keywords that never look like a call when a bracket follows.
+var wordOps = map[string]bool{
+	"let": true, "in": true, "for": true, "if": true, "then": true,
+	"else": true, "match": true, "do": true, "handle": true,
+}
+
+// spaces is the number of spaces between items[i-1] and items[i], which sit
+// on one line. Where the right answer depends on meaning the tokens do not
+// show (`a < b` against `Option<Int>`), it keeps what the author wrote.
+func spaces(items []item, i int) int {
+	prev, cur := items[i-1], items[i]
+	yes := func(b bool) int {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	switch {
+	case cur.comment:
+		return max(cur.gap, 1)
+	case prev.is("(") || prev.is("[") || cur.is(")") || cur.is("]") || cur.is(","):
+		return 0
+	case prev.is("{") && cur.is("}"):
+		return 0
+	case prev.is(",") || prev.is(":"):
+		return 1
+	case prev.is(".") || cur.is("."):
+		return 0
+	case prev.is("-"):
+		if binary(items, i-1) {
+			return 1
+		}
+		return yes(i == 1 && prev.breaks > 0 && cur.gap > 0)
+	case prev.is("!") || prev.is("&"):
+		return 0
+	case isSpaced(prev) || isSpaced(cur):
+		return 1
+	case cur.is("-") && binary(items, i):
+		return 1
+	case prev.is("fn") && cur.is("("):
+		return 0
+	case prev.tag == token.Keyword && !prev.comment && wordOps[prev.text]:
+		return 1
+	case cur.is("{") && (prev.is(")") || prev.isVariable()):
+		return 1
+	case prev.is("}") && (cur.tag == token.Keyword || cur.tag == token.Ident):
+		return 1
+	}
+	return yes(cur.gap > 0)
+}
+
+// isVariable tells `match x {` from a refined type, `Int{v > 0}`.
+func (it item) isVariable() bool {
+	return !it.comment && it.tag == token.Ident && it.text[0] >= 'a'
+}
+
+func isSpaced(it item) bool {
+	return !it.comment && it.tag != token.Str && spacedOps[it.text]
+}
+
+func binary(items []item, i int) bool {
+	return i > 0 && items[i-1].endsValue()
+}
+
+// ── Safety check ──
+
+// sameProgram reports whether two files hold the same syntax tree and the
+// same comments in the same order. Source locations and the order of names
+// in an import list may differ.
+func sameProgram(a, b *file) bool {
+	var ca, cb []string
+	for _, it := range a.items {
+		if it.comment {
+			ca = append(ca, it.text)
+		}
+	}
+	for _, it := range b.items {
+		if it.comment {
+			cb = append(cb, it.text)
+		}
+	}
+	return reflect.DeepEqual(ca, cb) &&
+		sameNode(reflect.ValueOf(withSortedImports(a.program)), reflect.ValueOf(withSortedImports(b.program)))
+}
+
+func withSortedImports(p *ast.Program) []ast.TopLevel {
+	out := append([]ast.TopLevel(nil), p.TopLevels...)
+	for i, tl := range out {
+		if d, ok := tl.(ast.TopUseDecl); ok {
+			d.Imports = append([]ast.ImportItem(nil), d.Imports...)
+			sort.SliceStable(d.Imports, func(i, j int) bool { return d.Imports[i].Name < d.Imports[j].Name })
+			out[i] = d
+		}
+	}
+	return out
+}
+
+var locType = reflect.TypeOf(token.Loc{})
+
+// sameNode is reflect.DeepEqual without source locations.
+func sameNode(a, b reflect.Value) bool {
+	if a.IsValid() != b.IsValid() {
+		return false
+	}
+	if !a.IsValid() {
 		return true
 	}
-	return false
-}
-
-// ── Pattern formatting ──
-
-func formatPatternInline(pat ast.Pattern) string {
-	switch p := pat.(type) {
-	case ast.PatVar:
-		return p.Name
-	case ast.PatWildcard:
-		return "_"
-	case ast.PatLiteral:
-		return formatPatLiteral(p.Value)
-	case ast.PatTuple:
-		var parts []string
-		for _, el := range p.Elements {
-			parts = append(parts, formatPatternInline(el))
-		}
-		return "(" + strings.Join(parts, ", ") + ")"
-	case ast.PatList:
-		return formatPatList(p, formatPatternInline)
-	case ast.PatVariant:
-		if len(p.Args) == 0 {
-			return p.Name
-		}
-		var args []string
-		for _, a := range p.Args {
-			args = append(args, formatPatternInline(a))
-		}
-		return p.Name + "(" + strings.Join(args, ", ") + ")"
-	case ast.PatRecord:
-		var fields []string
-		for _, f := range p.Fields {
-			if f.Pattern != nil {
-				fields = append(fields, f.Name+": "+formatPatternInline(f.Pattern))
-			} else {
-				fields = append(fields, f.Name)
+	if a.Type() != b.Type() {
+		return false
+	}
+	if a.Type() == locType {
+		return true
+	}
+	switch a.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		return sameNode(a.Elem(), b.Elem())
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			if !sameNode(a.Field(i), b.Field(i)) {
+				return false
 			}
 		}
-		rest := ""
-		if p.Rest != "" {
-			rest = " | " + p.Rest
+		return true
+	case reflect.Slice:
+		if a.Len() != b.Len() {
+			return false
 		}
-		return "{" + strings.Join(fields, ", ") + rest + "}"
-	}
-	return ""
-}
-
-func formatPattern(pat ast.Pattern) string {
-	switch p := pat.(type) {
-	case ast.PatVar:
-		return p.Name
-	case ast.PatWildcard:
-		return "_"
-	case ast.PatLiteral:
-		return formatPatLiteralFull(p.Value)
-	case ast.PatVariant:
-		if len(p.Args) == 0 {
-			return p.Name
-		}
-		var args []string
-		for _, a := range p.Args {
-			args = append(args, formatPattern(a))
-		}
-		return p.Name + "(" + strings.Join(args, ", ") + ")"
-	case ast.PatTuple:
-		var parts []string
-		for _, el := range p.Elements {
-			parts = append(parts, formatPattern(el))
-		}
-		return "(" + strings.Join(parts, ", ") + ")"
-	case ast.PatList:
-		return formatPatList(p, formatPattern)
-	case ast.PatRecord:
-		var fields []string
-		for _, f := range p.Fields {
-			if f.Pattern != nil {
-				fields = append(fields, f.Name+": "+formatPattern(f.Pattern))
-			} else {
-				fields = append(fields, f.Name)
+		for i := 0; i < a.Len(); i++ {
+			if !sameNode(a.Index(i), b.Index(i)) {
+				return false
 			}
 		}
-		rest := ""
-		if p.Rest != "" {
-			rest = " | " + p.Rest
-		}
-		return "{" + strings.Join(fields, ", ") + rest + "}"
+		return true
 	}
-	return ""
-}
-
-func formatPatList(p ast.PatList, fmtPat func(ast.Pattern) string) string {
-	var parts []string
-	for i, el := range p.Elements {
-		if p.HasRest && i == p.RestIndex {
-			parts = append(parts, ".."+p.Rest)
-		}
-		parts = append(parts, fmtPat(el))
-	}
-	if p.HasRest && p.RestIndex == len(p.Elements) {
-		parts = append(parts, ".."+p.Rest)
-	}
-	return "[" + strings.Join(parts, ", ") + "]"
-}
-
-func formatPatLiteral(lit ast.Literal) string {
-	switch l := lit.(type) {
-	case ast.LitInt:
-		return fmt.Sprintf("%d", l.Value)
-	case ast.LitRat:
-		return fmt.Sprintf("%g", l.Value)
-	case ast.LitBool:
-		return fmt.Sprintf("%t", l.Value)
-	case ast.LitStr:
-		return fmt.Sprintf("%q", l.Value)
-	case ast.LitUnit:
-		return "()"
-	}
-	return ""
-}
-
-func formatPatLiteralFull(lit ast.Literal) string {
-	switch l := lit.(type) {
-	case ast.LitInt:
-		return fmt.Sprintf("%d", l.Value)
-	case ast.LitRat:
-		s := fmt.Sprintf("%g", l.Value)
-		if !strings.Contains(s, ".") {
-			s += ".0"
-		}
-		return s
-	case ast.LitBool:
-		if l.Value {
-			return "true"
-		}
-		return "false"
-	case ast.LitStr:
-		return "\"" + escapeStr(l.Value) + "\""
-	case ast.LitUnit:
-		return "()"
-	}
-	return ""
+	return a.Equal(b)
 }

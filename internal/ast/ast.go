@@ -4,7 +4,11 @@
 // and concrete types implement the interface. Use type switches to dispatch.
 package ast
 
-import "github.com/dalurness/clank/internal/token"
+import (
+	"strings"
+
+	"github.com/dalurness/clank/internal/token"
+)
 
 // ── Literals ──
 
@@ -286,6 +290,10 @@ type ExprLiteral struct {
 type ExprVar struct {
 	Name string
 	Loc  token.Loc
+	// Builtin marks a name that desugaring introduced for an operator: it
+	// means the builtin even where the program defines the name itself, so
+	// `a + b` inside a function called `add` is still addition.
+	Builtin bool
 }
 
 type ExprLet struct {
@@ -636,4 +644,13 @@ func (t TopImplBlock) TopLoc() token.Loc     { return t.Loc }
 // Program is the top-level AST node representing a complete source file.
 type Program struct {
 	TopLevels []TopLevel
+}
+
+// SourceName returns a definition's name as its author wrote it. Linking
+// renames functions from other files to "origin::name" to keep them apart.
+func SourceName(name string) string {
+	if i := strings.LastIndex(name, "::"); i >= 0 {
+		return name[i+2:]
+	}
+	return name
 }

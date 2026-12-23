@@ -398,13 +398,11 @@ Compilation is unchanged from VM spec §4.11. The handler body and operation
 clauses compile as applicative expressions using the same local-variable
 strategy. The `handle` expression:
 
-1. Emits `HANDLE_PUSH` with the effect ID and handler code offset
-2. Compiles the body expression
-3. Emits `HANDLE_POP` + return clause
-4. Emits handler clause bodies at the handler code offset
+1. Compiles each operation arm, the return arm and the body as closures
+2. Emits `HANDLE`, which names each arm's operation and parameter count and
+   calls the body
 
-The handler parameters (e.g., `e` in `raise(e)`) are bound via `LOCAL_SET`
-at handler entry, just like function arguments.
+An arm's parameters, the continuation last, are bound like any function's.
 
 ### 3.11 Record and Tuple Literals
 
@@ -711,26 +709,13 @@ Bytecode (word ID 260):
 0000  LOCAL_SET 1              # b → local 1
 0002  LOCAL_SET 0              # a → local 0
 
-# Install handler
-0004  HANDLE_PUSH exn_id, handler_at_0014
-
-# Body: div(a, b)
-0007  LOCAL_GET 0
-0009  LOCAL_GET 1
-000B  CALL <div_id>
-
-# Return clause: some(result)
-000D  HANDLE_POP
-000E  UNION_NEW 0, 1          # Some(result)
-0010  RET
-
-# Handler clauses
-handler_at_0014:
-# raise handler: (error_val, continuation)
-0014  DROP                    # discard continuation
-0015  DROP                    # discard error value (_)
-0016  UNION_NEW 1, 0          # None
-0019  RET
+# raise arm: (error value, continuation)
+CLOSURE raise_arm, 0
+# return arm and body
+CLOSURE return_arm, 0
+CLOSURE body, 2               # captures a and b
+HANDLE [raise: 1 parameter]
+RET
 ```
 
 ---
