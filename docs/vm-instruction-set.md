@@ -645,6 +645,7 @@ Every trap emits a JSON diagnostic:
 | E020 | STM_CONFLICT | Transaction validation failed (internal; triggers automatic retry) | TASK-088 |
 | E021 | ITER_DONE | Iterator exhausted (normal termination signal) | TASK-088 |
 | E022 | ITER_CLOSED | Operation on already-closed iterator | TASK-088 |
+| E023 | ASSERT_FAILED | `assert` or `assert-eq` failed; never delivered to handlers | — |
 
 ---
 

@@ -40,14 +40,17 @@ one pass.
 2. ` + "`clank check file.clk`" + ` — type-check without running (structured errors with --json)
 3. ` + "`clank run file.clk [args...]`" + ` — run (calls ` + "`main : () -> <io> ()`" + `);
    args after the file (or after ` + "`--`" + `) reach the program via ` + "`cli.args()`" + `
-4. ` + "`clank test`" + ` — type-checks, then runs inline ` + "`test \"name\" = expr`" + ` blocks
-5. ` + "`clank fmt file.clk`" + ` — canonical formatting (in place)
+4. ` + "`clank test`" + ` — type-checks, then runs every ` + "`test \"name\" = expr`" + ` in the
+   project. A test fails when it is false or stops with an error; prefer
+   ` + "`assert-eq(actual, expected)`" + `, which shows both values
+5. ` + "`clank fmt file.clk`" + ` — canonical formatting (in place, comments kept)
 
 Quick sanity checks: ` + "`clank eval '1 + 2'`" + `. If the code has quotes
 in it, pipe it instead — shell quoting (especially PowerShell) mangles
 inline strings: ` + "`echo 'str.up(\"hi\")' | clank eval --stdin`" + `.
 Unsure of a signature? ` + "`clank eval --type 'str.rep'`" + ` prints the
-inferred type without running anything. Poke at a project's functions
+inferred type without running anything. eval type-checks first and runs
+nothing on an error. Poke at a project's functions
 with ` + "`clank eval --file src/x.clk 'helper(1)'`" + ` — the expression
 runs with that file's definitions in scope.
 

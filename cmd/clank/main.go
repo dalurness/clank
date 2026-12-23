@@ -153,6 +153,12 @@ Canonical source formatting. Modifies the file in place. Use
 --stdin to read from stdin instead. --check exits non-zero if the
 file would be changed (useful in CI).
 
+Only whitespace changes (and the order of names in an import list):
+2-space indentation, one blank line between definitions, operator
+and comma spacing, aligned match arms, one parameter per line in
+signatures over 80 characters. Your line breaks, comments and
+string literals stay as written.
+
 Flags:
   --json    Emit {"ok", "changed", ...} instead of text
 `,
@@ -628,7 +634,7 @@ func run() int {
 
 	switch command {
 	case "fmt":
-		return cmdFmt(program, string(source), file, jsonOut, checkMode, stdinMode)
+		return cmdFmt(string(source), file, jsonOut, checkMode, stdinMode)
 	case "lint":
 		return cmdLint(program, file, jsonOut, ruleFlags)
 	case "check":
@@ -1055,7 +1061,7 @@ func reportVMError(jsonOut bool, err error) int {
 
 // fmtEnvelope is fmt's --json output. In --check mode ok mirrors the
 // exit code (false when the file would change); otherwise ok is false
-// only on a write error.
+// only when formatting or writing failed.
 type fmtEnvelope struct {
 	OK      bool   `json:"ok"`
 	Changed bool   `json:"changed"`
@@ -1065,8 +1071,16 @@ type fmtEnvelope struct {
 }
 
 // cmdFmt formats source code.
-func cmdFmt(program *ast.Program, source string, file string, jsonOut bool, checkMode bool, stdinMode bool) int {
-	formatted := formatter.Format(program, source)
+func cmdFmt(source string, file string, jsonOut bool, checkMode bool, stdinMode bool) int {
+	formatted, err := formatter.Format(source)
+	if err != nil {
+		if jsonOut {
+			emitJSON(fmtEnvelope{OK: false, File: file, Error: err.Error()})
+		} else {
+			fmt.Fprintf(os.Stderr, "error: %s: %v\n", file, err)
+		}
+		return 1
+	}
 	changed := formatted != source
 
 	if checkMode {

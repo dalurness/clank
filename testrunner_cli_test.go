@@ -270,3 +270,25 @@ func TestEval_FileDefinitionsHeldToSignatures(t *testing.T) {
 		t.Errorf("exit %d, stderr %q", code, stderr)
 	}
 }
+
+func TestFmt_LeavesUnparsableFileAlone(t *testing.T) {
+	src := "f = =   1 # keep\n"
+	file := writeTmpFile(t, "bad.clk", src)
+	_, stderr, code := runClank(t, "fmt", file)
+	got, _ := os.ReadFile(file)
+	if code != 1 || stderr == "" || string(got) != src {
+		t.Errorf("exit %d, stderr %q, file %q", code, stderr, got)
+	}
+}
+
+func TestFmt_KeepsCommentsInsideFunctions(t *testing.T) {
+	file := writeTmpFile(t, "c.clk", "main : () -> <io> () = {\n    # why\n    print(\"a ${show(1)}\")   # trailing\n}\n")
+	if _, stderr, code := runClank(t, "fmt", file); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	got, _ := os.ReadFile(file)
+	want := "main : () -> <io> () = {\n  # why\n  print(\"a ${show(1)}\")   # trailing\n}\n"
+	if string(got) != want {
+		t.Errorf("got:\n%s", got)
+	}
+}
