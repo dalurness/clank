@@ -60,3 +60,10 @@ func TestFormat_CanonicalFixturesUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestFormat_KeepsWindowsLineEndings(t *testing.T) {
+	got, err := Format("f : () -> <> Int =\r\n  1+2\r\n\r\n# end\r\n")
+	if want := "f : () -> <> Int =\r\n  1 + 2\r\n\r\n# end\r\n"; err != nil || got != want {
+		t.Errorf("got %q, %v", got, err)
+	}
+}

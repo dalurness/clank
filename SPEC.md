@@ -213,10 +213,10 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 - **Unqualified import**: `use foo (x, y)` — call as `x()`, `y()`
 - **Qualified import**: `use foo` — call as `foo.x()`, `foo.y()`
 - **Aliased import**: `use foo as f` — call as `f.x()`, `f.y()`
-- **Importing a type** automatically includes its constructors
+- **Importing a type** automatically includes its constructors, importing an effect its operations, and importing an interface its methods
 - **Visibility**: private by default, `pub` to export
 - **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it
-- **Type parameters**: an uppercase name in a signature that the file neither defines nor imports is a type parameter (`T`, `Elem`)
+- **Type parameters**: an uppercase name in a signature that is no type of the file, of a module it uses or of the library is a type parameter (`T`, `Elem`)
 - **Duplicates**: defining a function, type, constructor or effect operation twice in one file is error **E309**
 - **Builtins need no import**: `print`, `show`, `map`, `filter`, etc. and all `std.*` modules are always available
 - **Cross-directory resolution**: modules resolve relative to the importing file, then fall back to the project root (entry file's directory)

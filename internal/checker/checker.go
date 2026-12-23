@@ -1350,6 +1350,15 @@ func (e *typeEnv) extend() *typeEnv {
 
 var primitiveTypeNames = map[string]bool{"Int": true, "Rat": true, "Bool": true, "Str": true, "Unit": true, "Any": true}
 
+// BuiltinTypeNames are the types, interfaces and effects of the language and
+// its library.
+var BuiltinTypeNames = map[string]bool{
+	"Int": true, "Rat": true, "Bool": true, "Str": true, "Unit": true, "Any": true, "Self": true,
+	"Option": true, "Ordering": true, "Ref": true, "TVar": true,
+	"Show": true, "Eq": true, "Ord": true, "Clone": true, "Default": true, "Into": true, "From": true,
+	"io": true, "exn": true, "async": true,
+}
+
 func (s *checkerState) isTypeParam(name string) bool {
 	if primitiveTypeNames[name] {
 		return false
@@ -3063,6 +3072,12 @@ func (s *checkerState) inferExpr(
 			}
 			if eff, ok := s.opMap[arm.Name]; ok {
 				discharged[eff] = true
+			} else if !s.importedNames[arm.Name] {
+				*errors = append(*errors, TypeError{
+					Code:     "E300",
+					Message:  fmt.Sprintf("unknown effect operation '%s' in handler; if another file defines it, import it or its effect", arm.Name),
+					Location: e.Loc,
+				})
 			}
 		}
 		for name := range inner.named {
@@ -4417,7 +4432,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	}
 
 	// First pass: register declarations
-	for _, tl := range program.TopLevels {
+	for _, tl := range declarationOrder(program.TopLevels) {
 		switch d := tl.(type) {
 		case ast.TopModDecl:
 			continue
@@ -5009,6 +5024,12 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		capture.typeStr = linkedPrefix.ReplaceAllString(showTypeWith(resolved, make(map[int]string)), "")
 	}
 
+	own := map[string]bool{}
+	for _, tl := range program.TopLevels {
+		if d, ok := tl.(ast.TopTypeDecl); ok {
+			own[d.Name] = true
+		}
+	}
 	reported := map[string]bool{}
 	for _, e := range s.patternErrors {
 		if key := fmt.Sprint(e.Location, e.Message); !reported[key] {
@@ -5017,7 +5038,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		}
 	}
 	for i := range errors {
-		errors[i].Message = tellApart(errors[i].Message)
+		errors[i].Message = tellApart(errors[i].Message, own)
 		errors[i].Message = linkedPrefix.ReplaceAllString(errors[i].Message, "")
 	}
 	return errors
@@ -5027,31 +5048,99 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 // ast.SourceName); messages show the name as written.
 var linkedPrefix = regexp.MustCompile("[^\\s'\"`<>()\\[\\]{},|&]*::")
 
-var (
-	mismatch   = regexp.MustCompile(`^(.*expected )(.+)(, got )(.+)$`)
-	linkedName = regexp.MustCompile("([^\\s'\"`<>()\\[\\]{},|&]*)::([A-Za-z0-9_]+)")
-)
+// mismatches are the ways messages set two types against each other.
+var mismatches = []*regexp.Regexp{
+	regexp.MustCompile(`expected (.+), got (.+)$`),
+	regexp.MustCompile(`(?:returns|has type|got) (.+), expected (.+)$`),
+	regexp.MustCompile(`types: (.+) vs (.+)$`),
+	regexp.MustCompile(`type (.+) doesn't match accumulator type (.+)$`),
+}
+
+var linkedName = regexp.MustCompile("([^\\s'\"`<>()\\[\\]{},|&]*)::([A-Za-z0-9_-]+)")
 
 // tellApart adds where types come from to a message about two that have the
-// same name.
-func tellApart(message string) string {
-	m := mismatch.FindStringSubmatch(message)
-	if m == nil || m[2] == m[4] || linkedPrefix.ReplaceAllString(m[2], "") != linkedPrefix.ReplaceAllString(m[4], "") {
-		return message
-	}
-	origin := func(shown string) string {
-		var names []string
-		for _, n := range linkedName.FindAllStringSubmatch(shown, -1) {
-			if name := n[2] + " of " + n[1]; !slices.Contains(names, name) {
-				names = append(names, name)
+// same name. own holds the type names of the entry file.
+func tellApart(message string, own map[string]bool) string {
+	for _, form := range mismatches {
+		m := form.FindStringSubmatch(message)
+		if m == nil {
+			continue
+		}
+		if m[1] == m[2] || linkedPrefix.ReplaceAllString(m[1], "") != linkedPrefix.ReplaceAllString(m[2], "") {
+			return message
+		}
+		origins := func(shown string) map[string]string {
+			out := map[string]string{}
+			for _, n := range linkedName.FindAllStringSubmatch(shown, -1) {
+				out[n[2]] = n[2] + " of " + n[1]
+				if n[1] == "~" {
+					out[n[2]] = "a type parameter"
+				}
+			}
+			return out
+		}
+		first, second := origins(m[1]), origins(m[2])
+		describe := func(name string, known map[string]string) string {
+			switch {
+			case known[name] != "":
+				return known[name]
+			case own[name]:
+				return name + " of your program"
+			}
+			return "the built-in " + name
+		}
+		for _, name := range append(sortedKeys(first), sortedKeys(second)...) {
+			a, b := describe(name, first), describe(name, second)
+			if a != b {
+				return fmt.Sprintf("%s\nhint: these are different types: the first is %s, the second is %s", message, a, b)
 			}
 		}
-		if len(names) == 0 {
-			return "your program's own"
-		}
-		return strings.Join(names, ", ")
+		return message
 	}
-	return fmt.Sprintf("%s\nhint: these are different types: the expected one is %s, the other is %s", message, origin(m[2]), origin(m[4]))
+	return message
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// declarationOrder puts interfaces before what uses them, and impls last,
+// those of an interface after those of its superinterfaces. Files can
+// declare them in any order.
+func declarationOrder(tops []ast.TopLevel) []ast.TopLevel {
+	supers := map[string][]string{"Ord": {"Eq"}}
+	for _, tl := range tops {
+		if d, ok := tl.(ast.TopInterfaceDecl); ok {
+			supers[d.Name] = d.Supers
+		}
+	}
+	var depth func(name string, seen int) int
+	depth = func(name string, seen int) int {
+		deepest := 0
+		if seen <= len(supers) { // stop at a cycle
+			for _, sup := range supers[name] {
+				deepest = max(deepest, 1+depth(sup, seen+1))
+			}
+		}
+		return deepest
+	}
+	rank := func(tl ast.TopLevel) int {
+		switch d := tl.(type) {
+		case ast.TopInterfaceDecl:
+			return depth(d.Name, 0)
+		case ast.TopImplBlock:
+			return len(supers) + 2 + depth(d.Interface, 0)
+		}
+		return len(supers) + 1
+	}
+	out := slices.Clone(tops)
+	slices.SortStableFunc(out, func(a, b ast.TopLevel) int { return rank(a) - rank(b) })
+	return out
 }
 
 // duplicateDefinitions reports names a file defines more than once. The

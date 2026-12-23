@@ -34,8 +34,8 @@ type loadedPackage struct {
 	types      map[string][]string          // exported type → constructors
 	funcs      map[string]string            // exported function → linked name
 	fileFuncs  map[string]map[string]string // file → its exported functions → linked names
-	typeNames  map[string]string            // exported type, constructor, effect... → linked name
-	shared     map[string]string            // type-like names its files see → linked names
+	typeNames  map[symbol]string            // exported type, constructor, effect... → linked name
+	shared     map[symbol]string            // type-like names its files see → linked names
 	exportedBy map[string]string            // export → the file that defines it
 	imported   bool                         // another file already relies on typeNames
 }
@@ -146,7 +146,7 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 	p := &loadedPackage{
 		dep: dep, label: l.newLabel(dep),
 		pubs: map[string]bool{}, types: map[string][]string{},
-		funcs: map[string]string{}, fileFuncs: map[string]map[string]string{}, typeNames: map[string]string{},
+		funcs: map[string]string{}, fileFuncs: map[string]map[string]string{}, typeNames: map[symbol]string{},
 	}
 	l.packages[dep.ID] = p // before recursing, so mutual imports terminate
 
@@ -185,9 +185,9 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 		for _, tl := range program.TopLevels {
 			names := typeNamesOf(tl)
 			n, _ := newNode(file, tl, names)
-			for _, name := range names {
-				if filePubs[name] {
-					p.typeNames[name] = n.prefix + name
+			for _, sym := range symbolsOf(names) {
+				if filePubs[sym.name] {
+					p.typeNames[sym] = n.prefix + sym.name
 				}
 			}
 		}
@@ -349,9 +349,12 @@ func exportsOf(program *ast.Program) (pubs map[string]bool, types map[string][]s
 		case ast.TopEffectDecl:
 			if d.Pub {
 				pubs[d.Name] = true
+				var ops []string
 				for _, op := range d.Ops {
 					pubs[op.Name] = true
+					ops = append(ops, op.Name)
 				}
+				types[d.Name] = ops
 			}
 		case ast.TopEffectAlias:
 			if d.Pub {
@@ -406,9 +409,9 @@ type sourceFile struct {
 	names map[string]string // its own (or its package's) functions → linked names
 	tops  []ast.TopLevel
 	uses  []boundUse
-	types map[string]string // every type-like name it declares → linked name
+	types map[symbol]string // every type-like name it declares → linked name
 
-	foreign map[string]bool // as typeScope.foreign
+	foreign map[symbol]bool // as typeScope.foreign
 }
 
 // boundUse is a use declaration connected to the file or package it names.
@@ -417,7 +420,7 @@ type boundUse struct {
 	origin string
 	pubs   map[string]bool
 	funcs  map[string]string // exported functions → linked names
-	types  map[string]string // exported type-like names → linked names
+	types  map[symbol]string // exported type-like names → linked names
 }
 
 // resolveUses connects a file's use declarations to their targets and lists
@@ -495,7 +498,12 @@ func (l *linker) bindImports(f *sourceFile) ([]ast.TopLevel, error) {
 		var rest []ast.ImportItem
 		for _, imp := range u.use.Imports {
 			_, isFunc := u.funcs[imp.Name]
-			if linked := u.types[imp.Name]; !isFunc && (linked == "" || linked == imp.Name) {
+			renamed := false
+			for _, value := range []bool{false, true} {
+				linked := u.types[symbol{imp.Name, value}]
+				renamed = renamed || (linked != "" && linked != imp.Name)
+			}
+			if !isFunc && !renamed {
 				rest = append(rest, imp)
 			}
 		}
@@ -620,7 +628,7 @@ type qualifier struct {
 	origin string
 	pubs   map[string]bool
 	funcs  map[string]string
-	types  map[string]string
+	types  map[symbol]string
 }
 
 // binder rewrites references to imported functions. Local variables shadow
@@ -733,7 +741,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 				if linked, ok := q.funcs[e.Field]; ok {
 					return ast.ExprVar{Name: linked, Loc: e.Loc}
 				}
-				if linked := q.types[e.Field]; linked != "" && !s.has(linked) {
+				if linked := q.types[symbol{e.Field, true}]; linked != "" && !s.has(linked) {
 					return ast.ExprVar{Name: linked, Loc: e.Loc}
 				}
 				if !q.pubs[e.Field] && b.err == nil {
@@ -807,7 +815,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 				bound = append(bound, a.ResumeName)
 			}
 			if a.Name != "return" {
-				a.Name = b.typeName(a.Name)
+				a.Name = b.member(a.Name)
 			}
 			a.Params = b.params(a.Params)
 			a.Body = b.expr(a.Body, s.bind(bound...))

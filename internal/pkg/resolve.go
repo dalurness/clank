@@ -413,8 +413,9 @@ func (r *resolver) fits(w want, version, rev string) bool {
 
 // settle chooses again with the full set of requirements found in this
 // pass, and reports whether that changed anything. Choosing afresh, rather
-// than keeping whatever is still acceptable, makes the result independent
-// of the order in which packages were visited.
+// than keeping whatever is still acceptable, keeps the order in which
+// packages were visited out of the result, unless packages that require each
+// other allow more than one stable answer.
 func (r *resolver) settle(pass int) (stable bool, err error) {
 	// Packages whose versions undo each other's requirements would go round
 	// in circles. After this many passes versions only change when they

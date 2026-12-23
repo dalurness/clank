@@ -71,10 +71,10 @@ func LinkWithPackages(program *ast.Program, baseDir string, packages PackageSour
 		packageSource: packages,
 		packages:      make(map[string]*loadedPackage),
 		labels:        make(map[string]bool),
-		typeNames:     make(map[string]map[string]string),
+		typeNames:     make(map[string]map[symbol]string),
 		decls:         make(map[string][]*declNode),
 		fixed:         make(map[string]*declNode),
-		entryTypes:    make(map[string]bool),
+		entryTypes:    make(map[symbol]bool),
 		entryFuncs:    make(map[string]bool),
 	}
 
@@ -97,10 +97,10 @@ type linker struct {
 	resolution    *pkg.PackageResolution       // result of packageSource, once called
 	packages      map[string]*loadedPackage    // package ID → loaded external package
 	labels        map[string]bool              // prefixes given to packages' private names
-	typeNames     map[string]map[string]string // absolute path → type-like name it declares → linked name
+	typeNames     map[string]map[symbol]string // absolute path → type-like name it declares → linked name
 	decls         map[string][]*declNode       // type-like declarations so far, by written name
 	fixed         map[string]*declNode         // who declared each of sharedNames
-	entryTypes    map[string]bool              // types and constructors of the entry file
+	entryTypes    map[symbol]bool              // types and constructors of the entry file
 	entryFuncs    map[string]bool              // functions of the entry file
 	collected     []ast.TopLevel               // top-levels collected from all modules
 }

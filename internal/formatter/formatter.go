@@ -32,9 +32,14 @@ var ErrUnsafe = errors.New("formatting would change the program; file left as it
 
 // Format returns the canonical layout of source. It fails when source does
 // not parse, or with ErrUnsafe when the result does not parse to the same
-// program with the same comments.
+// program with the same comments. A file with Windows line endings keeps
+// them.
 func Format(source string) (string, error) {
 	source = strings.TrimPrefix(source, "\xef\xbb\xbf")
+	if n := strings.Count(source, "\r\n"); n > 0 && n == strings.Count(source, "\n") {
+		out, err := Format(strings.ReplaceAll(source, "\r\n", "\n"))
+		return strings.ReplaceAll(out, "\n", "\r\n"), err
+	}
 	before, err := read(source)
 	if err != nil {
 		return "", err

@@ -337,9 +337,9 @@ func TestMismatchSaysWhichType(t *testing.T) {
 		"b.clk":    "pub type State = Up | Down\npub up : () -> <> State = Up\n",
 		"main.clk": "use a (flip)\nuse b (up)\nmain : () -> <io> () = {\n  flip(up())\n  print(\"x\")\n}\n",
 	}
-	checkFails(t, files, "expected State, got State", "the expected one is State of a.clk, the other is State of b.clk")
+	checkFails(t, files, "expected State, got State", "the first is State of a.clk, the second is State of b.clk")
 	files["main.clk"] = "use a (flip)\ntype State = Mine\nmain : () -> <io> () = {\n  flip(Mine)\n  print(\"x\")\n}\n"
-	checkFails(t, files, "the expected one is State of a.clk, the other is your program's own")
+	checkFails(t, files, "the first is State of a.clk, the second is State of your program")
 }
 
 func TestPatternConstructorsMustFit(t *testing.T) {
@@ -357,4 +357,54 @@ func TestTwoImportedFunctionsOfOneName(t *testing.T) {
 	checkFails(t, files, "'f' is imported from both module 'a' and module 'b'", "`f as other`")
 	files["main.clk"] = "use a (f)\nuse b (f as g)\nmain : () -> <io> () = print(show(f() + g()))\n"
 	runOK(t, files, "3")
+}
+
+// Constructors and types are separate names, and builtin types stay what
+// they are unless a file defines or imports another one by name.
+func TestTypesNamedLikeBuiltins(t *testing.T) {
+	runOK(t, map[string]string{
+		"a.clk":    "pub type Tok = Str(Str) | Int(Int) | Num\npub f : (t: Tok) -> <> Str = match t { Str(s) => s ++ \"!\", Int(n) => show(n + 1), Num => \"n\" }\n",
+		"main.clk": "use a (f, Tok)\ng : (x: Str, n: Int) -> <> Str = x ++ show(n)\nmain : () -> <io> () = print(f(Str(\"s\")) ++ f(Int(1)) ++ f(Num) ++ g(\"g\", 5))\n",
+	}, "s!2ng5")
+	runOK(t, map[string]string{
+		"a.clk":    "rd : (r: Ref<Int>) -> <io> Int = ref-read(r)\npub mk : () -> <io> Int = rd(ref-new(3))\n",
+		"main.clk": "use a (mk)\ntype Ref = Link(Int)\nmain : () -> <io> () = print(show(mk()))\n",
+	}, "3")
+	files := map[string]string{
+		"a.clk":    "pub type Ref = Rr(Int)\npub f : () -> <> Int = 1\n",
+		"main.clk": "use a (f)\nmk : () -> <io> Ref<Int> = ref-new(1)\nmain : () -> <io> () = print(show(f() + ref-read(mk())))\n",
+	}
+	runOK(t, files, "2")
+	files["main.clk"] = "use a\nmk : () -> <io> Ref<Int> = ref-new(1)\nmain : () -> <io> () = print(show(a.f() + ref-read(mk())))\n"
+	runOK(t, files, "2")
+	// A constructor may be named like a type from elsewhere.
+	runOK(t, map[string]string{
+		"a.clk":    "pub type Config = Cfg(Int)\npub load : () -> <> Config = Cfg(80)\n",
+		"b.clk":    "use a (Config, load)\ntype Value = Config(Config) | Nothing\npub port : () -> <> Int = match Config(load()) { Config(Cfg(n)) => n, Nothing => 0 }\n",
+		"main.clk": "use b (port)\nmain : () -> <io> () = print(show(port()))\n",
+	}, "80")
+}
+
+func TestImportedEffects(t *testing.T) {
+	files := map[string]string{
+		"a.clk":    "pub effect lg { emit : Str -> Int }\npub go : () -> <lg> Int = perform emit(\"x\")\n",
+		"main.clk": "use a (go, lg)\nwrap : () -> <lg> Int = go()\nmain : () -> <io> () = print(show(handle wrap() { return x -> x, emit s resume k -> k(2) }))\n",
+	}
+	runOK(t, files, "2")
+	files["main.clk"] = "use a (go)\nmain : () -> <io> () = print(show(handle go() { return x -> x, emit s resume k -> k(2) }))\n"
+	checkFails(t, files, "unknown effect operation 'emit' in handler", "import it or its effect")
+}
+
+func TestReturnMismatchSaysWhichType(t *testing.T) {
+	checkFails(t, map[string]string{
+		"a.clk":    "pub type P = P1\npub mk : () -> <> P = P1\n",
+		"main.clk": "use a (mk)\ntype P = Q\nf : () -> <> P = mk()\nmain : () -> <io> () = print(\"x\")\n",
+	}, "returns P, expected P", "the first is P of a.clk, the second is P of your program")
+}
+
+// Interfaces, types and impls can come in any order.
+func TestImplBeforeInterface(t *testing.T) {
+	runOK(t, map[string]string{
+		"main.clk": "impl Ord for Size { cmp = fn(a, b) => Lt }\nimpl Eq for Size { eq = fn(a, b) => true }\nimpl Sz for Size { sz = fn(s) => 7 }\ntype Size = S | L\ninterface Sz { sz : (Self) -> <> Int }\nmain : () -> <io> () = print(\"${sz(S)} ${S == L} ${L < S}\")\n",
+	}, "7 true true")
 }

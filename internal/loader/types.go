@@ -13,6 +13,23 @@ import (
 // operations, interfaces and interface methods. The linked program has one
 // global namespace for them.
 
+// symbol is a type-like name in one of its two roles. `type Token =
+// Str(Str)` declares a constructor Str and still means the builtin type by
+// the second one.
+type symbol struct {
+	name  string
+	value bool // a constructor, effect operation or interface method
+}
+
+// symbolsOf pairs the names of typeNamesOf with their roles.
+func symbolsOf(names []string) []symbol {
+	out := make([]symbol, len(names))
+	for i, name := range names {
+		out[i] = symbol{name, i > 0}
+	}
+	return out
+}
+
 // declNode is a type-like declaration on its way into the linked program.
 type declNode struct {
 	file   *sourceFile
@@ -134,7 +151,7 @@ func newNode(f *sourceFile, tl ast.TopLevel, names []string) (n *declNode, fixed
 func (l *linker) declareTypes(files []*sourceFile, p *loadedPackage) error {
 	var nodes, fixed []*declNode
 	for _, f := range files {
-		f.types = map[string]string{}
+		f.types = map[symbol]string{}
 		if f.path != "" {
 			f.foreign = l.entryTypes
 		}
@@ -165,8 +182,8 @@ func (l *linker) declareTypes(files []*sourceFile, p *loadedPackage) error {
 	for again := true; again; {
 		again = false
 		for _, n := range nodes {
-			for _, name := range n.names {
-				n.file.types[name] = n.linkedPrefix() + name
+			for _, sym := range symbolsOf(n.names) {
+				n.file.types[sym] = n.linkedPrefix() + sym.name
 			}
 		}
 		if p != nil {
@@ -202,8 +219,8 @@ func (l *linker) declareTypes(files []*sourceFile, p *loadedPackage) error {
 		}
 	}
 	if files[0].path == "" {
-		for name := range files[0].types {
-			l.entryTypes[name] = isUpper(name) && !sharedNames[name]
+		for sym := range files[0].types {
+			l.entryTypes[sym] = isUpper(sym.name) && !sharedNames[sym.name]
 		}
 	}
 	return nil
@@ -240,14 +257,14 @@ func clashError(name, a, b string) error {
 // shareTypes refreshes what the package exports and what its files see of
 // each other.
 func (p *loadedPackage) shareTypes(files []*sourceFile) {
-	p.shared = map[string]string{}
+	p.shared = map[symbol]string{}
 	for _, f := range files {
-		for name, linked := range f.types {
-			if p.pubs[name] && p.exportedBy[name] == f.path {
-				p.typeNames[name] = linked
-				p.shared[name] = linked
-			} else if _, ok := p.shared[name]; !ok && !p.pubs[name] {
-				p.shared[name] = linked
+		for sym, linked := range f.types {
+			if p.pubs[sym.name] && p.exportedBy[sym.name] == f.path {
+				p.typeNames[sym] = linked
+				p.shared[sym] = linked
+			} else if _, ok := p.shared[sym]; !ok && !p.pubs[sym.name] {
+				p.shared[sym] = linked
 			}
 		}
 	}
@@ -258,48 +275,49 @@ func (p *loadedPackage) shareTypes(files []*sourceFile) {
 // typeScope is what type-like names mean in one file. Names it doesn't hold
 // mean what they say.
 type typeScope struct {
-	names map[string]string
+	names map[symbol]string
 	// From `use mod` without a list. Values are written `mod.name`, but
 	// types, patterns and handler arms have no such form, so there the bare
 	// name works when only one module offers it. Types that a list leaves
 	// out work too, except one-letter names, which read as type parameters.
-	loose     map[string]string
-	ambiguous map[string]string // loose name → the modules that offer it
-	foreign   map[string]bool   // names the entry file gave to its own types
+	loose     map[symbol]string
+	ambiguous map[symbol]string // loose name → the modules that offer it
+	foreign   map[symbol]bool   // names the entry file gave to its own types
 }
 
 func (f *sourceFile) scope() *typeScope {
-	s := &typeScope{names: map[string]string{}, loose: map[string]string{}, ambiguous: map[string]string{}, foreign: f.foreign}
-	from := map[string]string{}
+	s := &typeScope{names: map[symbol]string{}, loose: map[symbol]string{}, ambiguous: map[symbol]string{}, foreign: f.foreign}
+	from := map[symbol]string{}
 	for _, u := range f.uses {
-		for name, linked := range u.types {
-			if !u.pubs[name] || (!u.use.Qualified && (len(name) == 1 || !isUpper(name))) {
+		for sym, linked := range u.types {
+			if !u.pubs[sym.name] || (!u.use.Qualified && (len(sym.name) == 1 || (sym.value && !isUpper(sym.name)))) {
 				continue
 			}
-			if prev, ok := s.loose[name]; ok && prev != linked {
-				s.ambiguous[name] = from[name] + " and " + u.origin
+			if prev, ok := s.loose[sym]; ok && prev != linked {
+				s.ambiguous[sym] = from[sym] + " and " + u.origin
 			}
-			s.loose[name], from[name] = linked, u.origin
+			s.loose[sym], from[sym] = linked, u.origin
 		}
 		if u.use.Qualified {
 			continue
 		}
 		for _, imp := range u.use.Imports {
-			linked, ok := u.types[imp.Name]
-			if ok && (linked != imp.Name || isUpper(imp.Name)) {
-				s.names[localName(imp)] = linked
+			for _, value := range []bool{false, true} {
+				if linked, ok := u.types[symbol{imp.Name, value}]; ok && (linked != imp.Name || isUpper(imp.Name)) {
+					s.names[symbol{localName(imp), value}] = linked
+				}
 			}
 		}
 	}
 	if f.own != nil {
-		for name, linked := range f.own.shared {
-			if _, ok := s.names[name]; !ok {
-				s.names[name] = linked
+		for sym, linked := range f.own.shared {
+			if _, ok := s.names[sym]; !ok {
+				s.names[sym] = linked
 			}
 		}
 	}
-	for name, linked := range f.types {
-		s.names[name] = linked
+	for sym, linked := range f.types {
+		s.names[sym] = linked
 	}
 	return s
 }
@@ -307,53 +325,86 @@ func (f *sourceFile) scope() *typeScope {
 // checkImports reports a name that two imports bind to different things.
 func (f *sourceFile) checkImports() error {
 	type source struct{ linked, origin string }
-	seen := map[string]source{}
+	seen := map[symbol]source{}
 	for _, u := range f.uses {
 		if u.use.Qualified {
 			continue
 		}
 		for _, imp := range u.use.Imports {
 			local := localName(imp)
-			linked, ok := u.funcs[imp.Name]
-			if !ok {
-				linked, ok = u.types[imp.Name]
-			}
-			if !ok || f.types[local] != "" || f.names[local] != "" {
-				continue // the file's own definitions win
-			}
-			if prev, dup := seen[local]; dup && prev.linked != linked {
-				alias := "other"
-				if isUpper(imp.Name) {
-					alias = "Other"
+			for _, value := range []bool{false, true} {
+				linked, ok := u.types[symbol{imp.Name, value}]
+				if fn, isFunc := u.funcs[imp.Name]; isFunc && value {
+					linked, ok = fn, true
 				}
-				return fmt.Errorf("line %d: '%s' is imported from both %s and %s, which define it differently\nhint: import one under another name, as in `%s as %s`",
-					u.use.Loc.Line, local, prev.origin, u.origin, imp.Name, alias)
+				sym := symbol{local, value}
+				if !ok || f.types[sym] != "" || (value && f.names[local] != "") {
+					continue // the file's own definitions win
+				}
+				if prev, dup := seen[sym]; dup && prev.linked != linked {
+					alias := "other"
+					if isUpper(imp.Name) {
+						alias = "Other"
+					}
+					return fmt.Errorf("line %d: '%s' is imported from both %s and %s, which define it differently\nhint: import one under another name, as in `%s as %s`",
+						u.use.Loc.Line, local, prev.origin, u.origin, imp.Name, alias)
+				}
+				seen[sym] = source{linked, u.origin}
 			}
-			seen[local] = source{linked, u.origin}
 		}
 	}
 	return nil
 }
 
 func (s *typeScope) declares(name string) bool {
-	_, ok := s.names[name]
+	_, ok := s.names[symbol{name, true}]
 	return ok
 }
 
 // ── Rewriting types ──
 
-// typeName resolves a name written where only a type-like name can stand.
+// typeName resolves a name written where a type, effect or interface
+// stands. Only the file's own declarations and what it imports by name can
+// hide a builtin.
 func (b *binder) typeName(name string) string {
-	if linked, ok := b.scope.names[name]; ok {
+	sym := symbol{name, false}
+	if linked, ok := b.scope.names[sym]; ok {
 		return linked
 	}
-	if origins := b.scope.ambiguous[name]; origins != "" && b.err == nil {
-		b.err = fmt.Errorf("'%s' could come from %s, which define it differently\nhint: import the one you mean by name, as in `use mod (%s)`", name, origins, name)
+	if checker.BuiltinTypeNames[name] {
+		return name
 	}
-	if linked, ok := b.scope.loose[name]; ok {
+	if linked, ok := b.loose(sym); ok {
 		return linked
 	}
-	if b.scope.foreign[name] {
+	// A constructor is no type, but it is no type parameter either.
+	if linked, ok := b.scope.names[symbol{name, true}]; ok && isUpper(name) {
+		return linked
+	}
+	if b.scope.foreign[sym] || b.scope.foreign[symbol{name, true}] {
+		return freeLabel + "::" + name
+	}
+	return name
+}
+
+func (b *binder) loose(sym symbol) (string, bool) {
+	if origins := b.scope.ambiguous[sym]; origins != "" && b.err == nil {
+		b.err = fmt.Errorf("'%s' could come from %s, which define it differently\nhint: import the one you mean by name, as in `use mod (%s)`", sym.name, origins, sym.name)
+	}
+	linked, ok := b.scope.loose[sym]
+	return linked, ok
+}
+
+// member resolves a constructor in a pattern or an operation in a handler.
+func (b *binder) member(name string) string {
+	sym := symbol{name, true}
+	if linked, ok := b.scope.names[sym]; ok {
+		return linked
+	}
+	if linked, ok := b.loose(sym); ok {
+		return linked
+	}
+	if b.scope.foreign[sym] {
 		return freeLabel + "::" + name
 	}
 	return name
@@ -363,11 +414,9 @@ func (b *binder) typeName(name string) string {
 // module imported whole is written `mod.name`, so only constructors match
 // loosely.
 func (b *binder) value(name string) (string, bool) {
-	if linked, ok := b.scope.names[name]; ok {
-		return linked, true
-	}
-	if _, ok := b.scope.loose[name]; ok && isUpper(name) {
-		return b.typeName(name), true
+	if b.scope.declares(name) || isUpper(name) {
+		linked := b.member(name)
+		return linked, linked != name || b.scope.declares(name)
 	}
 	return "", false
 }
@@ -382,12 +431,12 @@ func (b *binder) without(params []string) *binder {
 		return b
 	}
 	scope := *b.scope
-	scope.names = map[string]string{}
-	for name, linked := range b.scope.names {
-		scope.names[name] = linked
+	scope.names = map[symbol]string{}
+	for sym, linked := range b.scope.names {
+		scope.names[sym] = linked
 	}
 	for _, p := range params {
-		scope.names[p] = p
+		scope.names[symbol{p, false}] = p
 	}
 	return &binder{scope: &scope}
 }
@@ -514,7 +563,7 @@ func (b *binder) pattern(pat ast.Pattern) ast.Pattern {
 	}
 	switch p := pat.(type) {
 	case ast.PatVariant:
-		p.Name, p.Args = b.typeName(p.Name), list(p.Args)
+		p.Name, p.Args = b.member(p.Name), list(p.Args)
 		return p
 	case ast.PatTuple:
 		p.Elements = list(p.Elements)
@@ -543,14 +592,14 @@ func (b *binder) declaration(tl ast.TopLevel) ast.TopLevel {
 		inner := b.without(d.TypeParams)
 		variants := make([]ast.Variant, len(d.Variants))
 		for i, v := range d.Variants {
-			variants[i] = ast.Variant{Name: b.typeName(v.Name), Fields: inner.typeExprs(v.Fields)}
+			variants[i] = ast.Variant{Name: b.member(v.Name), Fields: inner.typeExprs(v.Fields)}
 		}
 		d.Name, d.Variants, d.Deriving = b.typeName(d.Name), variants, b.nameList(d.Deriving)
 		return d
 	case ast.TopEffectDecl:
 		ops := make([]ast.OpSig, len(d.Ops))
 		for i, op := range d.Ops {
-			ops[i] = ast.OpSig{Name: b.typeName(op.Name), Sig: b.sig(op.Sig)}
+			ops[i] = ast.OpSig{Name: b.member(op.Name), Sig: b.sig(op.Sig)}
 		}
 		d.Name, d.Ops = b.typeName(d.Name), ops
 		return d
@@ -563,7 +612,7 @@ func (b *binder) declaration(tl ast.TopLevel) ast.TopLevel {
 		inner := b.without(d.TypeParams)
 		methods := make([]ast.MethodSig, len(d.Methods))
 		for i, m := range d.Methods {
-			methods[i] = ast.MethodSig{Name: b.typeName(m.Name), Sig: inner.sig(m.Sig)}
+			methods[i] = ast.MethodSig{Name: b.member(m.Name), Sig: inner.sig(m.Sig)}
 		}
 		d.Name, d.Supers, d.Methods = b.typeName(d.Name), b.nameList(d.Supers), methods
 		return d
