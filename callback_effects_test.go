@@ -86,7 +86,6 @@ add : (a: Int, b: Int) -> <> Int = a + b + 100
 get : (a: Int) -> <> Int = a * 2
 lt : (a: Int, b: Int) -> <> Str = "mine"
 range : (a: Int, b: Int) -> <> [Int] = [a - b]
-size : (str: {len: Int}, xs: [Int]) -> <> Int = str.len + len(xs)
 main : () -> <io> () = {
   print(show(add(1, 2)))
   print(show(get(4)))
@@ -95,11 +94,10 @@ main : () -> <io> () = {
   print(show(map([1, 2], fn(x) => add(x, 1))))
   print(show(range(5, 3)))
   print(show(for i in 1..=3 do i))
-  print(show(size({len: 4}, [1, 2])))
   let sub = 3
   print(show(sub - 1))
 }
-`, "103\n8\nmine\ntrue\n[102, 103]\n[2]\n[1, 2, 3]\n6\n2")
+`, "103\n8\nmine\ntrue\n[102, 103]\n[2]\n[1, 2, 3]\n2")
 }
 
 func TestDottedBuiltinsAsValues(t *testing.T) {

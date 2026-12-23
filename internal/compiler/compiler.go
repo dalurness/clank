@@ -470,8 +470,12 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 			code := make([]byte, len(ops)+1)
 			copy(code, ops)
 			code[len(ops)] = OpRET
+			numParams, known := builtinArity[name]
+			if !known {
+				numParams = -1
+			}
 			c.words = append(c.words, BytecodeWord{
-				Name: name, WordID: id, Code: code, NumParams: -1, IsPublic: false,
+				Name: name, WordID: id, Code: code, NumParams: numParams, IsPublic: false,
 			})
 		}
 	}
@@ -722,6 +726,8 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 		} else if vi, ok := c.variantInfos[x.Name]; ok && vi.arity == 0 {
 			e.emitU8(OpUNION_NEW, vi.tag)
 			e.code = append(e.code, 0) // arity = 0
+		} else if arity := c.operationArity(x); arity > 0 {
+			c.compileLambda(etaExpand(x, arity), e, scope)
 		} else if wordID, ok := c.wordIDs[x.Name]; ok {
 			e.emitU16(OpQUOTE, wordID)
 		} else {
@@ -792,7 +798,7 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 	case ast.ExprFieldAccess:
 		if varExpr, ok := x.Object.(ast.ExprVar); ok {
 			dottedName := varExpr.Name + "." + x.Field
-			if dottedWordID, ok := c.wordIDs[dottedName]; ok && !scope.has(varExpr.Name) {
+			if dottedWordID, ok := c.wordIDs[dottedName]; ok && (isBuiltinName(dottedName) || !scope.has(varExpr.Name)) {
 				e.emitU16(OpQUOTE, dottedWordID)
 				return
 			}
@@ -857,7 +863,7 @@ func (c *Compiler) compileLiteral(lit ast.Literal, e *codeEmitter) {
 
 func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *localScope, tail bool) {
 	// Check if calling a resume continuation
-	if varExpr, ok := expr.Fn.(ast.ExprVar); ok {
+	if varExpr, ok := expr.Fn.(ast.ExprVar); ok && !varExpr.Builtin {
 		if kSlot, isResume := c.resumeVars[varExpr.Name]; isResume {
 			if len(expr.Args) > 0 {
 				c.compileExpr(expr.Args[0], e, scope, false)
@@ -883,7 +889,7 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		}
 
 		// Effect operation
-		if _, isEffect := c.effectOps[name]; isEffect && !isWord {
+		if _, isEffect := c.effectOps[name]; isEffect && !isWord && !varExpr.Builtin {
 			if !isLocal {
 				effectID := c.internString(name)
 				for _, arg := range expr.Args {
@@ -897,7 +903,7 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		}
 
 		// Variant constructor
-		if vi, ok := c.variantInfos[name]; ok && vi.arity > 0 {
+		if vi, ok := c.variantInfos[name]; ok && vi.arity > 0 && len(expr.Args) >= vi.arity {
 			for _, arg := range expr.Args {
 				c.compileExpr(arg, e, scope, false)
 			}
@@ -907,7 +913,9 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		}
 
 		// Interface method dispatch
-		if c.interfaceMethods[name] && !isWord {
+		dispatches := c.interfaceMethods[name] && !isWord &&
+			(!varExpr.Builtin || operatorMethods[name])
+		if dispatches && (len(expr.Args) == 0 || len(expr.Args) >= c.interfaceMethodParam[name]) {
 			if !isLocal {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
@@ -923,9 +931,9 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		// Builtins and top-level words — but locals shadow both, so a
 		// parameter named e.g. 'next' or 'map' called as a function goes
 		// through the dynamic-call path below instead.
-		if !isLocal {
+		if !isLocal && !dispatches {
 			// Builtin direct opcode
-			if ops, ok := builtinOps[name]; ok && !isWord {
+			if ops, ok := builtinOps[name]; ok && !isWord && takesExactly(name, len(expr.Args)) {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
 				}
@@ -937,7 +945,7 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 			// and over-application go through the dynamic path below, where
 			// the VM adapts the call (functions are curried).
 			if isKnownWord {
-				if want := c.wordParams[name]; !isWord || want == len(expr.Args) {
+				if want := c.wordParams[name]; want == len(expr.Args) || !isWord && takesExactly(name, len(expr.Args)) {
 					for _, arg := range expr.Args {
 						c.compileExpr(arg, e, scope, false)
 					}
@@ -954,8 +962,15 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 
 	// Dotted builtin calls (str.cat, http.get, etc.)
 	if fa, ok := expr.Fn.(ast.ExprFieldAccess); ok {
-		if varExpr, ok := fa.Object.(ast.ExprVar); ok && !scope.has(varExpr.Name) {
-			dottedName := varExpr.Name + "." + fa.Field
+		// A builtin's dotted name means the builtin even where a local has the
+		// module's name: `let json = json.dec(s)` is common.
+		var dottedName string
+		varExpr, ok := fa.Object.(ast.ExprVar)
+		if ok {
+			dottedName = varExpr.Name + "." + fa.Field
+			ok = takesExactly(dottedName, len(expr.Args)) && (isBuiltinName(dottedName) || !scope.has(varExpr.Name))
+		}
+		if ok {
 			if ops, ok := builtinOps[dottedName]; ok {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
@@ -988,6 +1003,42 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		e.emit(OpCALL_DYN)
 	}
 	e.u8("number of call arguments", len(expr.Args))
+}
+
+// operatorMethods are the interface methods that syntax calls: == through
+// Eq, and string interpolation through Show. No other operator dispatches.
+var operatorMethods = map[string]bool{"eq": true, "show": true}
+
+// operationArity returns the parameter count of an effect operation,
+// interface method or constructor used as a value, and 0 for other names.
+// These have no word of their own to refer to.
+func (c *Compiler) operationArity(v ast.ExprVar) int {
+	if _, isWord := c.wordParams[v.Name]; isWord || v.Builtin {
+		return 0
+	}
+	if n, ok := c.effectOps[v.Name]; ok {
+		return n
+	}
+	if vi, ok := c.variantInfos[v.Name]; ok {
+		return vi.arity
+	}
+	if c.interfaceMethods[v.Name] {
+		return c.interfaceMethodParam[v.Name]
+	}
+	return 0
+}
+
+// etaExpand turns the name of an operation into fn(p0, ...) => op(p0, ...).
+func etaExpand(op ast.ExprVar, arity int) ast.ExprLambda {
+	lam := ast.ExprLambda{Loc: op.Loc}
+	call := ast.ExprApply{Fn: op, Loc: op.Loc}
+	for i := 0; i < arity; i++ {
+		name := fmt.Sprintf("__arg%d", i)
+		lam.Params = append(lam.Params, ast.Param{Name: name})
+		call.Args = append(call.Args, ast.ExprVar{Name: name, Loc: op.Loc})
+	}
+	lam.Body = call
+	return lam
 }
 
 func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *localScope, tail bool) {
