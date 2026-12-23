@@ -286,6 +286,10 @@ type ExprLiteral struct {
 type ExprVar struct {
 	Name string
 	Loc  token.Loc
+	// Builtin marks a name that desugaring introduced for an operator: it
+	// means the builtin even where the program defines the name itself, so
+	// `a + b` inside a function called `add` is still addition.
+	Builtin bool
 }
 
 type ExprLet struct {

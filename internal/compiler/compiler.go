@@ -124,6 +124,8 @@ var vmBuiltins = map[string]int{
 	"col.chunk": 336, "col.win": 337, "col.intersperse": 338, "col.rep": 339,
 	"col.sum": 340, "col.prod": 341, "col.min": 342, "col.max": 343,
 	"col.group": 344, "col.scan": 345,
+	// Assertions
+	"assert": 390, "assert-eq": 391,
 }
 
 // ── Code Emitter ──
@@ -321,6 +323,12 @@ func (s *localScope) allocate(name string) int {
 	return slot
 }
 
+// has reports whether name is a local here.
+func (s *localScope) has(name string) bool {
+	_, ok := s.get(name)
+	return ok
+}
+
 func (s *localScope) get(name string) (int, bool) {
 	slot, ok := s.slots[name]
 	return slot, ok
@@ -381,7 +389,7 @@ func NewCompiler() *Compiler {
 		rationalIdx:          make(map[float64]int),
 		wordIDs:              make(map[string]int),
 		wordParams:           make(map[string]int),
-		nextWordID:           450,
+		nextWordID:           firstUserWordID,
 		resumeVars:           make(map[string]int),
 		variantInfos:         make(map[string]variantInfo),
 		effectOps:            make(map[string]int),
@@ -410,6 +418,10 @@ func (c *Compiler) internRational(r float64) int {
 	c.rationalIdx[r] = idx
 	return idx
 }
+
+// firstUserWordID is where IDs of a program's own words start; the VM reads
+// anything lower as a builtin.
+const firstUserWordID = 450
 
 func (c *Compiler) allocWordID(name string) int {
 	if id, ok := c.wordIDs[name]; ok {
@@ -521,6 +533,11 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 func (c *Compiler) firstPass(tl ast.TopLevel) {
 	switch t := tl.(type) {
 	case ast.TopDefinition:
+		if id, ok := c.wordIDs[t.Name]; ok && id < firstUserWordID {
+			// Defining a builtin's name adds a word; the builtin keeps its
+			// own for operators and for the library code that relies on it.
+			delete(c.wordIDs, t.Name)
+		}
 		c.allocWordID(t.Name)
 		c.wordParams[t.Name] = len(t.Sig.Params)
 	case ast.TopTypeDecl:
@@ -775,12 +792,7 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 	case ast.ExprFieldAccess:
 		if varExpr, ok := x.Object.(ast.ExprVar); ok {
 			dottedName := varExpr.Name + "." + x.Field
-			if _, ok := builtinOps[dottedName]; ok {
-				strIdx := c.internString(dottedName)
-				e.emitStr(strIdx)
-				return
-			}
-			if dottedWordID, ok := c.wordIDs[dottedName]; ok {
+			if dottedWordID, ok := c.wordIDs[dottedName]; ok && !scope.has(varExpr.Name) {
 				e.emitU16(OpQUOTE, dottedWordID)
 				return
 			}
@@ -860,11 +872,19 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 
 	if varExpr, ok := expr.Fn.(ast.ExprVar); ok {
 		name := varExpr.Name
+		// Nothing the program defines hides the builtin behind an operator;
+		// everything else resolves local, then top-level, then builtin.
+		isLocal := !varExpr.Builtin && scope.has(name)
+		_, isWord := c.wordParams[name]
+		isWord = isWord && !varExpr.Builtin
+		wordID, isKnownWord := c.wordIDs[name]
+		if builtinID, ok := vmBuiltins[name]; ok && varExpr.Builtin {
+			wordID = builtinID
+		}
 
 		// Effect operation
-		if arity, isEffect := c.effectOps[name]; isEffect {
-			if _, isLocal := scope.get(name); !isLocal {
-				_ = arity
+		if _, isEffect := c.effectOps[name]; isEffect && !isWord {
+			if !isLocal {
 				effectID := c.internString(name)
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
@@ -887,8 +907,8 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		}
 
 		// Interface method dispatch
-		if c.interfaceMethods[name] {
-			if _, isLocal := scope.get(name); !isLocal {
+		if c.interfaceMethods[name] && !isWord {
+			if !isLocal {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
 				}
@@ -903,9 +923,9 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		// Builtins and top-level words — but locals shadow both, so a
 		// parameter named e.g. 'next' or 'map' called as a function goes
 		// through the dynamic-call path below instead.
-		if _, isLocal := scope.get(name); !isLocal {
+		if !isLocal {
 			// Builtin direct opcode
-			if ops, ok := builtinOps[name]; ok {
+			if ops, ok := builtinOps[name]; ok && !isWord {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
 				}
@@ -916,8 +936,8 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 			// Known word. Static calls require an exact arity match; partial
 			// and over-application go through the dynamic path below, where
 			// the VM adapts the call (functions are curried).
-			if wordID, ok := c.wordIDs[name]; ok {
-				if want, known := c.wordParams[name]; !known || want == len(expr.Args) {
+			if isKnownWord {
+				if want := c.wordParams[name]; !isWord || want == len(expr.Args) {
 					for _, arg := range expr.Args {
 						c.compileExpr(arg, e, scope, false)
 					}
@@ -934,7 +954,7 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 
 	// Dotted builtin calls (str.cat, http.get, etc.)
 	if fa, ok := expr.Fn.(ast.ExprFieldAccess); ok {
-		if varExpr, ok := fa.Object.(ast.ExprVar); ok {
+		if varExpr, ok := fa.Object.(ast.ExprVar); ok && !scope.has(varExpr.Name) {
 			dottedName := varExpr.Name + "." + fa.Field
 			if ops, ok := builtinOps[dottedName]; ok {
 				for _, arg := range expr.Args {

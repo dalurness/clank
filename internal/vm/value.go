@@ -88,6 +88,7 @@ type ContinuationData struct {
 	BaseDataDepth    int
 	BaseCallDepth    int
 	BaseHandlerDepth int
+	InBuiltin        bool // performed inside a builtin's callback; cannot be resumed
 }
 
 // Channel for inter-task communication, backed by a Go channel.
@@ -163,6 +164,7 @@ type IteratorState struct {
 	Buffer       []Value
 	Index        int
 	Source       []Value // nil if not list-backed
+	Owner *VM // whose callbacks NativeNext runs
 	NativeNext   func() *Value
 	NativeCleanup func()
 	cleanupMu    sync.Mutex

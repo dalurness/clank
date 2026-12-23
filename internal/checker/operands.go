@@ -15,9 +15,12 @@ func builtinCallee(fn ast.Expr, env *typeEnv) string {
 	name := ""
 	switch f := fn.(type) {
 	case ast.ExprVar:
+		if f.Builtin {
+			return f.Name
+		}
 		name = f.Name
 	case ast.ExprFieldAccess:
-		if v, ok := f.Object.(ast.ExprVar); ok {
+		if v, ok := f.Object.(ast.ExprVar); ok && !env.isLocal(v.Name) {
 			name = v.Name + "." + f.Field
 		}
 	}

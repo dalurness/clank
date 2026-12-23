@@ -139,7 +139,8 @@ When `ok` is `false`, `data` is `null` and `diagnostics` contains at least one e
 > severity/related/fix schema above is aspirational. Command shapes:
 > `check` → `{ "ok", "diagnostics" }`; `run` → `{ "ok", "stdout": [lines],
 > "diagnostics" }` (program output is wrapped so the command still emits one
-> JSON document); `eval` → the full data envelope (§7.1); errors from any
+> JSON document; `"exit_code"` is added when the program called `proc.exit`);
+> `test` → `{ "ok", "summary", "tests", "diagnostics" }` (§8.2); `eval` → the full data envelope (§7.1); errors from any
 > command → `{ "ok": false, "diagnostics": [...] }`. Exceptions: `spec` and
 > `skill` print documents as-is, and `update` is interactive.
 
@@ -581,11 +582,17 @@ the result value):
 
 `value` is the result as native JSON when it has a clean JSON form and
 `null` otherwise (closures, channels, ...); `display` is always the clank
-rendering. `type`/`effects` come from the checker; eval stays permissive,
-so hard type errors appear in `diagnostics` (with `type` null) but the
-program still runs. On a runtime error the envelope carries
-`"ok": false` and an `"error"` diagnostic alongside whatever `stdout` was
-produced.
+rendering. `type`/`effects` come from the checker. On a runtime error the envelope
+carries `"ok": false` and an `"error"` diagnostic alongside whatever
+`stdout` was produced. If the code calls `proc.exit`, there is no `data`;
+the envelope carries `"exit_code"`, and `ok` is true only for code 0.
+
+The code is type-checked before it runs, in text and JSON mode alike. On a
+type error nothing executes, the exit code is 1, and the errors are in
+`diagnostics`. A bare expression may perform any effect, because it has no
+signature to declare one in; its effects are reported in `data.effects`.
+Definitions do have signatures, so those from `--file` and those in a full
+program (including its `main`) are held to them, as `clank check` would.
 
 ### 7.2 `clank eval --type`
 
@@ -612,9 +619,8 @@ as `<eff> T`. With `--json`:
 }
 ```
 
-`effects` lists user-declared effects the expression performs. Builtin
-effects (`io` from `print`, etc.) are not tracked by the checker and do
-not appear.
+`effects` lists every effect the expression performs, built in (`io`,
+`exn`, `async`) or user-declared.
 
 ---
 
@@ -623,66 +629,71 @@ not appear.
 ### 8.1 `clank test`
 
 ```bash
-clank test                        # run all tests under test/
-clank test test/math/*            # glob filter
-clank test --filter "mean"        # name filter
-clank test --module std.list      # test a specific module's tests
+clank test                        # every test in the project (see 8.3)
+clank test test/math              # a directory, recursively
+clank test test/a.clk src/b.clk   # specific files
+clank test --filter "mean"        # only tests whose name contains "mean"
 ```
 
-Test files use `std.test`:
-
 ```
-mod test.math-stats
-
-use std.test (test, assert-eq, assert)
 use math.stats (mean, variance)
 
-test "mean of single element" =
-  assert-eq(mean([3]), 3)
+test "mean of single element" = assert-eq(mean([3]), 3)
 
-test "mean of multiple" =
-  assert-eq(mean([1, 2, 3]), 2)
-
-test "variance of uniform" =
-  assert-eq(variance([5, 5, 5]), 0)
+test "variance is never negative" = variance([1, 5, 9]) >= 0
 ```
+
+A test fails when its body evaluates to `false`, when `assert(cond)` or
+`assert-eq(actual, expected)` fails, or when it stops with any other error,
+including `proc.exit`. Assertion failures cannot be caught by a `handle` in
+the code under test. Test bodies are type-checked, and may perform any
+effect without declaring it.
+
+A file that does not parse, link or type-check fails the run, with the
+error in `diagnostics`; the other files still run. A type error inside one
+test body fails only that test. The exit code is 0 only when at least one
+test ran and nothing failed.
 
 ### 8.2 Test Output
 
 ```json
 {
   "ok": false,
-  "summary": { "total": 12, "passed": 11, "failed": 1, "skipped": 0 },
+  "summary": { "total": 2, "passed": 1, "failed": 1 },
   "tests": [
     {
       "name": "mean of single element",
-      "module": "test.math-stats",
+      "module": "test/math-stats.clk",
       "status": "pass",
-      "duration_ms": 2
+      "duration_ms": 0.4
     },
     {
       "name": "variance of uniform",
-      "module": "test.math-stats",
+      "module": "test/math-stats.clk",
       "status": "fail",
-      "duration_ms": 3,
+      "duration_ms": 0.3,
       "failure": {
-        "message": "assert-eq failed: expected 0, got 1",
+        "message": "E025: assert-eq failed: expected 0, got 1 (at test/math-stats.clk:10:3)",
         "location": { "file": "test/math-stats.clk", "line": 10, "col": 3 },
         "expected": "0",
         "actual": "1"
       }
     }
   ],
-  "timing": { "total_ms": 45 }
+  "diagnostics": []
 }
 ```
 
 ### 8.3 Test Discovery
 
-Tests are discovered by:
-1. Files under `test/` matching `*-test.clk` or `test-*.clk`
-2. Any file containing `use std.test` with `test "..." = ...` definitions
-3. Module-level test blocks (inline tests in source files, gated behind `--include-inline`)
+With no arguments, `clank test` runs `test "..." = ...` declarations and
+`test_*` functions found in:
+
+1. every `.clk` file under `test/`
+2. any other `.clk` file below the current directory that declares tests
+
+Hidden directories and nested packages (directories with their own
+`clank.pkg`) are skipped.
 
 ---
 
@@ -691,35 +702,38 @@ Tests are discovered by:
 ### 9.1 `clank fmt`
 
 ```bash
-clank fmt src/app/main.clk       # format file in place
-clank fmt --check src/            # check formatting, exit 1 if unformatted
-clank fmt --diff src/app/main.clk # show diff without writing
-clank fmt --stdin                 # read from stdin, write to stdout
+clank fmt src/app/main.clk         # format a file in place
+clank fmt --check src/app/main.clk # exit 1 if it would change
+clank fmt --stdin                  # read from stdin, write to stdout
 ```
 
-The formatter enforces a single canonical style. There are **no configuration options** — this is deliberate. One style means agents never waste tokens on style decisions or formatting flags.
+There are **no configuration options** — this is deliberate. Agents never
+spend tokens on style decisions or formatting flags.
 
-Formatting rules:
-- 2-space indentation
-- One blank line between top-level definitions
-- Imports sorted alphabetically by module path
-- Parameters one-per-line if signature exceeds 80 characters
+The formatter changes whitespace only, plus the order of names in an import
+list:
+
+- 2-space indentation; lines indented deeper than their neighbours stay deeper
+- One blank line between top-level definitions (consecutive `use` lines may
+  stay together), at most one elsewhere
+- Names in an import list sorted alphabetically
+- Parameters one per line when the signature exceeds 80 characters
 - Match arms aligned
+- Standard spacing around operators, commas and brackets
 
-### 9.2 Format Output (--check mode)
+Line breaks, comments and string literals (including `${...}`) stay as
+written. Before writing, `fmt` checks that the result parses to the same
+program with the same comments; if not, it reports an error and leaves the
+file alone.
+
+### 9.2 Format Output (`--json`)
 
 ```json
-{
-  "ok": false,
-  "files": [
-    {
-      "file": "src/app/main.clk",
-      "formatted": false,
-      "diff": "--- a/src/app/main.clk\n+++ b/src/app/main.clk\n@@ -3,2 +3,2 @@\n-use std.io(print)\n+use std.io (print)\n"
-    }
-  ]
-}
+{ "ok": true, "changed": true, "file": "src/app/main.clk" }
 ```
+
+With `--check`, `ok` is false when the file would change. With `--stdin`,
+the result is in `source`. Failures are in `error`.
 
 ---
 

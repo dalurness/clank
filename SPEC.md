@@ -235,6 +235,7 @@ match xs {
 
 At most one `..` per pattern; `..` alone discards the remainder, `..name`
 binds it as a list. Elements after the `..` match from the end of the list.
+
 **Matches must be exhaustive.** A value no arm covers is error **E308**,
 which names an example (`missing None`, `missing Some(false)`, `missing
 [_, _]`). Nested patterns are checked too. Lists need a `[..rest]`-style arm
@@ -262,6 +263,7 @@ the nearest `Rat`.
 | Tuples | `fst`, `snd`, `tuple.get` |
 | Concat | `concat` (`++` operator — works on strings and lists) |
 | Effects | `raise` |
+| Assertions | `assert(cond)`, `assert-eq(actual, expected)` — failure stops the program with both values shown; `handle` cannot catch it, so no effect is needed |
 | For-loops | `for x in list do expr`, `for x in list if pred do expr`, `for x in list fold acc = init do expr` |
 
 ### Standard Library (module-qualified, always available)
@@ -360,6 +362,25 @@ fetch : (url: Str) -> <io> Str =
     raise msg resume _ -> "error: " ++ msg
   }
 ```
+
+A `raise` that no `handle` catches stops the program with exit code 1 and
+`uncaught raise: <message>`. `proc.exit(code)` ends the program from any
+task: printed output is kept, handlers do not see it, and with `--json` the
+envelope carries `"exit_code"`.
+
+### Testing
+
+```
+test "adds" = assert-eq(add(1, 2), 3)
+test "positive" = add(1, 2) > 0
+```
+
+`clank test` runs every `test` declaration and every `test_*` function. A
+test fails when its body is `false`, when an assertion fails, or when it
+stops with an error. Test bodies are type-checked and may perform any
+effect. A file that does not parse, link or type-check fails the run. With
+no arguments it covers all files under `test/` plus any other `.clk` file
+in the project that declares tests.
 
 ### Package Management
 

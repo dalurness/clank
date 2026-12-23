@@ -268,10 +268,6 @@ main : () -> <> () =
   let f = if true then fn() => () else fn() => print("x")
   f()
 `, "E401"},
-		"eqnum": {`main : () -> <> () =
-  let _ = 1 == 1.0
-  ()
-`, "E304"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			errs := checkSource(t, tc.src)

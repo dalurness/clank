@@ -654,6 +654,7 @@ Every trap emits a JSON diagnostic:
 | E022 | ITER_CLOSED | Operation on already-closed iterator | TASK-088 |
 | E023 | MATCH_FAIL | No arm of a match matched the value | — |
 | E024 | PROGRAM_LIMIT | Program exceeds a limit of the bytecode format; reported before it runs | — |
+| E025 | ASSERT_FAILED | `assert` or `assert-eq` failed; never delivered to handlers | — |
 
 ---
 

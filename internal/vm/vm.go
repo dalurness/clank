@@ -3,10 +3,13 @@ package vm
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/dalurness/clank/internal/compiler"
 	"github.com/dalurness/clank/internal/token"
@@ -27,6 +30,10 @@ type VMTrap struct {
 	Word    string
 	Offset  int
 	Loc     token.Loc // source location of the trapping code, zero if unknown
+
+	// Both sides of a failed assert-eq, rendered; empty for other traps.
+	Expected string
+	Actual   string
 }
 
 func (e *VMTrap) Error() string {
@@ -34,6 +41,16 @@ func (e *VMTrap) Error() string {
 		return fmt.Sprintf("%s: %s (at %s, in %s)", e.Code, e.Message, e.Loc, e.Word)
 	}
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+// ExitError reports that the program called proc.exit. It is not a trap and
+// not a raise: handlers cannot catch it, and it stops every running task.
+type ExitError struct {
+	Code int
+}
+
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("program exited with code %d", e.Code)
 }
 
 // VM is the Clank bytecode interpreter.
@@ -51,6 +68,11 @@ type VM struct {
 	ip          int
 	currentWord *compiler.BytecodeWord
 	halted      bool
+
+	// Set on the root VM by proc.exit; exitCh closes at the same moment.
+	exit   atomic.Pointer[ExitError]
+	exitCh chan struct{}
+	cancel context.CancelFunc // cancels ctx, interrupting blocked I/O
 	topFrame    *CallFrame // implicit top-level frame
 
 	// Concurrency: parent pointer for child VMs spawned by goroutines.
@@ -62,6 +84,14 @@ type VM struct {
 	// Effect state: incremented each time doEffectPerform transfers control
 	// to a handler, so call sites can detect a transfer happened mid-builtin.
 	transferGen int
+	// Where the last handler transfer went: its call depth, and the height of
+	// the data stack once its arguments were pushed.
+	transferDepth, transferData int
+	// Call depths at which builtins are currently running callbacks.
+	nativeDepths []int
+	// An error raised by a lazy iterator's callback. The iterator can only
+	// report "no more values", so the builtin consuming it picks this up.
+	iterErr error
 
 	// Async state
 	nextTaskID    int
@@ -133,13 +163,16 @@ type taskGroup struct {
 
 // New creates a VM for the given bytecode module.
 func New(mod *compiler.BytecodeModule) *VM {
+	ctx, cancel := context.WithCancel(context.Background())
 	vm := &VM{
 		wordMap:       make(map[int]*compiler.BytecodeWord),
 		strings:       mod.Strings,
 		rationals:     mod.Rationals,
 		variantNames:  mod.VariantNames,
 		module:        mod,
-		ctx:           context.Background(),
+		ctx:           ctx,
+		cancel:        cancel,
+		exitCh:        make(chan struct{}),
 		nextTaskID:    1,
 		nextGroupID:   1,
 		nextChannelID: 1,
@@ -265,7 +298,9 @@ func (vm *VM) execute() error {
 
 		opcode := code[vm.ip]
 		vm.ip++
-		if err := vm.dispatch(opcode, code); err != nil {
+		if err := vm.dispatch(opcode, code); err == errTransfer {
+			vm.landTransfer()
+		} else if err != nil {
 			return err
 		}
 	}
@@ -273,6 +308,10 @@ func (vm *VM) execute() error {
 }
 
 func (vm *VM) dispatch(opcode byte, code []byte) error {
+	// proc.exit in any task stops every task at its next instruction.
+	if ex := vm.root().exit.Load(); ex != nil {
+		return ex
+	}
 	switch opcode {
 	// ── Stack Manipulation ──
 	case compiler.OpNOP:
@@ -962,6 +1001,9 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			if effectID < len(vm.strings) {
 				name = vm.strings[effectID]
 			}
+			if name == "raise" && len(args) > 0 {
+				return vm.trap("E011", "uncaught raise: "+ValueToString(args[0]))
+			}
 			return vm.trap("E011", fmt.Sprintf("unhandled effect: %s", name))
 		}
 
@@ -978,6 +1020,9 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			return vm.trap("E002", "RESUME: expected continuation")
 		}
 		cont := contVal.Heap.Cont
+		if cont.InBuiltin {
+			return vm.trap("E026", "cannot resume: the effect was performed inside a callback of a library function or a for loop, which has already stopped")
+		}
 
 		baseDataDepth := len(vm.dataStack)
 		baseCallDepth := len(vm.callStack)
@@ -1567,28 +1612,60 @@ func (vm *VM) callBuiltinFn(fn Value, args []Value) (Value, error) {
 	for _, arg := range args {
 		vm.push(arg)
 	}
-	savedCallDepth := len(vm.callStack)
-	if err := vm.doCallDynN(fn, len(args)); err != nil {
+	return vm.runCallback(func() error { return vm.doCallDynN(fn, len(args)) })
+}
+
+// errTransfer unwinds the Go code of a builtin whose callback raised into an
+// effect handler outside it. The handler's state is already in place, so the
+// builtin must not go on; the loop that owns the handler's frame resumes.
+var errTransfer = errors.New("control moved to an effect handler")
+
+// runCallback starts a call and runs it to completion inside a builtin.
+func (vm *VM) runCallback(start func() error) (Value, error) {
+	depth := len(vm.callStack)
+	vm.nativeDepths = append(vm.nativeDepths, depth)
+	defer func() { vm.nativeDepths = vm.nativeDepths[:len(vm.nativeDepths)-1] }()
+
+	// settle decides what one step's outcome means for this loop.
+	settle := func(gen int, err error) error {
+		if err != nil && err != errTransfer {
+			return err
+		}
+		if vm.transferGen != gen && vm.transferDepth <= depth {
+			return errTransfer
+		}
+		if err == errTransfer {
+			vm.landTransfer()
+		}
+		return nil
+	}
+	gen := vm.transferGen
+	if err := settle(gen, start()); err != nil {
 		return ValUnit(), err
 	}
-	for !vm.halted && len(vm.callStack) > savedCallDepth {
-		word := vm.currentWord
-		code := word.Code
+	for !vm.halted && len(vm.callStack) > depth {
+		code := vm.currentWord.Code
 		if vm.ip >= len(code) {
-			if len(vm.callStack) <= savedCallDepth {
-				break
-			}
 			vm.doReturn()
 			continue
 		}
 		op := code[vm.ip]
 		vm.ip++
-		if err := vm.dispatch(op, code); err != nil {
+		gen := vm.transferGen
+		if err := settle(gen, vm.dispatch(op, code)); err != nil {
 			return ValUnit(), err
 		}
 	}
 	v, _ := vm.pop()
 	return v, nil
+}
+
+// landTransfer drops whatever an interrupted builtin left above the
+// handler's arguments.
+func (vm *VM) landTransfer() {
+	if len(vm.dataStack) > vm.transferData {
+		vm.dataStack = vm.dataStack[:vm.transferData]
+	}
 }
 
 // dispatchMethodSync calls an interface method synchronously.
@@ -1605,28 +1682,7 @@ func (vm *VM) dispatchMethodSync(methodName string, args []Value) (Value, error)
 	for _, arg := range args {
 		vm.push(arg)
 	}
-	savedCallDepth := len(vm.callStack)
-	if err := vm.doCall(wordID); err != nil {
-		return ValUnit(), err
-	}
-	for !vm.halted && len(vm.callStack) > savedCallDepth {
-		word := vm.currentWord
-		code := word.Code
-		if vm.ip >= len(code) {
-			if len(vm.callStack) <= savedCallDepth {
-				break
-			}
-			vm.doReturn()
-			continue
-		}
-		op := code[vm.ip]
-		vm.ip++
-		if err := vm.dispatch(op, code); err != nil {
-			return ValUnit(), err
-		}
-	}
-	v, _ := vm.pop()
-	return v, nil
+	return vm.runCallback(func() error { return vm.doCall(wordID) })
 }
 
 // ── Effect Handling ──
@@ -1673,6 +1729,7 @@ func (vm *VM) doEffectPerform(effectID int, args []Value) bool {
 		BaseDataDepth:    handler.DataStackDepth,
 		BaseCallDepth:    handler.CallStackDepth,
 		BaseHandlerDepth: handler.HandlerStackDepth,
+		InBuiltin:        slices.ContainsFunc(vm.nativeDepths, func(d int) bool { return d >= handler.CallStackDepth }),
 	})
 
 	handlerWord := vm.wordMap[handler.WordID]
@@ -1685,6 +1742,8 @@ func (vm *VM) doEffectPerform(effectID int, args []Value) bool {
 	}
 	vm.push(continuation)
 	vm.transferGen++
+	vm.transferDepth = handler.CallStackDepth
+	vm.transferData = len(vm.dataStack)
 	return true
 }
 
@@ -1716,6 +1775,21 @@ func (vm *VM) raiseOrTrap(code, message string) error {
 // ── Builtin Dispatch (word IDs 0-299) ──
 
 func (vm *VM) dispatchBuiltin(wordID int) error {
+	err := vm.callBuiltin(wordID)
+	if err == nil {
+		err = vm.takeIterErr()
+	}
+	return err
+}
+
+// takeIterErr returns and clears the error a lazy iterator stopped on.
+func (vm *VM) takeIterErr() error {
+	err := vm.iterErr
+	vm.iterErr = nil
+	return err
+}
+
+func (vm *VM) callBuiltin(wordID int) error {
 	switch wordID {
 	case 1: // map
 		return vm.builtinMap()
@@ -1784,6 +1858,17 @@ func (vm *VM) dispatchBuiltin(wordID int) error {
 		return vm.builtinCloneRef()
 	case 259:
 		return vm.builtinCloneTVar()
+	case 260: // ref-swap
+		newVal, _ := vm.pop()
+		refVal, _ := vm.pop()
+		if refVal.Tag != TagHEAP || refVal.Heap.Kind != KindRef {
+			return vm.trap("E002", "ref-swap: expected Ref")
+		}
+		ref := refVal.Heap.Ref
+		old := ref.Val
+		ref.Val = newVal
+		vm.push(old)
+		return nil
 
 	// Iterator combinators
 	case 70: // iter.of
@@ -2198,6 +2283,10 @@ func (vm *VM) dispatchBuiltin(wordID int) error {
 		return vm.builtinColMax()
 	case 344: // col.group
 		return vm.builtinColGroup()
+	case 390: // assert
+		return vm.builtinAssert()
+	case 391: // assert-eq
+		return vm.builtinAssertEq()
 	case 345: // col.scan
 		return vm.builtinColScan()
 
@@ -2814,9 +2903,15 @@ func (vm *VM) builtinOrElse() error {
 	vm.txnWriteLog = nil
 	result, err := vm.callBuiltinFn(bodyFn, nil)
 	if err != nil {
-		// First branch failed — restore TVars and try alternative.
+		// First branch failed — restore TVars and try alternative, unless a
+		// handler outside or-else has already taken over.
 		restoreTVars(vm.txnWriteLog)
 		vm.txnWriteLog = nil
+		if err == errTransfer {
+			vm.inTxn = prevInTxn
+			vm.txnWriteLog = prevLog
+			return err
+		}
 		result, err = vm.callBuiltinFn(altFn, nil)
 		if err != nil {
 			restoreTVars(vm.txnWriteLog)
@@ -2838,13 +2933,17 @@ func (vm *VM) builtinOrElse() error {
 // ── Iterator builtins ──
 
 func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
-	if iter.Done || iter.Closed {
+	if iter.Done || iter.Closed || vm.iterErr != nil {
 		return nil
 	}
 	// Native next function (lazy iterators)
 	if iter.NativeNext != nil {
 		v := iter.NativeNext()
 		if v == nil {
+			if iter.Owner != vm && iter.Owner != nil {
+				// Created in another task: its callbacks run there.
+				vm.iterErr = iter.Owner.takeIterErr()
+			}
 			iter.Done = true
 			iter.ReleaseResources()
 		}
@@ -2872,6 +2971,7 @@ func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
 	// Call generator function
 	result, err := vm.callBuiltinFn(iter.GeneratorFn, []Value{iterVal})
 	if err != nil {
+		vm.iterErr = err
 		iter.Done = true
 		return nil
 	}
@@ -2992,6 +3092,9 @@ func (vm *VM) builtinIterNextFn() error {
 		return vm.trap("E017", "next: iterator is closed")
 	}
 	v := vm.iterNext(iter, iterVal)
+	if err := vm.takeIterErr(); err != nil {
+		return err
+	}
 	if v == nil {
 		if !vm.doRaise("IterDone") {
 			return vm.trap("E016", "iterator exhausted")
@@ -3028,6 +3131,9 @@ func (vm *VM) opIterNext(code []byte) error {
 		return nil
 	}
 	v := vm.iterNext(iter, iterVal)
+	if err := vm.takeIterErr(); err != nil {
+		return err
+	}
 	if v == nil {
 		if !vm.doRaise("IterDone") {
 			return vm.trap("E016", "iterator exhausted")
@@ -3465,10 +3571,9 @@ func (vm *VM) opSelectBuild(code []byte) error {
 // ── Public API ──
 
 // Execute creates a VM, runs the module, and returns the result + captured stdout.
+// When the program calls proc.exit, the error is an *ExitError.
 func Execute(mod *compiler.BytecodeModule) (*Value, []string, error) {
-	v := New(mod)
-	result, err := v.Run()
-	return result, v.Stdout, err
+	return New(mod).runToExit()
 }
 
 // ExecuteArgs runs a module with an explicit program argument list —
@@ -3480,6 +3585,34 @@ func ExecuteArgs(mod *compiler.BytecodeModule, args []string) (*Value, []string,
 		args = []string{}
 	}
 	v.testArgs = args
-	result, err := v.Run()
-	return result, v.Stdout, err
+	return v.runToExit()
+}
+
+// runToExit runs the entry word until it finishes or any task calls
+// proc.exit. The entry word runs in its own goroutine because it may be
+// blocked (on an await, a channel, a server) when another task exits.
+func (vm *VM) runToExit() (*Value, []string, error) {
+	type outcome struct {
+		result *Value
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := vm.Run()
+		done <- outcome{result, err}
+	}()
+
+	var out outcome
+	select {
+	case out = <-done:
+	case <-vm.exitCh:
+	}
+	if ex := vm.exit.Load(); ex != nil {
+		out = outcome{err: ex}
+	}
+
+	vm.mu.Lock()
+	stdout := append([]string(nil), vm.Stdout...)
+	vm.mu.Unlock()
+	return out.result, stdout, out.err
 }

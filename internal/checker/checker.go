@@ -23,6 +23,7 @@ func (e TypeError) Error() string {
 // ── Checker state ──
 
 type checkerState struct {
+	operators *typeEnv // builtins behind operators, whatever the program defines
 	// Refinement tracking
 	fnRefInfo       map[string]*fnRefInfo
 	varRefinements  map[string]string
@@ -1160,6 +1161,16 @@ type typeEnv struct {
 	parent      *typeEnv
 }
 
+// isLocal reports whether name is bound inside a definition.
+func (e *typeEnv) isLocal(name string) bool {
+	for ; e.parent != nil; e = e.parent {
+		if _, ok := e.bindings[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // isBuiltin reports whether name refers to the builtin of that name here,
 // rather than to something the program defined over it.
 func (e *typeEnv) isBuiltin(name string) bool {
@@ -1167,6 +1178,60 @@ func (e *typeEnv) isBuiltin(name string) bool {
 		return e.builtins[name]
 	}
 	return e.parent != nil && e.parent.isBuiltin(name)
+}
+
+// unknownMemberMessage explains a dotted name that resolves to nothing: when
+// `module` is a namespace (some bound name starts with "module.") rather than
+// a value, the member is what's missing, not the module. Returns "" when the
+// expression is an ordinary field access.
+func unknownMemberMessage(module, member string, env *typeEnv) string {
+	if _, ok := env.get(module); ok {
+		return ""
+	}
+	known := false
+	best, bestDist := "", min(3, len(member))
+	for e := env; e != nil; e = e.parent {
+		for name := range e.bindings {
+			rest, ok := strings.CutPrefix(name, module+".")
+			if !ok {
+				continue
+			}
+			known = true
+			d := editDistance(member, rest)
+			if d < bestDist || (d == bestDist && best != "" && name < best) {
+				best, bestDist = name, d
+			}
+		}
+	}
+	if !known {
+		return ""
+	}
+	msg := fmt.Sprintf("unknown name '%s.%s' — '%s' has no '%s'", module, member, module, member)
+	if best != "" {
+		msg += fmt.Sprintf(" (did you mean '%s'?)", best)
+	}
+	return msg
+}
+
+// editDistance is the Levenshtein distance between two names.
+func editDistance(a, b string) int {
+	row := make([]int, len(b)+1)
+	for j := range row {
+		row[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		diag := row[0]
+		row[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := diag
+			if a[i-1] != b[j-1] {
+				cost++
+			}
+			diag = row[j]
+			row[j] = min(cost, row[j]+1, row[j-1]+1)
+		}
+	}
+	return row[len(b)]
 }
 
 func newTypeEnv(parent *typeEnv) *typeEnv {
@@ -2449,6 +2514,9 @@ func (s *checkerState) inferExpr(
 		}
 
 	case ast.ExprVar:
+		if e.Builtin {
+			env = s.operators
+		}
 		// HM: instantiate polymorphic schemes
 		if scheme, ok := env.getScheme(e.Name); ok && len(scheme.TypeVars) > 0 {
 			if aff.isAffineVar(e.Name) {
@@ -2671,19 +2739,6 @@ func (s *checkerState) inferExpr(
 				if ra, ok := resolvedArg.(TRecord); ok {
 					if rp, ok := resolvedParam.(TRecord); ok {
 						s.unifyRecords(rp, ra, errors, e.Args[i].ExprLoc())
-						continue
-					}
-				}
-				if builtin == "eq" || builtin == "neq" {
-					// Int and Rat mix everywhere else, but 1 == 1.0 is false at
-					// run time, so comparing them is a mistake worth reporting.
-					if a, b := s.applyTypeSubst(argType), s.applyTypeSubst(paramTypes[i]); numCompatible(a, b) && !typeSame(a, b) {
-						want, got := s.showT2(b, a)
-						*errors = append(*errors, TypeError{
-							Code:     "E304",
-							Message:  fmt.Sprintf("argument %d: expected %s, got %s", i+1, want, got),
-							Location: e.Args[i].ExprLoc(),
-						})
 						continue
 					}
 				}
@@ -3094,14 +3149,20 @@ func (s *checkerState) inferExpr(
 		return TRecord{Fields: fields, RowVar: -1}
 
 	case ast.ExprFieldAccess:
-		// Dotted builtin check
-		if v, ok := e.Object.(ast.ExprVar); ok {
+		// Dotted builtin check; a local named like a module is a value.
+		if v, ok := e.Object.(ast.ExprVar); ok && !env.isLocal(v.Name) {
 			dottedName := v.Name + "." + e.Field
 			if scheme, ok := env.getScheme(dottedName); ok && len(scheme.TypeVars) > 0 {
 				return s.instantiateScheme(scheme)
 			}
 			if bt, ok := env.get(dottedName); ok {
 				return bt
+			}
+		}
+		if v, ok := e.Object.(ast.ExprVar); ok {
+			if msg := unknownMemberMessage(v.Name, e.Field, env); msg != "" {
+				*errors = append(*errors, TypeError{Code: "E300", Message: msg, Location: e.Loc})
+				return TAny
 			}
 		}
 		objType := s.inferExpr(e.Object, env, errors, registry, aff)
@@ -3474,6 +3535,21 @@ func withLastArrowEffect(t Type, e Effect) Type {
 	return fn
 }
 
+// BuiltinTypes returns the type of every builtin, so documentation shows
+// exactly what the checker enforces.
+func BuiltinTypes() map[string]Type {
+	env := newTypeEnv(nil)
+	registerBuiltins(env)
+	types := make(map[string]Type, len(env.bindings))
+	for name, t := range env.bindings {
+		types[name] = t
+		if scheme, ok := env.schemes[name]; ok && len(scheme.TypeVars) > 0 {
+			types[name] = scheme.Body
+		}
+	}
+	return types
+}
+
 func registerBuiltins(env *typeEnv) {
 	// Arithmetic
 	env.set("add", NewTFn(TInt, NewTFn(TInt, TInt)))
@@ -3567,6 +3643,11 @@ func registerBuiltins(env *typeEnv) {
 	registerPolyBuiltin(env, "snd", 2, func(v []Type) Type { return NewTFn(TTuple{Elements: []Type{v[0], v[1]}}, v[1]) })
 	registerPolyBuiltin(env, "raise", 2, func(v []Type) Type { return NewTFn(v[0], v[1], ENamed{"exn"}) })
 
+	// Assertions: a failure stops the program and cannot be handled, so they
+	// carry no effect.
+	env.set("assert", NewTFn(TBool, TUnit))
+	registerPolyBuiltin(env, "assert-eq", 1, func(v []Type) Type { return NewTFn(v[0], NewTFn(v[0], TUnit)) })
+
 	// Async / concurrency
 	env.set("async", TAny)
 	// spawn/task-group/shield run a thunk, so its effects are theirs too.
@@ -3613,6 +3694,9 @@ func registerBuiltins(env *typeEnv) {
 	registerPolyBuiltin(env, "ref-new", 1, func(v []Type) Type { return NewTFn(v[0], refOf(v[0])) })
 	registerPolyBuiltin(env, "ref-read", 1, func(v []Type) Type { return NewTFn(refOf(v[0]), v[0]) })
 	registerPolyBuiltin(env, "ref-write", 1, func(v []Type) Type { return NewTFn(refOf(v[0]), NewTFn(v[0], TUnit)) })
+	registerPolyBuiltin(env, "ref-swap", 1, func(v []Type) Type {
+		return NewTFn(refOf(v[0]), NewTFn(v[0], v[0]))
+	})
 	registerPolyBuiltin(env, "ref-cas", 1, func(v []Type) Type {
 		return NewTFn(refOf(v[0]), NewTFn(v[0], NewTFn(v[0], TTuple{Elements: []Type{TBool, v[0]}})))
 	})
@@ -3769,11 +3853,11 @@ func registerBuiltins(env *typeEnv) {
 	env.set("dt.unix-ms", NewTFn(TUnit, TInt, ENamed{"io"}))
 	env.set("dt.from", NewTFn(TInt, tDateTime))
 	env.set("dt.to", NewTFn(TAny, TInt))
-	env.set("dt.parse", NewTFn(TStr, NewTFn(TStr, tDateTime)))
+	env.set("dt.parse", NewTFn(TStr, NewTFn(TStr, tDateTime, ENamed{"exn"})))
 	env.set("dt.fmt", NewTFn(TAny, NewTFn(TStr, TStr)))
 	env.set("dt.add", NewTFn(TAny, NewTFn(TInt, tDateTime)))
 	env.set("dt.sub", NewTFn(TAny, NewTFn(TAny, TInt)))
-	env.set("dt.tz", NewTFn(TAny, NewTFn(TStr, tDateTime)))
+	env.set("dt.tz", NewTFn(TAny, NewTFn(TStr, tDateTime, ENamed{"exn"})))
 	env.set("dt.iso", NewTFn(TAny, TStr))
 	env.set("dt.ms", NewTFn(TInt, TInt))
 	env.set("dt.sec", NewTFn(TInt, TInt))
@@ -4131,8 +4215,13 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 
 	registerBuiltins(env)
 	env.builtins = make(map[string]bool, len(env.bindings))
-	for name := range env.bindings {
+	s.operators = newTypeEnv(nil)
+	for name, t := range env.bindings {
 		env.builtins[name] = true
+		s.operators.bindings[name] = t
+		if scheme, ok := env.schemes[name]; ok {
+			s.operators.schemes[name] = scheme
+		}
 	}
 	registry["Option"] = []string{"Some", "None"}
 	registry["Ordering"] = []string{"Lt", "Eq_", "Gt"}

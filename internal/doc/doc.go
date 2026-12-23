@@ -6,6 +6,7 @@ package doc
 import (
 	"fmt"
 	"regexp"
+	"regexp"
 	"strings"
 	"unicode"
 
@@ -86,7 +87,7 @@ func ShowType(t checker.Type) string {
 		return fmt.Sprintf("t%d", t.ID)
 	case checker.TGeneric:
 		if t.Name == "?" {
-			return "a"
+			return "Any"
 		}
 		if len(t.Args) > 0 {
 			args := make([]string, len(t.Args))
@@ -261,7 +262,7 @@ func builtinRegistry() []BuiltinEntry {
 		// Process execution
 		{"proc.run", fn(tStr, fn(checker.NewTList(tStr), tAny)), "Run command with args, returns {stdout, stderr, code}"},
 		{"proc.sh", fn(tStr, tStr), "Run shell command, returns stdout"},
-		{"proc.exit", fn(tInt, tUnit), "Exit process with code"},
+		{"proc.exit", fn(tInt, tUnit), "End the program with an exit code, from any task (cannot be handled)"},
 
 		// HTTP
 		{"http.get", fn(tStr, tAny), "HTTP GET request, returns {status, body, headers}"},
@@ -285,6 +286,10 @@ func builtinRegistry() []BuiltinEntry {
 		{"math.floor", fn(tAny, tInt), "Floor (round down to integer)"},
 		{"math.ceil", fn(tAny, tInt), "Ceiling (round up to integer)"},
 		{"math.sqrt", fn(tAny, tAny), "Square root (returns Rat)"},
+
+		// Assertions
+		{"assert", fn(tBool, tUnit), "Stop with an error unless the condition is true (cannot be handled)"},
+		{"assert-eq", fn(tAny, fn(tAny, tUnit)), "assert-eq(actual, expected): stop with an error showing both values unless they are equal"},
 
 		// Concurrency
 		{"spawn", fn(tAny, tAny), "Spawn task in parallel goroutine, returns Future"},
@@ -402,7 +407,7 @@ func builtinRegistry() []BuiltinEntry {
 		{"iter.drop", fn(tAny, fn(tInt, tAny)), "Skip first n elements"},
 		{"iter.fold", fn(tAny, fn(tAny, fn(fn(tAny, fn(tAny, tAny)), tAny))), "Fold iterator with accumulator"},
 		{"iter.count", fn(tAny, tInt), "Count elements in iterator"},
-		{"iter.sum", fn(tAny, tInt), "Sum integer iterator"},
+		{"iter.sum", fn(tAny, tInt), "Sum an iterator of numbers"},
 		{"iter.any", fn(tAny, fn(fn(tAny, tBool), tBool)), "Any element matches predicate"},
 		{"iter.all", fn(tAny, fn(fn(tAny, tBool), tBool)), "All elements match predicate"},
 		{"iter.find", fn(tAny, fn(fn(tAny, tBool), tAny)), "First match, returns Option"},
@@ -435,7 +440,7 @@ func builtinRegistry() []BuiltinEntry {
 		// Collections
 		{"col.rev", fn(tAnyList, tAnyList), "Reverse a list"},
 		{"col.sort", fn(tAnyList, tAnyList), "Sort list (numbers or strings)"},
-		{"col.sortby", fn(tAnyList, fn(fn(tAny, fn(tAny, tInt)), tAnyList)), "col.sortby(xs, fn(a, b) => Int) sorts with a comparator (negative = a first, positive = b first) — not a key function; for key sorts return cmp-style Int from the pair"},
+		{"col.sortby", fn(tAnyList, fn(fn(tAny, fn(tAny, tInt)), tAnyList)), "col.sortby(xs, fn(a, b) => Int or Ordering) sorts with a comparator (negative = a first, positive = b first) — not a key function; for key sorts return cmp-style Int from the pair"},
 		{"col.uniq", fn(tAnyList, tAnyList), "Remove adjacent duplicates"},
 		{"col.zip", fn(tAnyList, fn(tAnyList, tAnyList)), "Zip two lists into list of tuples"},
 		{"col.unzip", fn(tAnyList, tAny), "Unzip list of tuples into tuple of lists"},
@@ -462,14 +467,40 @@ func builtinRegistry() []BuiltinEntry {
 	}
 }
 
+var typeVarPattern = regexp.MustCompile(`\b[te][0-9]+\b`)
+
+// nameTypeVars renames the checker's numbered variables in order of
+// appearance: types a, b, c and effect rows e, e2.
+func nameTypeVars(sig string) string {
+	names := map[string]string{}
+	types, effects := 0, 0
+	return typeVarPattern.ReplaceAllStringFunc(sig, func(v string) string {
+		if _, ok := names[v]; !ok {
+			if v[0] == 't' {
+				names[v] = string(rune('a' + types))
+				types++
+			} else if effects++; effects == 1 {
+				names[v] = "e"
+			} else {
+				names[v] = fmt.Sprintf("e%d", effects)
+			}
+		}
+		return names[v]
+	})
+}
+
 // GetBuiltinEntries returns doc entries for all builtins (excluding raise, exn, io).
 func GetBuiltinEntries() []DocEntry {
 	var entries []DocEntry
+	types := checker.BuiltinTypes()
 	for _, b := range builtinRegistry() {
+		if t, ok := types[b.Name]; ok {
+			b.Type = t
+		}
 		entries = append(entries, DocEntry{
 			Name:        b.Name,
 			Kind:        "builtin",
-			Signature:   ShowType(b.Type),
+			Signature:   nameTypeVars(ShowType(b.Type)),
 			Type:        b.Type,
 			Description: b.Description,
 		})
