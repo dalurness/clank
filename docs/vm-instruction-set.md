@@ -655,6 +655,7 @@ Every trap emits a JSON diagnostic:
 | E023 | MATCH_FAIL | No arm of a match matched the value | — |
 | E024 | PROGRAM_LIMIT | Program exceeds a limit of the bytecode format; reported before it runs | — |
 | E025 | ASSERT_FAILED | `assert` or `assert-eq` failed; never delivered to handlers | — |
+| E026 | RESUME_IN_BUILTIN | `resume` into a callback of a library function or `for` loop, which stopped when the effect was performed | — |
 
 ---
 

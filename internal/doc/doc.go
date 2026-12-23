@@ -6,7 +6,6 @@ package doc
 import (
 	"fmt"
 	"regexp"
-	"regexp"
 	"strings"
 	"unicode"
 

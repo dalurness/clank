@@ -136,6 +136,8 @@ handle computation {
 }
 ```
 
+An effect performed inside a callback of a library function (`map`, `iter.map`, `col.sortby`, …) or in the body of a `for` loop ends that function or loop as soon as a handler outside it takes over. Aborting works as usual; calling `k` there stops the program with E026.
+
 Note: `k(value)` transfers control back into the handled computation — it does not return a value to the handler arm. The result of the entire `handle` expression flows through the `return` clause. To perform side effects before resuming, use `let ... in`: `let _ = print("log") in k(value)`.
 
 ### 3.2 Records
