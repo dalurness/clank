@@ -86,8 +86,6 @@ type ContinuationData struct {
 	HandlerStack     []HandlerFrame
 	IP               int
 	WordID           int
-	Locals           []Value
-	HandlerLocals    []Value // of the frame that installed the handler
 	BaseDataDepth    int
 	BaseCallDepth    int
 	BaseHandlerDepth int
@@ -193,12 +191,11 @@ func (it *IteratorState) ReleaseResources() {
 // HandlerFrame represents an installed effect handler.
 type HandlerFrame struct {
 	EffectID          int
-	HandlerOffset     int
-	WordID            int
+	Arm               Value // function of the operation's arguments and the continuation
+	Arity             int   // arguments the arm names
 	DataStackDepth    int
 	CallStackDepth    int
 	HandlerStackDepth int
-	Locals            []Value
 }
 
 // CallFrame represents a function call frame.
@@ -206,7 +203,7 @@ type CallFrame struct {
 	ReturnIP     int
 	ReturnWordID int
 	Locals       []Value
-	StackBase    int
+	Loop         *loopState // set while the frame runs a loop such as map
 }
 
 // ── Value constructors ──

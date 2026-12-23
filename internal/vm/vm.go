@@ -196,6 +196,8 @@ func New(mod *compiler.BytecodeModule) *VM {
 		vm.wordMap[w.WordID] = w
 	}
 	vm.wordMap[applyWordID] = applyWord
+	vm.wordMap[loopWordID] = loopWord
+	vm.wordMap[handleWordID] = handleWord
 	// Set package-level variant names so ValueToString can resolve them
 	activeVariantNames = make([]string, len(mod.VariantNames))
 	for i, name := range mod.VariantNames {
@@ -972,26 +974,11 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		vm.push(ValUnit())
 
 	// ── Effect Handlers ──
-	case compiler.OpHANDLE_PUSH:
-		effectID := int(vm.readU16(code))
-		handlerOffset := int(vm.readU32(code))
-		groupIdx := int(vm.readU8(code))
-		groupBase := len(vm.handlerStack) - groupIdx
-		vm.handlerStack = append(vm.handlerStack, HandlerFrame{
-			EffectID:          effectID,
-			HandlerOffset:     handlerOffset,
-			WordID:            vm.currentWord.WordID,
-			DataStackDepth:    len(vm.dataStack),
-			CallStackDepth:    len(vm.callStack),
-			HandlerStackDepth: groupBase,
-			Locals:            copyLocals(vm.currentFrame().Locals),
-		})
+	case compiler.OpHANDLE:
+		return vm.opHandle(code)
 
-	case compiler.OpHANDLE_POP:
-		if len(vm.handlerStack) == 0 {
-			return vm.trap("E011", "HANDLE_POP: no handler on stack")
-		}
-		vm.handlerStack = vm.handlerStack[:len(vm.handlerStack)-1]
+	case compiler.OpHANDLE_END:
+		return vm.opHandleEnd()
 
 	case compiler.OpEFFECT_PERFORM:
 		effectID := int(vm.readU16(code))
@@ -1001,7 +988,11 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			v, _ := vm.pop()
 			args[i] = v
 		}
-		if !vm.doEffectPerform(effectID, args) {
+		found, err := vm.perform(effectID, args)
+		if err != nil {
+			return err
+		}
+		if !found {
 			name := fmt.Sprintf("%d", effectID)
 			if effectID < len(vm.strings) {
 				name = vm.strings[effectID]
@@ -1011,71 +1002,6 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			}
 			return vm.trap("E011", fmt.Sprintf("unhandled effect: %s", ast.SourceName(name)))
 		}
-
-	case compiler.OpRESUME:
-		contVal, err := vm.pop()
-		if err != nil {
-			return err
-		}
-		resumeValue, err := vm.pop()
-		if err != nil {
-			return err
-		}
-		if contVal.Tag != TagHEAP || contVal.Heap.Kind != KindContinuation {
-			return vm.trap("E002", "RESUME: expected continuation")
-		}
-		cont := contVal.Heap.Cont
-		if cont.InBuiltin {
-			return vm.trap("E026", "cannot resume: the effect was performed inside a callback of a library function or a for loop, which has already stopped")
-		}
-
-		baseDataDepth := len(vm.dataStack)
-		baseCallDepth := len(vm.callStack)
-		baseHandlerDepth := len(vm.handlerStack)
-
-		// Restore continuation's data stack
-		vm.dataStack = append(vm.dataStack, cont.DataStack...)
-		// Push resume value
-		vm.dataStack = append(vm.dataStack, resumeValue)
-
-		// Restore the locals of the handled computation's own frame, which is
-		// the current one: the handler arm ran in it.
-		if len(cont.CallStack) == 0 {
-			vm.currentFrame().Locals = copyLocals(cont.Locals)
-		} else {
-			vm.currentFrame().Locals = copyLocals(cont.HandlerLocals)
-		}
-
-		// Restore call stack frames
-		for _, f := range cont.CallStack {
-			vm.callStack = append(vm.callStack, CallFrame{
-				ReturnIP:     f.ReturnIP,
-				ReturnWordID: f.ReturnWordID,
-				Locals:       copyLocals(f.Locals),
-				StackBase:    f.StackBase,
-			})
-		}
-
-		// Restore handler stack with adjusted depths
-		for _, h := range cont.HandlerStack {
-			vm.handlerStack = append(vm.handlerStack, HandlerFrame{
-				EffectID:          h.EffectID,
-				HandlerOffset:     h.HandlerOffset,
-				WordID:            h.WordID,
-				Locals:            copyLocals(h.Locals),
-				DataStackDepth:    baseDataDepth + (h.DataStackDepth - cont.BaseDataDepth),
-				CallStackDepth:    baseCallDepth + (h.CallStackDepth - cont.BaseCallDepth),
-				HandlerStackDepth: baseHandlerDepth + (h.HandlerStackDepth - cont.BaseHandlerDepth),
-			})
-		}
-
-		// Restore execution point
-		resumeWord, ok := vm.wordMap[cont.WordID]
-		if !ok {
-			return vm.trap("E010", fmt.Sprintf("resume word %d not found", cont.WordID))
-		}
-		vm.currentWord = resumeWord
-		vm.ip = cont.IP
 
 	// ── Interface Dispatch ──
 	case compiler.OpDISPATCH:
@@ -1363,6 +1289,9 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 func (vm *VM) doCall(wordID int) error {
 	target, ok := vm.wordMap[wordID]
 	if !ok {
+		if isLoop(wordID) {
+			return vm.callLoop(wordID, false)
+		}
 		if wordID < 450 {
 			return vm.dispatchBuiltin(wordID)
 		}
@@ -1374,17 +1303,19 @@ func (vm *VM) doCall(wordID int) error {
 	vm.callStack = append(vm.callStack, CallFrame{
 		ReturnIP:     vm.ip,
 		ReturnWordID: vm.currentWord.WordID,
-		Locals:       vm.currentFrame().Locals,
-		StackBase:    len(vm.dataStack),
+		Locals:       newLocals(target.LocalCount),
 	})
 	vm.currentWord = target
 	vm.ip = 0
-	frame := &vm.callStack[len(vm.callStack)-1]
-	frame.Locals = make([]Value, target.LocalCount)
-	for i := range frame.Locals {
-		frame.Locals[i] = ValUnit()
-	}
 	return nil
+}
+
+func newLocals(n int) []Value {
+	locals := make([]Value, n)
+	for i := range locals {
+		locals[i] = ValUnit()
+	}
+	return locals
 }
 
 func (vm *VM) doReturn() {
@@ -1398,6 +1329,9 @@ func (vm *VM) doReturn() {
 func (vm *VM) doTailCall(wordID int) error {
 	target, ok := vm.wordMap[wordID]
 	if !ok {
+		if isLoop(wordID) {
+			return vm.callLoop(wordID, true)
+		}
 		if wordID < 450 {
 			gen, depth := vm.transferGen, len(vm.callStack)
 			if err := vm.dispatchBuiltin(wordID); err != nil {
@@ -1416,10 +1350,7 @@ func (vm *VM) doTailCall(wordID int) error {
 	vm.currentWord = target
 	vm.ip = 0
 	frame := vm.currentFrame()
-	frame.Locals = make([]Value, target.LocalCount)
-	for i := range frame.Locals {
-		frame.Locals[i] = ValUnit()
-	}
+	frame.Locals, frame.Loop = newLocals(target.LocalCount), nil
 	return nil
 }
 
@@ -1441,6 +1372,8 @@ func (vm *VM) calleeArity(callee Value) (int, bool) {
 			}
 		case KindNative:
 			return callee.Heap.NativeArity, true
+		case KindContinuation:
+			return 1, true
 		}
 	}
 	return 0, false
@@ -1590,6 +1523,9 @@ func (vm *VM) doCallDyn(callee Value) error {
 			}
 			return vm.callNative(callee)
 		}
+		if callee.Heap.Kind == KindContinuation {
+			return vm.resume(callee.Heap.Cont, false)
+		}
 	}
 	return vm.trap("E002", "CALL_DYN: expected quote or closure")
 }
@@ -1643,6 +1579,9 @@ func (vm *VM) doTailCallDyn(callee Value) error {
 			// A tail call to a native completes immediately; return to caller.
 			vm.finishTailCall()
 			return nil
+		}
+		if callee.Heap.Kind == KindContinuation {
+			return vm.resume(callee.Heap.Cont, true)
 		}
 	}
 	return vm.trap("E002", "TAIL_CALL_DYN: expected quote or closure")
@@ -1727,67 +1666,6 @@ func (vm *VM) dispatchMethodSync(methodName string, args []Value) (Value, error)
 
 // ── Effect Handling ──
 
-func (vm *VM) doEffectPerform(effectID int, args []Value) bool {
-	handlerIdx := -1
-	for i := len(vm.handlerStack) - 1; i >= 0; i-- {
-		if vm.handlerStack[i].EffectID == effectID {
-			handlerIdx = i
-			break
-		}
-	}
-	if handlerIdx == -1 {
-		return false
-	}
-
-	handler := vm.handlerStack[handlerIdx]
-	performLocals := copyLocals(vm.currentFrame().Locals)
-
-	contDataStack := make([]Value, len(vm.dataStack)-handler.DataStackDepth)
-	copy(contDataStack, vm.dataStack[handler.DataStackDepth:])
-	vm.dataStack = vm.dataStack[:handler.DataStackDepth]
-
-	contCallStack := make([]CallFrame, len(vm.callStack)-handler.CallStackDepth)
-	for i, f := range vm.callStack[handler.CallStackDepth:] {
-		contCallStack[i] = CallFrame{
-			ReturnIP: f.ReturnIP, ReturnWordID: f.ReturnWordID,
-			Locals: copyLocals(f.Locals), StackBase: f.StackBase,
-		}
-	}
-	vm.callStack = vm.callStack[:handler.CallStackDepth]
-
-	contHandlerStack := make([]HandlerFrame, len(vm.handlerStack)-handler.HandlerStackDepth)
-	copy(contHandlerStack, vm.handlerStack[handler.HandlerStackDepth:])
-	vm.handlerStack = vm.handlerStack[:handler.HandlerStackDepth]
-
-	continuation := ValContinuation(&ContinuationData{
-		DataStack:        contDataStack,
-		CallStack:        contCallStack,
-		HandlerStack:     contHandlerStack,
-		IP:               vm.ip,
-		WordID:           vm.currentWord.WordID,
-		Locals:           performLocals,
-		BaseDataDepth:    handler.DataStackDepth,
-		BaseCallDepth:    handler.CallStackDepth,
-		BaseHandlerDepth: handler.HandlerStackDepth,
-		InBuiltin:        slices.ContainsFunc(vm.nativeDepths, func(d int) bool { return d >= handler.CallStackDepth }),
-	})
-
-	handlerWord := vm.wordMap[handler.WordID]
-	continuation.Heap.Cont.HandlerLocals = copyLocals(vm.currentFrame().Locals)
-	vm.currentWord = handlerWord
-	vm.ip = handler.HandlerOffset
-	vm.currentFrame().Locals = copyLocals(handler.Locals)
-
-	for _, arg := range args {
-		vm.push(arg)
-	}
-	vm.push(continuation)
-	vm.transferGen++
-	vm.transferDepth = handler.CallStackDepth
-	vm.transferData = len(vm.dataStack)
-	return true
-}
-
 func (vm *VM) doRaise(message string) bool {
 	raiseIdx := -1
 	for i, s := range vm.strings {
@@ -1799,7 +1677,8 @@ func (vm *VM) doRaise(message string) bool {
 	if raiseIdx == -1 {
 		return false
 	}
-	return vm.doEffectPerform(raiseIdx, []Value{ValStr(message)})
+	found, err := vm.perform(raiseIdx, []Value{ValStr(message)})
+	return found && err == nil
 }
 
 // raiseOrTrap surfaces a runtime failure through the raise effect when a
@@ -1832,14 +1711,8 @@ func (vm *VM) takeIterErr() error {
 
 func (vm *VM) callBuiltin(wordID int) error {
 	switch wordID {
-	case 1: // map
-		return vm.builtinMap()
-	case 2: // filter
-		return vm.builtinFilter()
-	case 3: // fold
-		return vm.builtinFold()
-	case 4: // flat-map
-		return vm.builtinFlatMap()
+	case stepLoop:
+		return vm.builtinStepLoop()
 	case 5: // range
 		return vm.builtinRange()
 	case 6: // zip
@@ -1994,12 +1867,6 @@ func (vm *VM) callBuiltin(wordID int) error {
 		return vm.builtinIterNextFn()
 
 	// For-loop dispatch
-	case 113: // __for_each
-		return vm.builtinForEach()
-	case 114: // __for_filter
-		return vm.builtinForFilter()
-	case 115: // __for_fold
-		return vm.builtinForFold()
 
 	// HTTP
 	case 120: // http.get
@@ -2559,11 +2426,19 @@ func (vm *VM) findVariantTag(name string) (int, error) {
 func (vm *VM) trap(code, message string) *VMTrap {
 	word := "unknown"
 	var loc token.Loc
-	if vm.currentWord != nil {
-		word = ast.SourceName(vm.currentWord.Name)
+	at, ip := vm.currentWord, vm.ip
+	// The VM's own words have no source; blame whoever called them.
+	for i := len(vm.callStack) - 1; i >= 0 && at != nil && at.WordID < 0; i-- {
+		at, ip = vm.wordMap[vm.callStack[i].ReturnWordID], vm.callStack[i].ReturnIP
+	}
+	if at != nil {
+		word = ast.SourceName(at.Name)
+		if at.Owner != "" {
+			word = ast.SourceName(at.Owner)
+		}
 		// ip is already past the failing instruction, so step back into it:
 		// the next one may belong to another line.
-		loc = vm.currentWord.LocAt(max(vm.ip-1, 0))
+		loc = at.LocAt(max(ip-1, 0))
 	}
 	return &VMTrap{Code: code, Message: message, Word: word, Offset: vm.ip, Loc: loc}
 }
@@ -2578,163 +2453,6 @@ func copyLocals(src []Value) []Value {
 }
 
 // ── Builtin implementations ──
-
-func (vm *VM) builtinMap() error {
-	fn, _ := vm.pop()
-	collection, _ := vm.pop()
-	if collection.Tag == TagHEAP && collection.Heap.Kind == KindReceiver {
-		collection = vm.receiverToIter(collection)
-	}
-	if collection.Tag == TagHEAP && collection.Heap.Kind == KindIterator {
-		iter := collection.Heap.Iter
-		if iter.Closed {
-			return vm.trap("E017", "map: iterator is closed")
-		}
-		var results []Value
-		for {
-			v := vm.iterNext(iter, collection)
-			if v == nil {
-				break
-			}
-			r, err := vm.callBuiltinFn(fn, []Value{*v})
-			if err != nil {
-				return err
-			}
-			results = append(results, r)
-		}
-		iter.Done = true
-		iter.Closed = true
-		vm.push(ValList(results))
-		return nil
-	}
-	if collection.Tag != TagHEAP || collection.Heap.Kind != KindList {
-		return vm.trap("E002", fmt.Sprintf("expected List or Iterator, got %s", tagName(collection)))
-	}
-	list := collection.Heap.Items
-	results := make([]Value, len(list))
-	for i, el := range list {
-		r, err := vm.callBuiltinFn(fn, []Value{el})
-		if err != nil {
-			return err
-		}
-		results[i] = r
-	}
-	vm.push(ValList(results))
-	return nil
-}
-
-func (vm *VM) builtinFilter() error {
-	fn, _ := vm.pop()
-	collection, _ := vm.pop()
-	if collection.Tag == TagHEAP && collection.Heap.Kind == KindReceiver {
-		collection = vm.receiverToIter(collection)
-	}
-	if collection.Tag == TagHEAP && collection.Heap.Kind == KindIterator {
-		iter := collection.Heap.Iter
-		if iter.Closed {
-			return vm.trap("E017", "filter: iterator is closed")
-		}
-		var results []Value
-		for {
-			v := vm.iterNext(iter, collection)
-			if v == nil {
-				break
-			}
-			r, err := vm.callBuiltinFn(fn, []Value{*v})
-			if err != nil {
-				return err
-			}
-			if r.Tag == TagBOOL && r.BoolVal {
-				results = append(results, *v)
-			}
-		}
-		iter.Done = true
-		iter.Closed = true
-		vm.push(ValList(results))
-		return nil
-	}
-	if collection.Tag != TagHEAP || collection.Heap.Kind != KindList {
-		return vm.trap("E002", fmt.Sprintf("expected List or Iterator, got %s", tagName(collection)))
-	}
-	list := collection.Heap.Items
-	var results []Value
-	for _, el := range list {
-		r, err := vm.callBuiltinFn(fn, []Value{el})
-		if err != nil {
-			return err
-		}
-		if r.Tag == TagBOOL && r.BoolVal {
-			results = append(results, el)
-		}
-	}
-	vm.push(ValList(results))
-	return nil
-}
-
-func (vm *VM) builtinFold() error {
-	fn, _ := vm.pop()
-	init, _ := vm.pop()
-	collection, _ := vm.pop()
-	if collection.Tag == TagHEAP && collection.Heap.Kind == KindReceiver {
-		collection = vm.receiverToIter(collection)
-	}
-	if collection.Tag == TagHEAP && collection.Heap.Kind == KindIterator {
-		iter := collection.Heap.Iter
-		if iter.Closed {
-			return vm.trap("E017", "fold: iterator is closed")
-		}
-		acc := init
-		for {
-			v := vm.iterNext(iter, collection)
-			if v == nil {
-				break
-			}
-			r, err := vm.callBuiltinFn(fn, []Value{acc, *v})
-			if err != nil {
-				return err
-			}
-			acc = r
-		}
-		iter.Done = true
-		iter.Closed = true
-		vm.push(acc)
-		return nil
-	}
-	if collection.Tag != TagHEAP || collection.Heap.Kind != KindList {
-		return vm.trap("E002", fmt.Sprintf("expected List or Iterator, got %s", tagName(collection)))
-	}
-	acc := init
-	for _, el := range collection.Heap.Items {
-		r, err := vm.callBuiltinFn(fn, []Value{acc, el})
-		if err != nil {
-			return err
-		}
-		acc = r
-	}
-	vm.push(acc)
-	return nil
-}
-
-func (vm *VM) builtinFlatMap() error {
-	fn, _ := vm.pop()
-	list, err := vm.popList()
-	if err != nil {
-		return err
-	}
-	var results []Value
-	for _, el := range list {
-		inner, err := vm.callBuiltinFn(fn, []Value{el})
-		if err != nil {
-			return err
-		}
-		if inner.Tag != TagHEAP || inner.Heap.Kind != KindList {
-			return vm.trap("E200", fmt.Sprintf("flat-map: function must return a list, got %s", tagName(inner)))
-		}
-		results = append(results, inner.Heap.Items...)
-	}
-	vm.push(ValList(results))
-	return nil
-}
 
 func (vm *VM) builtinRange() error {
 	endVal, _ := vm.pop()
@@ -3200,54 +2918,6 @@ func (vm *VM) opIterNext(code []byte) error {
 }
 
 // For-loop dispatch
-func (vm *VM) builtinForEach() error {
-	fn, _ := vm.pop()
-	collection, _ := vm.pop()
-	if collection.Tag == TagHEAP && collection.Heap.Kind == KindReceiver {
-		collection = vm.receiverToIter(collection)
-	}
-	if collection.Tag == TagHEAP && collection.Heap.Kind == KindIterator {
-		iter := collection.Heap.Iter
-		var results []Value
-		for {
-			v := vm.iterNext(iter, collection)
-			if v == nil {
-				break
-			}
-			r, err := vm.callBuiltinFn(fn, []Value{*v})
-			if err != nil {
-				return err
-			}
-			results = append(results, r)
-		}
-		iter.Done = true
-		iter.Closed = true
-		vm.push(ValList(results))
-		return nil
-	}
-	if collection.Tag != TagHEAP || collection.Heap.Kind != KindList {
-		return vm.trap("E002", "expected List or Iterator")
-	}
-	results := make([]Value, 0, len(collection.Heap.Items))
-	for _, el := range collection.Heap.Items {
-		r, err := vm.callBuiltinFn(fn, []Value{el})
-		if err != nil {
-			return err
-		}
-		results = append(results, r)
-	}
-	vm.push(ValList(results))
-	return nil
-}
-
-func (vm *VM) builtinForFilter() error {
-	return vm.builtinFilter()
-}
-
-func (vm *VM) builtinForFold() error {
-	return vm.builtinFold()
-}
-
 // checkCancellation checks if the current task has been cancelled and is unshielded.
 func (vm *VM) checkCancellation() error {
 	if vm.currentTaskID != 0 {

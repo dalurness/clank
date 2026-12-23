@@ -52,7 +52,7 @@ type checkerState struct {
 	// Registries
 	variants      map[string][]string // variant type → constructors
 	importedNames map[string]bool     // from use declarations nothing resolved
-	patternErrors []TypeError
+	lateErrors    []TypeError         // found where no error list is at hand
 	implRegistry  map[string][]implEntry
 
 	// Module resolution
@@ -65,7 +65,12 @@ type checkerState struct {
 	// being inferred; the top scope accumulates effects from applications
 	// and `perform`, and is checked against the declared row at the def
 	// boundary. Empty stack = not inside a tracked body (effects ignored).
-	opMap        effectOpMap
+	opMap effectOpMap
+	// partlyHandled maps an effect some handler covers in part to the
+	// operations it leaves out.
+	partlyHandled map[string]string
+	// sigLoc is the definition whose signature is being read.
+	sigLoc       token.Loc
 	effectScopes []*effectScope
 
 	// lambdaHint carries the parameter types the callee expects from the
@@ -101,6 +106,29 @@ func (s *checkerState) popEffectScope() *effectScope {
 	sc := s.effectScopes[n-1]
 	s.effectScopes = s.effectScopes[:n-1]
 	return sc
+}
+
+// opsOf lists an effect's operations.
+func (s *checkerState) opsOf(effect string) []string {
+	var ops []string
+	for op, eff := range s.opMap {
+		if eff == effect {
+			ops = append(ops, op)
+		}
+	}
+	sort.Strings(ops)
+	return ops
+}
+
+// uncoveredOps lists the operations of an effect that a handler has no arm
+// for. An effect without operations, such as io, can't be handled and
+// yields its own name.
+func (s *checkerState) uncoveredOps(effect string, covered map[string]bool) []string {
+	ops := s.opsOf(effect)
+	if len(ops) == 0 {
+		return []string{effect}
+	}
+	return slices.DeleteFunc(ops, func(op string) bool { return covered[op] })
 }
 
 // addEffectName records a single concrete effect in the current scope.
@@ -165,6 +193,15 @@ func (s *checkerState) declaredEffectRow(effects, subtracted []ast.EffectRef, al
 	expanded := expandEffects(effects, aliases, &ignore, token.Loc{})
 	expandedSub := expandEffects(subtracted, aliases, &ignore, token.Loc{})
 	resolved := resolveEffectSubtraction(expanded, expandedSub, &ignore, token.Loc{})
+	for _, r := range slices.Concat(effects, subtracted) {
+		if aliases[r.Name] == nil && !s.knownTypes[r.Name] && !BuiltinTypeNames[r.Name] && !s.importedNames[r.Name] && !s.isEffectRowVar(r.Name) {
+			s.lateErrors = append(s.lateErrors, TypeError{
+				Code:     "E402",
+				Message:  fmt.Sprintf("unknown effect '%s'; declare it with `effect`, import it, or use io, exn or async", r.Name),
+				Location: s.sigLoc,
+			})
+		}
+	}
 	var row []Effect
 	for _, r := range resolved {
 		if s.isEffectRowVar(r.Name) {
@@ -2946,6 +2983,21 @@ func (s *checkerState) inferExpr(
 			}
 			return resolved
 		}
+		// Calling an unannotated lambda parameter: nothing is known about it
+		// yet, except that its effects happen here.
+		if v, ok := s.applyTypeSubst(fnType).(TVar); ok {
+			for _, arg := range e.Args {
+				s.inferExpr(arg, env, errors, registry, aff)
+			}
+			row := []Effect{EVar{ID: FreshVar()}}
+			var fn Type = TFn{Param: TAny, Result: TAny, Effects: row}
+			for i := 1; i < len(e.Args); i++ {
+				fn = NewTFn(TAny, fn)
+			}
+			s.typeSubst[v.ID] = fn
+			s.addEffectRow(row)
+			return TAny
+		}
 		// Non-function type being called
 		for _, arg := range e.Args {
 			s.inferExpr(arg, env, errors, registry, aff)
@@ -3065,14 +3117,13 @@ func (s *checkerState) inferExpr(
 		s.pushEffectScope()
 		exprType := s.inferExpr(e.Expr, env, errors, registry, aff)
 		inner := s.popEffectScope()
-		discharged := make(map[string]bool)
+		covered := make(map[string]bool)
 		for _, arm := range e.Arms {
 			if arm.Name == "return" {
 				continue
 			}
-			if eff, ok := s.opMap[arm.Name]; ok {
-				discharged[eff] = true
-			} else if !s.importedNames[arm.Name] {
+			covered[arm.Name] = true
+			if _, ok := s.opMap[arm.Name]; !ok && !s.importedNames[arm.Name] {
 				*errors = append(*errors, TypeError{
 					Code:     "E300",
 					Message:  fmt.Sprintf("unknown effect operation '%s' in handler; if another file defines it, import it or its effect", arm.Name),
@@ -3081,49 +3132,77 @@ func (s *checkerState) inferExpr(
 			}
 		}
 		for name := range inner.named {
-			if !discharged[name] {
-				s.addEffectName(name)
+			missing := s.uncoveredOps(name, covered)
+			if len(missing) == 0 {
+				continue
+			}
+			s.addEffectName(name)
+			if len(missing) < len(s.opsOf(name)) {
+				s.partlyHandled[name] = strings.Join(missing, "', '")
 			}
 		}
 		for id := range inner.tails {
 			s.addEffectRow([]Effect{EVar{ID: id}})
 		}
-		resultType := TAny
+
+		// The return arm's type is that of the whole expression, and what
+		// resuming evaluates to.
+		resultType, resultArm := exprType, e.Expr
 		for _, arm := range e.Arms {
-			armEnv := env.extend()
 			if arm.Name == "return" {
-				// The return arm's parameter receives the handled expression's result
+				armEnv := env.extend()
 				for _, p := range arm.Params {
 					armEnv.set(p.Name, exprType)
 				}
-			} else {
-				// Effect operation arm — look up operation type from env
-				opType, found := env.get(arm.Name)
-				if found {
-					cur := opType
-					for _, p := range arm.Params {
-						if f, ok := cur.(TFn); ok {
-							armEnv.set(p.Name, f.Param)
-							cur = f.Result
-						} else {
-							armEnv.set(p.Name, TAny)
-						}
-					}
+				resultType, resultArm = s.inferExpr(arm.Body, armEnv, errors, registry, aff), arm.Body
+			}
+		}
+		discarded := false
+		var armTypes []Type
+		for _, arm := range e.Arms {
+			if arm.Name == "return" {
+				continue
+			}
+			armEnv := env.extend()
+			var opType Type = TAny
+			if scheme, ok := env.getScheme(arm.Name); ok && len(scheme.TypeVars) > 0 {
+				opType = s.instantiateScheme(scheme)
+			} else if t, ok := env.get(arm.Name); ok {
+				opType = t
+			}
+			opResult := TAny
+			if op, ok := opType.(TFn); ok {
+				opResult = op.Result
+			}
+			for i, p := range arm.Params {
+				op, ok := opType.(TFn)
+				if i == 0 && ok {
+					armEnv.set(p.Name, op.Param)
 				} else {
-					for _, p := range arm.Params {
-						armEnv.set(p.Name, TAny)
-					}
+					armEnv.set(p.Name, TAny)
 				}
 			}
 			if arm.ResumeName != "" {
-				armEnv.set(arm.ResumeName, NewTFn(TAny, TAny))
+				armEnv.set(arm.ResumeName, NewTFn(opResult, resultType))
 			}
 			armType := s.inferExpr(arm.Body, armEnv, errors, registry, aff)
-			if arm.Name == "return" {
-				resultType = armType
+			armTypes = append(armTypes, armType)
+			switch {
+			case discardedLoop(resultArm, resultType, arm.Body, armType):
+				discarded = true
+			case !s.unifyTypes(resultType, armType) && !typeEqual(resultType, armType) && !numCompatible(resultType, armType):
+				got, want := s.showT2(armType, resultType)
+				*errors = append(*errors, TypeError{
+					Code:     "E305",
+					Message:  fmt.Sprintf("the '%s' arm of the handler has type %s, expected %s", arm.Name, got, want),
+					Location: arm.Body.ExprLoc(),
+				})
 			}
 		}
-		return resultType
+		if discarded {
+			return TAny
+		}
+		return s.mergeFnEffects(resultType, armTypes...)
 
 	case ast.ExprPerform:
 		preErr := len(*errors)
@@ -3134,10 +3213,18 @@ func (s *checkerState) inferExpr(
 		if app, ok := e.Expr.(ast.ExprApply); ok {
 			opExpr = app.Fn
 		}
-		if v, ok := opExpr.(ast.ExprVar); ok {
-			if eff, ok := s.opMap[v.Name]; ok {
-				s.addEffectName(eff)
+		if v, ok := opExpr.(ast.ExprVar); ok && s.opMap[v.Name] != "" {
+			s.addEffectName(s.opMap[v.Name])
+		} else if !ok || !s.importedNames[v.Name] {
+			what := "this"
+			if ok {
+				what = "'" + v.Name + "'"
 			}
+			*errors = append(*errors, TypeError{
+				Code:     "E300",
+				Message:  what + " is not an effect operation; `perform` takes a call of one, as in `perform op(arg)`",
+				Location: e.Loc,
+			})
 		}
 		t := s.inferExpr(e.Expr, env, errors, registry, aff)
 		// Effect operations take exactly one parameter; a multi-arg perform
@@ -3465,7 +3552,7 @@ func (s *checkerState) checkConstructor(p ast.PatVariant, own, subject Type) {
 	default:
 		return
 	}
-	s.patternErrors = append(s.patternErrors, TypeError{
+	s.lateErrors = append(s.lateErrors, TypeError{
 		Code:     "E304",
 		Message:  fmt.Sprintf("pattern '%s': expected %s, got %s", p.Name, showType(subject), showType(ownType)),
 		Location: p.Loc,
@@ -3563,7 +3650,7 @@ func (s *checkerState) bindPatternVars(pat ast.Pattern, env *typeEnv, aff *affin
 			}
 		} else {
 			if !s.importedNames[p.Name] {
-				s.patternErrors = append(s.patternErrors, TypeError{
+				s.lateErrors = append(s.lateErrors, TypeError{
 					Code:     "E300",
 					Message:  fmt.Sprintf("unknown constructor '%s' in pattern", p.Name),
 					Location: p.Loc,
@@ -4326,6 +4413,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	registry := make(map[string][]string) // type name → variant names
 	s.variants = registry
 	s.importedNames = map[string]bool{}
+	s.partlyHandled = map[string]string{}
 	opMap := make(effectOpMap) // op name → effect name
 	// The builtin `raise` performs `exn`; seeding it here lets `handle`
 	// arms named `raise` discharge exn and keeps perform/handle symmetric.
@@ -4719,10 +4807,11 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 					paramType = resolveType(op.Sig.Params[0].Type, s)
 				}
 				retType := resolveType(op.Sig.ReturnType, s)
-				env.set(op.Name, NewTFn(paramType, retType))
+				env.set(op.Name, TFn{Param: paramType, Result: retType, Effects: []Effect{ENamed{Name: d.Name}}})
 				opMap[op.Name] = d.Name
 			}
 		case ast.TopDefinition:
+			s.sigLoc = d.Loc
 			s.namedRowVars = make(map[string]int)
 			s.namedEffectVars = make(map[string]int)
 			// Collect type params
@@ -4981,6 +5070,17 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		// Subsumption: declaring more effects than the body performs is fine
 		// (`<> ⊆ <io>`); only performing an effect the signature omits is an
 		// error.
+		if def.Name == "main" {
+			for _, r := range resolvedEffects {
+				if len(s.opsOf(r.Name)) > 0 && r.Name != "exn" {
+					errors = append(errors, TypeError{
+						Code:     "E403",
+						Message:  fmt.Sprintf("main declares effect '%s', but nothing runs main that could handle it — handle it inside main", r.Name),
+						Location: def.Loc,
+					})
+				}
+			}
+		}
 		if !openRow && !captureThisDef {
 			declaredEffects := make(map[string]bool, len(resolvedEffects))
 			for _, r := range resolvedEffects {
@@ -5008,9 +5108,16 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			}
 			sort.Strings(undeclared)
 			for _, eff := range undeclared {
+				advice := fmt.Sprintf("add <%s> to its effect row", eff)
+				if def.Name == "main" && len(s.opsOf(eff)) > 0 && eff != "exn" {
+					advice = "handle it, since nothing runs main that could"
+				}
+				if missing := s.partlyHandled[eff]; missing != "" {
+					advice += fmt.Sprintf(", or complete the handler, which has no arm for '%s'", missing)
+				}
 				errors = append(errors, TypeError{
 					Code:     "E401",
-					Message:  fmt.Sprintf("function '%s' performs effect '%s' not declared in its signature — add <%s> to its effect row", def.Name, eff, eff),
+					Message:  fmt.Sprintf("function '%s' performs effect '%s' not declared in its signature — %s", def.Name, eff, advice),
 					Location: def.Loc,
 				})
 			}
@@ -5031,7 +5138,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		}
 	}
 	reported := map[string]bool{}
-	for _, e := range s.patternErrors {
+	for _, e := range s.lateErrors {
 		if key := fmt.Sprint(e.Location, e.Message); !reported[key] {
 			reported[key] = true
 			errors = append(errors, e)

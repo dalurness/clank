@@ -13,10 +13,10 @@
 > list HOFs (`map`/`filter`/`fold`/`flat-map`) are effect-polymorphic so a
 > callback's effect flows to the caller. Performing an undeclared effect is
 > error **E401**. The built-in vocabulary is `io`, `exn[E]`, `async` (the
-> `state[S]` effect below remains design-only). Effect-polymorphic
-> propagation through `TAny`-typed combinators (`iter.*`, `srv.*` handlers,
-> `spawn`'s thunk) is not yet realized — those accept effectful callbacks
-> but do not propagate their effects.
+> `state[S]` effect and the combinators of §5.4 below remain design-only).
+> Handlers follow §5.3: `k` is a function that returns the handler's result
+> and can be called any number of times. SPEC.md §3.1 describes the syntax
+> and rules as implemented.
 
 ---
 

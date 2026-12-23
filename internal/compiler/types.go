@@ -21,6 +21,7 @@ type BytecodeWord struct {
 	// the VM then assumes the caller pushed exactly what the word pops.
 	NumParams int
 	IsPublic  bool
+	Owner     string // for a lambda: the definition it is written in
 	Lines     []LineEntry // pc → source location, for runtime error reporting
 }
 
