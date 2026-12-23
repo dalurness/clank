@@ -51,6 +51,11 @@ func checkMatchExhaustiveness(
 	for i, arm := range expr.Arms {
 		rows[i] = []ast.Pattern{arm.Pattern}
 	}
+	if v, ok := expr.Subject.(ast.ExprVar); ok && v.Name == "__for_elem" {
+		// `for [name, age] in csv.rows(text)`: only the data can say how long
+		// the lists are, so the VM checks that.
+		rows[0][0] = withoutListPatterns(rows[0][0])
+	}
 	missing := mc.missingRows(rows, 1, true)
 	if len(missing) == 0 || mc.steps > maxMatchSteps {
 		return
@@ -383,4 +388,20 @@ func listColumns(p ast.PatList, prefix, suffix int) []ast.Pattern {
 	tail := p.Elements[p.RestIndex:]
 	copy(cols[len(cols)-len(tail):], tail)
 	return cols
+}
+
+// withoutListPatterns replaces list patterns by wildcards.
+func withoutListPatterns(pat ast.Pattern) ast.Pattern {
+	switch p := pat.(type) {
+	case ast.PatList:
+		return ast.PatWildcard{Loc: p.Loc}
+	case ast.PatTuple:
+		elems := make([]ast.Pattern, len(p.Elements))
+		for i, el := range p.Elements {
+			elems[i] = withoutListPatterns(el)
+		}
+		p.Elements = elems
+		return p
+	}
+	return pat
 }

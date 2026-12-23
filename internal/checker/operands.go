@@ -20,7 +20,7 @@ func builtinCallee(fn ast.Expr, env *typeEnv) string {
 		}
 		name = f.Name
 	case ast.ExprFieldAccess:
-		if v, ok := f.Object.(ast.ExprVar); ok && !env.isLocal(v.Name) {
+		if v, ok := f.Object.(ast.ExprVar); ok {
 			name = v.Name + "." + f.Field
 		}
 	}
@@ -62,6 +62,23 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 		if t, ok := elem(); ok && containsFn(t) {
 			s.reportUnordered(name, t, call.Args[0], errors)
 		}
+	case name == "col.sortby" && len(argTypes) == 2:
+		t := s.applyTypeSubst(argTypes[1])
+		for range 2 {
+			f, ok := t.(TFn)
+			if !ok {
+				return
+			}
+			t = f.Result
+		}
+		if g, ok := t.(TGeneric); ok && (g.Name == "Ordering" || isAnyType(g)) || isUnresolvedVar(s, t) || numCompatible(t, TInt) {
+			return
+		}
+		*errors = append(*errors, TypeError{
+			Code:     "E304",
+			Message:  fmt.Sprintf("argument 2: the comparator must return an Int or an Ordering, got %s (compare two keys with cmp(a, b))", showTypeWith(t, make(map[int]string))),
+			Location: call.Args[1].ExprLoc(),
+		})
 	case numericListBuiltins[name]:
 		t, ok := elem()
 		if !ok || isAnyType(t) || isUnresolvedVar(s, t) || numCompatible(t, TInt) {
@@ -173,16 +190,8 @@ func (s *checkerState) mergeFnEffect(a, b Type) Type {
 		if !ok {
 			return a
 		}
-		row, tail := s.applyEffectRowSubst(at.Effects)
-		others, otherTail := s.applyEffectRowSubst(bt.Effects)
-		row = append(row, others...) // duplicates are harmless in a row
-		if tail < 0 {
-			tail = otherTail
-		}
-		if tail >= 0 {
-			row = append(row, EVar{ID: tail})
-		}
-		return TFn{Param: at.Param, Result: s.mergeFnEffect(at.Result, bt.Result), Effects: row}
+		row := append(append([]Effect{}, at.Effects...), bt.Effects...)
+		return TFn{Param: at.Param, Result: s.mergeFnEffect(at.Result, bt.Result), Effects: s.applyEffectRowSubst(row)}
 	case TList:
 		if bt, ok := b.(TList); ok {
 			return TList{Element: s.mergeFnEffect(at.Element, bt.Element)}
@@ -194,6 +203,28 @@ func (s *checkerState) mergeFnEffect(a, b Type) Type {
 				elems[i] = s.mergeFnEffect(at.Elements[i], bt.Elements[i])
 			}
 			return TTuple{Elements: elems}
+		}
+	case TRecord:
+		if bt, ok := b.(TRecord); ok {
+			other := make(map[string]Type, len(bt.Fields))
+			for _, f := range bt.Fields {
+				other[f.Name] = f.Type
+			}
+			fields := append([]RecordField{}, at.Fields...)
+			for i, f := range fields {
+				if t, ok := other[f.Name]; ok {
+					fields[i].Type = s.mergeFnEffect(f.Type, t)
+				}
+			}
+			return TRecord{Fields: fields, RowVar: at.RowVar}
+		}
+	case TGeneric:
+		if bt, ok := b.(TGeneric); ok && at.Name == bt.Name && len(at.Args) == len(bt.Args) && len(at.Args) > 0 {
+			args := make([]Type, len(at.Args))
+			for i := range args {
+				args[i] = s.mergeFnEffect(at.Args[i], bt.Args[i])
+			}
+			return TGeneric{Name: at.Name, Args: args}
 		}
 	}
 	return a
@@ -226,4 +257,72 @@ func markTailBranches(body ast.Expr, out map[token.Loc]bool) {
 			markTailBranches(e.Body, out)
 		}
 	}
+}
+
+// discardedLoop reports whether one of two alternatives is a loop run for its
+// effects and the other is (): `if dry then print(x) else for f in fs do
+// proc.sh(f)`. The loop's list of results is then not a type error, just
+// unused.
+func discardedLoop(a ast.Expr, at Type, b ast.Expr, bt Type) bool {
+	return typeSame(at, TUnit) && endsInLoop(b) || typeSame(bt, TUnit) && endsInLoop(a)
+}
+
+func endsInLoop(e ast.Expr) bool {
+	switch e := e.(type) {
+	case ast.ExprLet:
+		return e.Body != nil && endsInLoop(e.Body)
+	case ast.ExprApply:
+		v, ok := e.Fn.(ast.ExprVar)
+		return ok && v.Name == "__for_each"
+	}
+	return false
+}
+
+// checkHiddenField reports X.f where X is a local record with a field f but
+// the dotted name X.f also exists on its own. The name wins, so the field can
+// only be reached after renaming the local.
+func (s *checkerState) checkHiddenField(obj ast.ExprVar, e ast.ExprFieldAccess, env *typeEnv, errors *[]TypeError) {
+	if !env.isLocal(obj.Name) {
+		return
+	}
+	t, _ := env.get(obj.Name)
+	rec, ok := s.applyRowSubst(s.applyTypeSubst(t)).(TRecord)
+	if !ok {
+		return
+	}
+	for _, f := range rec.Fields {
+		if f.Name == e.Field {
+			*errors = append(*errors, TypeError{
+				Code:     "E312",
+				Message:  fmt.Sprintf("'%s.%s' is a function of the module '%s', but the local variable '%s' has a field '%s' too; rename the variable to use the field", obj.Name, e.Field, obj.Name, obj.Name, e.Field),
+				Location: e.Loc,
+			})
+			return
+		}
+	}
+}
+
+// checkHasFields reports field access on a value that certainly has no
+// fields. Values of unknown type are left to the VM.
+func (s *checkerState) checkHasFields(e ast.ExprFieldAccess, t Type, registry map[string][]string, errors *[]TypeError) {
+	hint := ""
+	switch t := t.(type) {
+	case TPrimitive, TFn:
+	case TList:
+		hint = "; read elements with get, or a field of each with map(xs, fn(x) => x." + e.Field + ")"
+	case TTuple:
+		hint = "; take a tuple apart with a pattern"
+	case TGeneric:
+		if _, isVariant := registry[t.Name]; !isVariant {
+			return
+		}
+		hint = "; match on it first"
+	default:
+		return
+	}
+	*errors = append(*errors, TypeError{
+		Code:     "E301",
+		Message:  fmt.Sprintf("cannot read field '%s' of a value of type %s%s", e.Field, showTypeWith(t, make(map[int]string)), hint),
+		Location: e.Loc,
+	})
 }
