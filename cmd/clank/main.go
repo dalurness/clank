@@ -287,7 +287,7 @@ a '>= <version>' floor under the 'clank' field. On a dev build the
 field is omitted.
 `,
 
-	"pkg add": `clank pkg add <target> [--as <name>] [--dev]
+	"pkg add": `clank pkg add <target> [--as <name>] [--dev] [--offline]
 
 Add a dependency, download it and everything it needs, and print how to
 import it and what it exports. Adding one that is already there changes
@@ -305,6 +305,7 @@ commit. If anything fails, clank.pkg and clank.lock are left unchanged.
 Flags:
   --as <name>   Import it as <name>, when two packages share a name
   --dev         Add to [dev-deps]: only 'clank test' can use it
+  --offline     Never use the network (for local paths)
   --json        Structured output
 `,
 

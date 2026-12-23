@@ -72,7 +72,9 @@ func LinkWithPackages(program *ast.Program, baseDir string, packages PackageSour
 		packages:      make(map[string]*loadedPackage),
 		labels:        make(map[string]bool),
 		typeNames:     make(map[string]map[string]string),
-		claims:        make(map[string]claim),
+		decls:         make(map[string][]*declNode),
+		fixed:         make(map[string]*declNode),
+		entryTypes:    make(map[string]bool),
 		entryFuncs:    make(map[string]bool),
 	}
 
@@ -96,13 +98,15 @@ type linker struct {
 	packages      map[string]*loadedPackage    // package ID → loaded external package
 	labels        map[string]bool              // prefixes given to packages' private names
 	typeNames     map[string]map[string]string // absolute path → type-like name it declares → linked name
-	claims        map[string]claim             // type-like names used as written in the linked program
+	decls         map[string][]*declNode       // type-like declarations so far, by written name
+	fixed         map[string]*declNode         // who declared each of sharedNames
+	entryTypes    map[string]bool              // types and constructors of the entry file
 	entryFuncs    map[string]bool              // functions of the entry file
 	collected     []ast.TopLevel               // top-levels collected from all modules
 }
 
 func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, error) {
-	entry := &sourceFile{dir: currentDir, label: "main", owner: "your program", names: map[string]string{}, tops: program.TopLevels}
+	entry := &sourceFile{dir: currentDir, label: entryLabel, owner: "your program", names: map[string]string{}, tops: program.TopLevels}
 	imports := false
 	for _, tl := range program.TopLevels {
 		switch d := tl.(type) {

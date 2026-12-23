@@ -48,6 +48,11 @@ func sectionName(dev bool) string {
 // setDepText adds dep to a manifest section, or replaces the line that
 // declares the same import name, keeping that line's trailing comment.
 func setDepText(source string, dev bool, dep Dependency) string {
+	return replaceDepText(source, dev, dep.Name, dep)
+}
+
+// replaceDepText is setDepText for an entry that may get a new import name.
+func replaceDepText(source string, dev bool, old string, dep Dependency) string {
 	eol := "\n"
 	if strings.Contains(source, "\r\n") {
 		eol = "\r\n"
@@ -58,7 +63,7 @@ func setDepText(source string, dev bool, dep Dependency) string {
 	text := serializeDep(dep)
 
 	for _, d := range deps {
-		if d.name == dep.Name {
+		if d.name == dep.Name || (old != "" && d.name == old) {
 			if _, comment := splitComment(lines[d.index]); comment != "" {
 				text += "  " + strings.TrimSpace(comment)
 			}

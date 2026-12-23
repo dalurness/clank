@@ -215,7 +215,8 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 - **Aliased import**: `use foo as f` — call as `f.x()`, `f.y()`
 - **Importing a type** automatically includes its constructors
 - **Visibility**: private by default, `pub` to export
-- **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it
+- **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it
+- **Type parameters**: an uppercase name in a signature that the file neither defines nor imports is a type parameter (`T`, `Elem`)
 - **Duplicates**: defining a function, type, constructor or effect operation twice in one file is error **E309**
 - **Builtins need no import**: `print`, `show`, `map`, `filter`, etc. and all `std.*` modules are always available
 - **Cross-directory resolution**: modules resolve relative to the importing file, then fall back to the project root (entry file's directory)
@@ -261,6 +262,8 @@ match xs {
 
 At most one `..` per pattern; `..` alone discards the remainder, `..name`
 binds it as a list. Elements after the `..` match from the end of the list.
+
+A constructor in a pattern must belong to the matched value's type.
 
 **Matches must be exhaustive.** A value no arm covers is error **E308**,
 which names an example (`missing None`, `missing Some(false)`, `missing
@@ -438,7 +441,8 @@ the exported functions. `clank pkg install` restores everything after a clone.
   The highest minimum anyone asks for is used, never something newer. Ranges
   are errors. Two majors of one repository in one program are a conflict.
 - `rev` is one exact tag, branch or commit; with neither, the newest release
-  (or the default branch, if there are none).
+  (or the default branch, if there are none), unless another package asks for
+  a version. A `rev` in your own `clank.pkg` overrides what packages ask for.
 - `clank.lock` records the commit and content hash of every package. Commit
   it. `run`, `check` and `test` use exactly what it says and never change it;
   `pkg add`, `install`, `update` and `remove` do.

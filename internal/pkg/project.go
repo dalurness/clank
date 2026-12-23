@@ -220,6 +220,9 @@ func PkgAdd(opts PkgAddOptions) (*PkgAddResult, error) {
 			if other.GitHub != "" {
 				from = "github.com/" + other.GitHub
 			}
+			if from == "" {
+				from = "an entry that doesn't say where to get it"
+			}
 			return nil, &PkgError{"E508", fmt.Sprintf(
 				"'%s' is already the import name for %s. Choose another name for the new package: clank pkg add %s --as <name>",
 				dep.Name, from, opts.Target)}
@@ -229,11 +232,11 @@ func PkgAdd(opts PkgAddOptions) (*PkgAddResult, error) {
 	source := p.source
 	if existing != "" {
 		// One entry per source: drop it unless it is replaced in place.
-		if existing != dep.Name || inDeps == opts.Dev {
+		if inDeps == opts.Dev {
 			source = removeDepText(source, !inDeps, existing)
 		}
 	}
-	source = setDepText(source, opts.Dev, dep)
+	source = replaceDepText(source, opts.Dev, existing, dep)
 
 	r, err := p.resolver(source)
 	if err != nil {

@@ -313,3 +313,48 @@ func TestEvalLinkErrorCarriesCode(t *testing.T) {
 		t.Errorf("exit %d: %s", code, out)
 	}
 }
+
+// A module's type parameter stays one when another file has such a type.
+func TestTypeParametersAreNotCaptured(t *testing.T) {
+	runOK(t, map[string]string{
+		"a.clk":    "pub same : (x: Elem, y: [T]) -> <> Elem = x\npub twice : (f: (T) -> <> T, x: T) -> <> T = f(f(x))\n",
+		"b.clk":    "pub type Elem = Fire | Water\npub type T = T1 | T2\npub elem : () -> <> Str = match Fire { Fire => \"fire\", Water => \"water\" }\n",
+		"main.clk": "use a (same, twice)\nuse b (elem)\ntype Elem = Hot\ntype T = Cold\nmain : () -> <io> () = print(same(\"x\", [1]) ++ show(twice(fn(n) => n + 1, 1)) ++ elem())\n",
+	}, "x3fire")
+}
+
+func TestOneLetterTypesAreShared(t *testing.T) {
+	runOK(t, map[string]string{
+		"a.clk":    "pub type P = P(Int, Int)\npub mk : () -> <> P = P(1, 2)\n",
+		"b.clk":    "pub type P = P(Int, Int)\npub sum : (p: P) -> <> Int = match p { P(a, b) => a + b }\n",
+		"main.clk": "use a (mk)\nuse b (sum)\ntype P = P(Int, Int)\nmain : () -> <io> () = {\n  print(show(sum(mk())))\n  print(match mk() { P(a, b) => show(a) })\n}\n",
+	}, "3\n1")
+}
+
+func TestMismatchSaysWhichType(t *testing.T) {
+	files := map[string]string{
+		"a.clk":    "pub type State = On | Off\npub flip : (s: State) -> <> State = match s { On => Off, Off => On }\n",
+		"b.clk":    "pub type State = Up | Down\npub up : () -> <> State = Up\n",
+		"main.clk": "use a (flip)\nuse b (up)\nmain : () -> <io> () = {\n  flip(up())\n  print(\"x\")\n}\n",
+	}
+	checkFails(t, files, "expected State, got State", "the expected one is State of a.clk, the other is State of b.clk")
+	files["main.clk"] = "use a (flip)\ntype State = Mine\nmain : () -> <io> () = {\n  flip(Mine)\n  print(\"x\")\n}\n"
+	checkFails(t, files, "the expected one is State of a.clk, the other is your program's own")
+}
+
+func TestPatternConstructorsMustFit(t *testing.T) {
+	checkFails(t, map[string]string{
+		"main.clk": "type State = On | Off\ntype Card = Red | Blue(Int)\nf : (s: State) -> <> Int = match s { Red => 1, _ => 2 }\ng : (s: State) -> <> Int = match s { Blue(n) => n, _ => 2 }\nh : (s: State) -> <> Int = match s { Onn => 1, _ => 2 }\nmain : () -> <io> () = print(show(f(On) + g(On) + h(On)))\n",
+	}, "pattern 'Red': expected State, got Card", "pattern 'Blue': expected State, got Card", "unknown constructor 'Onn' in pattern")
+}
+
+func TestTwoImportedFunctionsOfOneName(t *testing.T) {
+	files := map[string]string{
+		"a.clk":    "pub f : () -> <> Int = 1\n",
+		"b.clk":    "pub f : () -> <> Int = 2\n",
+		"main.clk": "use a (f)\nuse b (f)\nmain : () -> <io> () = print(show(f()))\n",
+	}
+	checkFails(t, files, "'f' is imported from both module 'a' and module 'b'", "`f as other`")
+	files["main.clk"] = "use a (f)\nuse b (f as g)\nmain : () -> <io> () = print(show(f() + g()))\n"
+	runOK(t, files, "3")
+}

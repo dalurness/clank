@@ -108,11 +108,15 @@ func (l *linker) importedAs(id string) string {
 
 // packageDisplayPath renders a package source file as "pkg:src/file.clk" —
 // the absolute cache path would be noise in error locations.
-func packageDisplayPath(dep *pkg.ResolvedDep, absPath string) string {
+func packageDisplayPath(dep *pkg.ResolvedDep, label, absPath string) string {
+	return label + ":" + packageRelPath(dep, absPath)
+}
+
+func packageRelPath(dep *pkg.ResolvedDep, absPath string) string {
 	if rel, err := filepath.Rel(dep.Path, absPath); err == nil && !strings.HasPrefix(rel, "..") {
-		return dep.Name + ":" + filepath.ToSlash(rel)
+		return filepath.ToSlash(rel)
 	}
-	return dep.Name + ":" + filepath.Base(absPath)
+	return filepath.Base(absPath)
 }
 
 // newLabel picks the prefix for a package's linked names: its own name, or
@@ -120,10 +124,15 @@ func packageDisplayPath(dep *pkg.ResolvedDep, absPath string) string {
 func (l *linker) newLabel(dep *pkg.ResolvedDep) string {
 	label := dep.Name
 	if l.labels[label] {
-		label = dep.ID
+		label = linkLabel(dep.ID)
 	}
 	l.labels[label] = true
 	return label
+}
+
+// fileLabel is the prefix for names private to one file of the package.
+func (p *loadedPackage) fileLabel(absPath string) string {
+	return linkLabel(packageDisplayPath(p.dep, p.label, absPath))
 }
 
 // loadPackage reads every .clk file of a package and merges their exports
@@ -153,7 +162,7 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 
 	// ── Pass 1: parse, desugar, and register every file's symbols ──
 	for _, absPath := range dep.Files {
-		program, err := parsePackageFile(dep, absPath)
+		program, err := parsePackageFile(dep, p.label, absPath)
 		if err != nil {
 			return nil, err
 		}
@@ -169,6 +178,18 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 		}
 		for name, ctors := range fileTypes {
 			p.types[name] = ctors
+		}
+		// A package that is imported by one it imports itself needs these
+		// before declareTypes gets to them.
+		file := &sourceFile{path: absPath, label: p.fileLabel(absPath)}
+		for _, tl := range program.TopLevels {
+			names := typeNamesOf(tl)
+			n, _ := newNode(file, tl, names)
+			for _, name := range names {
+				if filePubs[name] {
+					p.typeNames[name] = n.prefix + name
+				}
+			}
 		}
 		for _, tl := range program.TopLevels {
 			if d, ok := tl.(ast.TopDefinition); ok {
@@ -192,11 +213,7 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 			linked := p.label + "::" + name
 			exported := pubOrigin[name] == file
 			if len(files) > 1 && !exported {
-				rel, err := filepath.Rel(dep.Path, file)
-				if err != nil {
-					rel = file
-				}
-				linked = p.label + "::" + filepath.ToSlash(rel) + "::" + name
+				linked = p.fileLabel(file) + "::" + name
 			} else {
 				shared[name] = linked
 			}
@@ -241,7 +258,7 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 			}
 			if p.moduleFile(useDecl.Path, pf.path) == "" {
 				return nil, fmt.Errorf("package file '%s' imports module '%s', which is not part of package '%s'",
-					packageDisplayPath(dep, pf.path), strings.Join(useDecl.Path, "."), dep.Name)
+					packageDisplayPath(dep, p.label, pf.path), strings.Join(useDecl.Path, "."), dep.Name)
 			}
 		}
 
@@ -249,13 +266,9 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 		if err != nil {
 			return nil, err
 		}
-		rel, err := filepath.Rel(dep.Path, pf.path)
-		if err != nil {
-			rel = pf.path
-		}
 		files = append(files, &sourceFile{
 			path: pf.path, dir: fileDir, own: p, names: pf.names, tops: tops,
-			label: linkLabel(p.label + ":" + filepath.ToSlash(rel)), owner: "package '" + p.label + "'",
+			label: p.fileLabel(pf.path), owner: "package '" + p.label + "'",
 		})
 	}
 	for _, f := range files {
@@ -283,12 +296,12 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 	return p, nil
 }
 
-func parsePackageFile(dep *pkg.ResolvedDep, absPath string) (*ast.Program, error) {
+func parsePackageFile(dep *pkg.ResolvedDep, label, absPath string) (*ast.Program, error) {
 	source, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read package file '%s': %v", absPath, err)
 	}
-	tokens, lexErr := lexer.LexNamed(string(source), packageDisplayPath(dep, absPath))
+	tokens, lexErr := lexer.LexNamed(string(source), packageDisplayPath(dep, label, absPath))
 	if lexErr != nil {
 		return nil, fmt.Errorf("lex error in package file '%s': %s", absPath, lexErr.Message)
 	}
@@ -394,6 +407,8 @@ type sourceFile struct {
 	tops  []ast.TopLevel
 	uses  []boundUse
 	types map[string]string // every type-like name it declares → linked name
+
+	foreign map[string]bool // as typeScope.foreign
 }
 
 // boundUse is a use declaration connected to the file or package it names.

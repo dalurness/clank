@@ -13,12 +13,41 @@ import (
 // operations, interfaces and interface methods. The linked program has one
 // global namespace for them.
 
-// claim is the declaration that uses a type-like name as written.
-type claim struct {
-	owner string // as sourceFile.owner
-	path  string
-	decl  ast.TopLevel // nil for a function of the entry file
+// declNode is a type-like declaration on its way into the linked program.
+type declNode struct {
+	file   *sourceFile
+	tl     ast.TopLevel
+	names  []string // as typeNamesOf
+	prefix string   // of its own linked names
+
+	// Earlier declarations of the same name that this one may repeat. While
+	// there is one, the first lends its linked names.
+	candidates []*declNode
+
+	linked ast.TopLevel // rewritten, once its group is decided
 }
+
+func (n *declNode) linkedPrefix() string {
+	if len(n.candidates) > 0 {
+		return n.candidates[0].linkedPrefix()
+	}
+	return n.prefix
+}
+
+// rewritten is the declaration as it would be linked now.
+func (n *declNode) rewritten() ast.TopLevel {
+	if n.linked != nil {
+		return n.linked
+	}
+	return (&binder{scope: n.file.scope()}).declaration(n.tl)
+}
+
+// entryLabel can't be the name of a file or a package.
+const entryLabel = "=program"
+
+// freeLabel marks a name that a file uses but neither declares nor imports,
+// which makes it a type parameter there, whatever the entry file calls so.
+const freeLabel = "~"
 
 // sharedNames belong to the language: the library returns these variants and
 // raises with this operation. A file may repeat their declaration but not
@@ -77,110 +106,107 @@ func typeNamesOf(tl ast.TopLevel) []string {
 	return names
 }
 
+// newNode decides how a declaration's names are linked if it shares them
+// with no other. The entry file's names stay as written, so ordinary
+// programs link to what their author wrote, and so do names with a fixed
+// meaning. All others are private to their file.
+func newNode(f *sourceFile, tl ast.TopLevel, names []string) (n *declNode, fixed bool) {
+	n = &declNode{file: f, tl: tl, names: names}
+	hidesBuiltin := false
+	for _, name := range names {
+		fixed = fixed || sharedNames[name]
+		hidesBuiltin = hidesBuiltin || (!isUpper(name) && isBuiltin(name))
+	}
+	if !fixed && (f.path != "" || hidesBuiltin) {
+		n.prefix = f.label + "::"
+	}
+	return n, fixed
+}
+
 // declareTypes decides the linked names of everything type-like that a group
-// of files (one local file, or all files of a package) declares. A name
-// stays as written while nothing else needs it, so ordinary programs link to
-// what their author wrote. When another file declares the same name
-// differently, or it would hide a builtin, the whole declaration gets
-// private names instead.
+// of files (one local file, or all files of a package) declares.
 //
 // Two files may repeat one declaration, commonly `type Option<a> = None |
 // Some(a)`, and then share it. That is judged after rewriting, because the
-// same text can refer to different types in each file. Renaming one
-// declaration can thus make another differ, hence the loop.
+// same text can refer to different types in each file. So every declaration
+// starts out sharing the names of an earlier one that looks alike, until
+// the rewritten forms turn out to differ, which can make others differ too.
 func (l *linker) declareTypes(files []*sourceFile, p *loadedPackage) error {
+	var nodes, fixed []*declNode
 	for _, f := range files {
 		f.types = map[string]string{}
+		if f.path != "" {
+			f.foreign = l.entryTypes
+		}
 		l.typeNames[f.path] = f.types
 		for _, tl := range f.tops {
-			for _, name := range typeNamesOf(tl) {
-				f.types[name] = name
+			names := typeNamesOf(tl)
+			if len(names) == 0 {
+				continue
 			}
+			n, isFixed := newNode(f, tl, names)
+			switch {
+			case isFixed:
+				fixed = append(fixed, n)
+			case p != nil && p.imported:
+				// Part of an import cycle: a package has been linked against
+				// the private names already.
+			default:
+				n.candidates = append(n.candidates, l.decls[names[0]]...)
+				for _, other := range nodes {
+					if other.file != f && other.names[0] == names[0] {
+						n.candidates = append(n.candidates, other)
+					}
+				}
+			}
+			nodes = append(nodes, n)
 		}
 	}
-	if p != nil {
-		p.shareTypes(files)
+	for again := true; again; {
+		again = false
+		for _, n := range nodes {
+			for _, name := range n.names {
+				n.file.types[name] = n.linkedPrefix() + name
+			}
+		}
+		if p != nil {
+			p.shareTypes(files)
+		}
+		for _, n := range nodes {
+			if len(n.candidates) > 0 && !sameDeclaration(n.candidates[0].rewritten(), n.rewritten()) {
+				n.candidates = n.candidates[1:]
+				again = true
+			}
+		}
 	}
 	for _, f := range files {
 		if err := f.checkImports(); err != nil {
 			return err
 		}
 	}
-
-	var claimed map[string]claim
-	for again := true; again; {
-		again = false
-		claimed = map[string]claim{}
-		for _, f := range files {
-			b := &binder{scope: f.scope()}
-			for _, tl := range f.tops {
-				names := typeNamesOf(tl)
-				if len(names) == 0 || f.types[names[0]] != names[0] {
-					continue
-				}
-				decl := b.declaration(tl)
-				clash, other := l.clash(decl, names, f, claimed)
-				if clash == "" {
-					for _, name := range names {
-						if _, taken := l.claims[name]; !taken {
-							claimed[name] = claim{f.owner, f.path, decl}
-						}
-					}
-					continue
-				}
-				shared := ""
-				for _, name := range names {
-					if sharedNames[name] {
-						shared = name
-					}
-				}
-				if shared != "" || (p != nil && p.imported) {
-					// Either the name has a fixed meaning, or a package in an
-					// import cycle has been linked against it already.
-					return clashError(clash, f.owner, other.owner)
-				}
-				for _, name := range names {
-					f.types[name] = f.label + "::" + name
-				}
-				if p != nil {
-					p.shareTypes(files)
-				}
-				again = true
-				break
+	for _, n := range nodes {
+		n.linked = n.rewritten()
+	}
+	for _, n := range nodes {
+		l.decls[n.names[0]] = append(l.decls[n.names[0]], n)
+	}
+	for _, n := range fixed {
+		for _, name := range n.names {
+			if !sharedNames[name] {
+				continue
 			}
-			if again {
-				break
+			if prev := l.fixed[name]; prev != nil && prev.file != n.file && !sameDeclaration(prev.linked, n.linked) {
+				return clashError(name, prev.file.owner, n.file.owner)
 			}
+			l.fixed[name] = n
 		}
 	}
-	for name, c := range claimed {
-		l.claims[name] = c
+	if files[0].path == "" {
+		for name := range files[0].types {
+			l.entryTypes[name] = isUpper(name) && !sharedNames[name]
+		}
 	}
 	return nil
-}
-
-// clash looks for a name that decl cannot use as written, and who has it.
-func (l *linker) clash(decl ast.TopLevel, names []string, f *sourceFile, claimed map[string]claim) (string, claim) {
-	for i, name := range names {
-		if i == 0 && len(name) == 1 && isUpper(name) {
-			// Would turn the type parameter `T` of other files into a type.
-			return name, claim{owner: "a type parameter"}
-		}
-		if f.path != "" && l.entryFuncs[name] {
-			return name, claim{owner: "your program"}
-		}
-		if !isUpper(name) && isBuiltin(name) {
-			return name, claim{owner: "the standard library"}
-		}
-		prev, taken := l.claims[name]
-		if !taken {
-			prev, taken = claimed[name]
-		}
-		if taken && prev.path != f.path && !sameDeclaration(prev.decl, decl) {
-			return name, prev
-		}
-	}
-	return "", claim{}
 }
 
 // checkEntryTypes compares the entry file's declarations with the ones
@@ -235,25 +261,27 @@ type typeScope struct {
 	names map[string]string
 	// From `use mod` without a list. Values are written `mod.name`, but
 	// types, patterns and handler arms have no such form, so there the bare
-	// name works when only one module offers it.
+	// name works when only one module offers it. Types that a list leaves
+	// out work too, except one-letter names, which read as type parameters.
 	loose     map[string]string
 	ambiguous map[string]string // loose name → the modules that offer it
+	foreign   map[string]bool   // names the entry file gave to its own types
 }
 
 func (f *sourceFile) scope() *typeScope {
-	s := &typeScope{names: map[string]string{}, loose: map[string]string{}, ambiguous: map[string]string{}}
+	s := &typeScope{names: map[string]string{}, loose: map[string]string{}, ambiguous: map[string]string{}, foreign: f.foreign}
 	from := map[string]string{}
 	for _, u := range f.uses {
-		if u.use.Qualified {
-			for name, linked := range u.types {
-				if !u.pubs[name] {
-					continue
-				}
-				if prev, ok := s.loose[name]; ok && prev != linked {
-					s.ambiguous[name] = from[name] + " and " + u.origin
-				}
-				s.loose[name], from[name] = linked, u.origin
+		for name, linked := range u.types {
+			if !u.pubs[name] || (!u.use.Qualified && (len(name) == 1 || !isUpper(name))) {
+				continue
 			}
+			if prev, ok := s.loose[name]; ok && prev != linked {
+				s.ambiguous[name] = from[name] + " and " + u.origin
+			}
+			s.loose[name], from[name] = linked, u.origin
+		}
+		if u.use.Qualified {
 			continue
 		}
 		for _, imp := range u.use.Imports {
@@ -276,7 +304,7 @@ func (f *sourceFile) scope() *typeScope {
 	return s
 }
 
-// checkImports reports a name that two imports bind to different types.
+// checkImports reports a name that two imports bind to different things.
 func (f *sourceFile) checkImports() error {
 	type source struct{ linked, origin string }
 	seen := map[string]source{}
@@ -285,14 +313,21 @@ func (f *sourceFile) checkImports() error {
 			continue
 		}
 		for _, imp := range u.use.Imports {
-			linked, ok := u.types[imp.Name]
 			local := localName(imp)
-			if !ok || f.types[local] != "" {
-				continue
+			linked, ok := u.funcs[imp.Name]
+			if !ok {
+				linked, ok = u.types[imp.Name]
+			}
+			if !ok || f.types[local] != "" || f.names[local] != "" {
+				continue // the file's own definitions win
 			}
 			if prev, dup := seen[local]; dup && prev.linked != linked {
-				return fmt.Errorf("line %d: '%s' is imported from both %s and %s, which define it differently\nhint: import one under another name, as in `%s as Other`",
-					u.use.Loc.Line, local, prev.origin, u.origin, imp.Name)
+				alias := "other"
+				if isUpper(imp.Name) {
+					alias = "Other"
+				}
+				return fmt.Errorf("line %d: '%s' is imported from both %s and %s, which define it differently\nhint: import one under another name, as in `%s as %s`",
+					u.use.Loc.Line, local, prev.origin, u.origin, imp.Name, alias)
 			}
 			seen[local] = source{linked, u.origin}
 		}
@@ -317,6 +352,9 @@ func (b *binder) typeName(name string) string {
 	}
 	if linked, ok := b.scope.loose[name]; ok {
 		return linked
+	}
+	if b.scope.foreign[name] {
+		return freeLabel + "::" + name
 	}
 	return name
 }
@@ -460,7 +498,7 @@ func (b *binder) params(params []ast.Param) []ast.Param {
 func (b *binder) constraints(list []ast.Constraint) []ast.Constraint {
 	out := make([]ast.Constraint, len(list))
 	for i, c := range list {
-		c.Interface, c.TypeArgs = b.typeName(c.Interface), b.typeExprs(c.TypeArgs)
+		c.Interface, c.TypeArgs, c.TypeParam = b.typeName(c.Interface), b.typeExprs(c.TypeArgs), b.typeName(c.TypeParam)
 		out[i] = c
 	}
 	return out

@@ -869,3 +869,89 @@ func TestConcurrentInstalls(t *testing.T) {
 		expect(t, read(t, filepath.Join(dir, "clank.lock")), read(t, filepath.Join(first, "clank.lock")))
 	}
 }
+
+// ── The lock file and version choice agree ──
+
+// expectUsable checks that a freshly written lock satisfies every command.
+func expectUsable(t *testing.T, dir string) *PackageResolution {
+	t.Helper()
+	res := install(t, dir)
+	if _, err := run(dir); err != nil {
+		t.Errorf("run after install: %v", err)
+	}
+	if _, err := ResolvePackages(filepath.Join(dir, "clank.pkg"), true); err != nil {
+		t.Errorf("test after install: %v", err)
+	}
+	if _, err := PkgInstall(PkgInstallOptions{Dir: dir, Locked: true}); err != nil {
+		t.Errorf("install --locked after install: %v", err)
+	}
+	return res
+}
+
+func TestRevSeenLateStillGivesAUsableLock(t *testing.T) {
+	// a is visited first and asks for any z; only then comes the rev.
+	hub, dir := setup(t, `[deps]`, `a = { github = "o/a", version = "1.0.0" }`, `z = { github = "o/z", rev = "dev" }`)
+	hub.Commit("o/a", lib("a", "1.0.0", `z = { github = "o/z" }`), "v1.0.0")
+	hub.Commit("o/z", lib("z", "1.0.0"), "v1.0.0")
+	hub.Commit("o/z", lib("z", "1.1.0-dev"), "dev")
+	expect(t, versions(expectUsable(t, dir))["z"], "1.1.0-dev")
+
+	// The same with the rev among the dev-deps, directly or further down.
+	write(t, filepath.Join(dir, "clank.pkg"), "name = \"app\"\nversion = \"1.0.0\"\n[deps]\na = { github = \"o/a\", version = \"1.0.0\" }\n[dev-deps]\nz = { github = \"o/z\", rev = \"dev\" }\n")
+	expect(t, versions(expectUsable(t, dir))["z"], "1.1.0-dev")
+	hub.Commit("o/tool", lib("tool", "1.0.0", `z = { github = "o/z", rev = "dev" }`), "v1.0.0")
+	write(t, filepath.Join(dir, "clank.pkg"), "name = \"app\"\nversion = \"1.0.0\"\n[deps]\na = { github = \"o/a\", version = \"1.0.0\" }\n[dev-deps]\ntool = { github = \"o/tool\", version = \"1.0.0\" }\n")
+	expect(t, versions(expectUsable(t, dir))["z"], "1.1.0-dev")
+}
+
+func TestProjectRevWinsOverImpossibleMinimum(t *testing.T) {
+	hub, dir := setup(t, `[deps]`, `a = { github = "o/a", version = "1.0.0" }`, `z = { github = "o/z", rev = "dev" }`)
+	hub.Commit("o/a", lib("a", "1.0.0", `z = { github = "o/z", version = "9.0.0" }`), "v1.0.0")
+	hub.Commit("o/z", lib("z", "0.1.0"), "dev")
+	expect(t, versions(expectUsable(t, dir)), map[string]string{"a": "1.0.0", "z": "0.1.0"})
+}
+
+func TestImpossibleMinimumOfSupersededVersionIsIgnored(t *testing.T) {
+	hub, dir := setup(t, `[deps]`, `a = { github = "o/a", version = "1.0.0" }`, `b = { github = "o/b", version = "1.0.0" }`)
+	hub.Commit("o/a", lib("a", "1.0.0", `z = { github = "o/z", version = "9.0.0" }`), "v1.0.0")
+	hub.Commit("o/a", lib("a", "1.1.0"), "v1.1.0")
+	hub.Commit("o/b", lib("b", "1.0.0", `a = { github = "o/a", version = "1.1.0" }`), "v1.0.0")
+	hub.Commit("o/z", lib("z", "1.0.0"), "v1.0.0")
+	expect(t, versions(expectUsable(t, dir)), map[string]string{"a": "1.1.0", "b": "1.0.0"})
+}
+
+// A dependency without a version follows the others' minimum, whichever is
+// visited first.
+func TestChoiceDoesNotDependOnNames(t *testing.T) {
+	for _, names := range [][2]string{{"any", "min"}, {"xany", "amin"}} {
+		hub, dir := setup(t, `[deps]`,
+			names[0]+` = { github = "o/`+names[0]+`", version = "1.0.0" }`, names[1]+` = { github = "o/`+names[1]+`", version = "1.0.0" }`)
+		hub.Commit("o/"+names[0], lib(names[0], "1.0.0", `z = { github = "o/z" }`), "v1.0.0")
+		hub.Commit("o/"+names[1], lib(names[1], "1.0.0", `z = { github = "o/z", version = "1.0.0" }`), "v1.0.0")
+		hub.Commit("o/z", lib("z", "1.0.0"), "v1.0.0")
+		hub.Commit("o/z", lib("z", "1.5.0"), "v1.5.0")
+		expect(t, versions(expectUsable(t, dir))["z"], "1.0.0")
+	}
+}
+
+// x 1.1 drops what made it necessary; the choice has to end all the same.
+func TestRequirementsThatUndoEachOther(t *testing.T) {
+	hub, dir := setup(t, `[deps]`, `x = { github = "o/x", version = "1.0.0" }`, `y = { github = "o/y", version = "1.0.0" }`)
+	hub.Commit("o/x", lib("x", "1.0.0", `y = { github = "o/y", version = "1.1.0" }`), "v1.0.0")
+	hub.Commit("o/x", lib("x", "1.1.0"), "v1.1.0")
+	hub.Commit("o/y", lib("y", "1.0.0"), "v1.0.0")
+	hub.Commit("o/y", lib("y", "1.1.0", `x = { github = "o/x", version = "1.1.0" }`), "v1.1.0")
+	expectUsable(t, dir)
+}
+
+func TestAddRenamesInPlace(t *testing.T) {
+	hub, dir := setup(t, `[deps]`, `a = { github = "o/a", version = "1.0.0" }  # why a`, `b = { github = "o/b", version = "1.0.0" }`)
+	hub.Commit("o/a", lib("a", "1.0.0"), "v1.0.0")
+	hub.Commit("o/b", lib("b", "1.0.0"), "v1.0.0")
+	if _, err := PkgAdd(PkgAddOptions{Dir: dir, Target: "o/a", As: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, filepath.Join(dir, "clank.pkg")); !strings.Contains(got, "[deps]\na as first = { github = \"o/a\", version = \"1.0.0\" }  # why a\nb = ") {
+		t.Errorf("manifest:\n%s", got)
+	}
+}

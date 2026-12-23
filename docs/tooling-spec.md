@@ -391,7 +391,7 @@ that aren't cached, and fail with `E507` when it doesn't cover what
 lock file and no network.
 
 - `install --locked` fails instead of changing `clank.lock` (for CI).
-- `install --offline`, or `CLANK_OFFLINE=1` for any command, never downloads.
+- `--offline` with any `pkg` command, or `CLANK_OFFLINE=1` for any command, never downloads.
 - `GITHUB_TOKEN` gives access to private repositories. It is sent only to
   github.com, over HTTPS.
 - `CLANK_GITHUB_URL` fetches from a mirror of github.com instead. The token is

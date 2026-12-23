@@ -2,6 +2,7 @@ package clank_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -258,4 +259,74 @@ func TestPkgJSON(t *testing.T) {
 	}
 	// Documentation comes from the locked copy, without a download prompt.
 	p.ok("doc", "a")
+}
+
+func TestPkgSameNameSameType(t *testing.T) {
+	p := newPkgProject(t)
+	for i, dir := range []string{"one dir", "two"} {
+		p.write(dir+"/clank.pkg", manifestOf("util", "0.1.0", ""))
+		p.write(dir+"/src/util.clk", fmt.Sprintf("pub type Level = Low | High\nhelper : () -> <> Int = %d\npub level : () -> <> Int = helper()\npub bad : (l: Level) -> <> Level = l\n", i+1))
+	}
+	p.ok("pkg", "add", "./one dir", "--as", "first")
+	p.ok("pkg", "add", "./two", "--as", "second")
+	p.write("main.clk", "use &first (level)\nuse &second (level as other, bad)\nmain : () -> <io> () = print(show(level()) ++ show(other()))\n")
+	p.ok("check", "main.clk")
+	if out := p.ok("run", "main.clk"); out != "12\n" {
+		t.Errorf("printed %q", out)
+	}
+	p.write("main.clk", "use &first (level)\nuse &second (bad)\nmain : () -> <io> () = print(show(level) ++ show(bad(1)))\n")
+	_, errOut, _ := p.clank("check", "main.clk")
+	if strings.Contains(errOut, "::") || strings.Contains(errOut, "%20") {
+		t.Errorf("internal names in %s", errOut)
+	}
+}
+
+func TestPkgNamedMain(t *testing.T) {
+	p := newPkgProject(t)
+	p.write("lib/clank.pkg", manifestOf("main", "0.1.0", ""))
+	p.write("lib/src/lib.clk", "pub len : (x: Int) -> <> Int = x * 100\npub go : () -> <> Int = len(2)\n")
+	p.ok("pkg", "add", "./lib")
+	p.write("app.clk", "use &main (go)\nlen : (x: Int) -> <> Int = x + 1\nmain : () -> <io> () = print(show(len(1)) ++ \" \" ++ show(go()))\n")
+	if out := p.ok("run", "app.clk"); out != "2 200\n" {
+		t.Errorf("printed %q", out)
+	}
+}
+
+// Packages may import each other, also when their private types have the
+// same name.
+func TestPkgImportEachOther(t *testing.T) {
+	p := newPkgProject(t)
+	p.hub.Commit("o/a", fakegithub.Files{
+		"clank.pkg": manifestOf("a", "1.0.0", "[deps]\nb = { github = \"o/b\", version = \"1.0.0\" }\n"),
+		"src/a.clk": "use &b (two)\ntype Kind = A1 | A2(Int)\npub type Out = Out(Int)\npub one : () -> <> Int = match A2(1) { A2(n) => n, A1 => 0 }\npub sum : () -> <> Int = one() + two(Out(4))\n",
+	}, "v1.0.0")
+	p.hub.Commit("o/b", fakegithub.Files{
+		"clank.pkg": manifestOf("b", "1.0.0", "[deps]\na = { github = \"o/a\", version = \"1.0.0\" }\n"),
+		"src/b.clk": "use &a (one, Out)\ntype Kind = B1(Int) | B2\npub two : (o: Out) -> <> Int = match (B1(one()), o) { (B1(n), Out(m)) => n + m, (B2, _) => 0 }\n",
+	}, "v1.0.0")
+	p.ok("pkg", "add", "o/a")
+	p.write("main.clk", "use &a (sum)\ntype Kind = K\nmain : () -> <io> () = print(show(sum()))\n")
+	p.ok("check", "main.clk")
+	if out := p.ok("run", "main.clk"); out != "6\n" {
+		t.Errorf("printed %q", out)
+	}
+}
+
+func TestPkgFlags(t *testing.T) {
+	p := newPkgProject(t)
+	p.hub.Commit("o/a", fakegithub.Files{"clank.pkg": manifestOf("a", "1.0.0", ""), "src/a.clk": "pub f : () -> <> Int = 1\n"}, "v1.0.0")
+	p.fails([]string{"pkg", "add", "o/a", "--offline"}, "E502")
+	p.fails([]string{"pkg", "add", "o/a", "--as"}, "--as needs the import name")
+	p.ok("pkg", "add", "o/a")
+	p.fails([]string{"pkg", "update", "--offline"}, "E502")
+
+	// ok in the JSON output and the exit code say the same.
+	p.write("dup/clank.pkg", manifestOf("dup", "0.1.0", ""))
+	p.write("dup/src/x.clk", "pub f : () -> <> Int = 1\n")
+	p.write("dup/src/y.clk", "pub f : () -> <> Int = 2\n")
+	p.clank("pkg", "add", "./dup")
+	out, _, exit := p.clank("pkg", "install", "--json")
+	if exit != 1 || !strings.Contains(out, `"ok": false`) {
+		t.Errorf("exit %d: %s", exit, out)
+	}
 }

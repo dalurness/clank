@@ -3,6 +3,7 @@ package checker
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -49,7 +50,10 @@ type checkerState struct {
 	fnTypeParamVs map[string]map[string]Type
 
 	// Registries
-	implRegistry map[string][]implEntry
+	variants      map[string][]string // variant type → constructors
+	importedNames map[string]bool     // from use declarations nothing resolved
+	patternErrors []TypeError
+	implRegistry  map[string][]implEntry
 
 	// Module resolution
 	moduleResolver            ModuleTypeResolver
@@ -1353,6 +1357,9 @@ func (s *checkerState) isTypeParam(name string) bool {
 	if s.knownTypes[name] {
 		return false
 	}
+	// Linking gives a parameter a prefix when another file has a type of
+	// that name.
+	name = ast.SourceName(name)
 	return len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z'
 }
 
@@ -1362,7 +1369,7 @@ func (s *checkerState) isEffectRowVar(name string) bool {
 	}
 	// Effect names are lowercase (io, exn, async). Uppercase names that
 	// aren't known types/effects are effect row variables (E, F, ...).
-	if name[0] < 'A' || name[0] > 'Z' {
+	if written := ast.SourceName(name); written == "" || written[0] < 'A' || written[0] > 'Z' {
 		return false
 	}
 	if s.knownTypes[name] {
@@ -3423,6 +3430,33 @@ func (s *checkerState) inferExpr(
 
 // ── Pattern binding ──
 
+// checkConstructor reports a pattern whose constructor belongs to another
+// type than the subject. Such an arm could never match.
+func (s *checkerState) checkConstructor(p ast.PatVariant, own, subject Type) {
+	subject = s.applyTypeSubst(subject)
+	if b, ok := subject.(TBorrow); ok {
+		subject = b.Inner
+	}
+	ownType, ok := s.applyTypeSubst(own).(TGeneric)
+	if !ok {
+		return
+	}
+	switch t := subject.(type) {
+	case TGeneric:
+		if t.Name == ownType.Name || len(s.variants[t.Name]) == 0 {
+			return
+		}
+	case TPrimitive:
+	default:
+		return
+	}
+	s.patternErrors = append(s.patternErrors, TypeError{
+		Code:     "E304",
+		Message:  fmt.Sprintf("pattern '%s': expected %s, got %s", p.Name, showType(subject), showType(ownType)),
+		Location: p.Loc,
+	})
+}
+
 func (s *checkerState) bindPatternVars(pat ast.Pattern, env *typeEnv, aff *affineCtx, subjectType Type) {
 	switch p := pat.(type) {
 	case ast.PatVar:
@@ -3494,8 +3528,8 @@ func (s *checkerState) bindPatternVars(pat ast.Pattern, env *typeEnv, aff *affin
 				// Unify the constructor's result with the subject so the
 				// payload picks up the subject's type arguments (e.g.
 				// matching Option<Entry> binds Some's payload to Entry).
-				if subjectType != nil {
-					s.unifyTypes(cur, subjectType)
+				if subjectType != nil && !s.unifyTypes(cur, subjectType) {
+					s.checkConstructor(p, cur, subjectType)
 				}
 				for i, arg := range p.Args {
 					var ft Type
@@ -3505,11 +3539,21 @@ func (s *checkerState) bindPatternVars(pat ast.Pattern, env *typeEnv, aff *affin
 					s.bindPatternVars(arg, env, aff, ft)
 				}
 			} else {
+				if subjectType != nil && !s.unifyTypes(ctorType, subjectType) {
+					s.checkConstructor(p, ctorType, subjectType)
+				}
 				for _, arg := range p.Args {
 					s.bindPatternVars(arg, env, aff, nil)
 				}
 			}
 		} else {
+			if !s.importedNames[p.Name] {
+				s.patternErrors = append(s.patternErrors, TypeError{
+					Code:     "E300",
+					Message:  fmt.Sprintf("unknown constructor '%s' in pattern", p.Name),
+					Location: p.Loc,
+				})
+			}
 			for _, arg := range p.Args {
 				s.bindPatternVars(arg, env, aff, nil)
 			}
@@ -4265,7 +4309,9 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 
 	env := newTypeEnv(nil)
 	registry := make(map[string][]string) // type name → variant names
-	opMap := make(effectOpMap)            // op name → effect name
+	s.variants = registry
+	s.importedNames = map[string]bool{}
+	opMap := make(effectOpMap) // op name → effect name
 	// The builtin `raise` performs `exn`; seeding it here lets `handle`
 	// arms named `raise` discharge exn and keeps perform/handle symmetric.
 	opMap["raise"] = "exn"
@@ -4376,6 +4422,9 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		case ast.TopModDecl:
 			continue
 		case ast.TopUseDecl:
+			for _, imp := range d.Imports {
+				s.importedNames[imp.Name], s.importedNames[imp.Alias] = true, true
+			}
 			// Resolve types and effect aliases from the imported module
 			var moduleTypes map[string]Type
 			if s.moduleResolver != nil {
@@ -4960,7 +5009,15 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		capture.typeStr = linkedPrefix.ReplaceAllString(showTypeWith(resolved, make(map[int]string)), "")
 	}
 
+	reported := map[string]bool{}
+	for _, e := range s.patternErrors {
+		if key := fmt.Sprint(e.Location, e.Message); !reported[key] {
+			reported[key] = true
+			errors = append(errors, e)
+		}
+	}
 	for i := range errors {
+		errors[i].Message = tellApart(errors[i].Message)
 		errors[i].Message = linkedPrefix.ReplaceAllString(errors[i].Message, "")
 	}
 	return errors
@@ -4969,6 +5026,33 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 // linkedPrefix matches the origin that linking gave a name (see
 // ast.SourceName); messages show the name as written.
 var linkedPrefix = regexp.MustCompile("[^\\s'\"`<>()\\[\\]{},|&]*::")
+
+var (
+	mismatch   = regexp.MustCompile(`^(.*expected )(.+)(, got )(.+)$`)
+	linkedName = regexp.MustCompile("([^\\s'\"`<>()\\[\\]{},|&]*)::([A-Za-z0-9_]+)")
+)
+
+// tellApart adds where types come from to a message about two that have the
+// same name.
+func tellApart(message string) string {
+	m := mismatch.FindStringSubmatch(message)
+	if m == nil || m[2] == m[4] || linkedPrefix.ReplaceAllString(m[2], "") != linkedPrefix.ReplaceAllString(m[4], "") {
+		return message
+	}
+	origin := func(shown string) string {
+		var names []string
+		for _, n := range linkedName.FindAllStringSubmatch(shown, -1) {
+			if name := n[2] + " of " + n[1]; !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+		if len(names) == 0 {
+			return "your program's own"
+		}
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s\nhint: these are different types: the expected one is %s, the other is %s", message, origin(m[2]), origin(m[4]))
+}
 
 // duplicateDefinitions reports names a file defines more than once. The
 // later definition would silently replace the earlier one. Identical types

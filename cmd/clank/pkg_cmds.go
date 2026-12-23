@@ -50,6 +50,9 @@ func cmdPkg(args []string, jsonOut bool, rawArgs []string) int {
 		return pkgError(jsonOut, fmt.Errorf("unexpected argument %q\nsee `clank pkg %s --help`", args[2], args[0]))
 	}
 
+	if hasFlag(rawArgs, "--offline") {
+		os.Setenv("CLANK_OFFLINE", "1")
+	}
 	switch args[0] {
 	case "init":
 		return cmdPkgInit(target, jsonOut, rawArgs)
@@ -169,6 +172,9 @@ func displayVersion(p pkg.ResolvedDep) string {
 func cmdPkgAdd(target string, jsonOut bool, rawArgs []string) int {
 	if target == "" {
 		return pkgError(jsonOut, fmt.Errorf("usage: clank pkg add <target>\n  target: user/repo, user/repo@1.2.0, a GitHub URL, or ./path"))
+	}
+	if hasFlag(rawArgs, "--as") && getFlagValue(rawArgs, "--as") == "" {
+		return pkgError(jsonOut, fmt.Errorf("--as needs the import name, as in `clank pkg add %s --as name`", target))
 	}
 	result, err := pkg.PkgAdd(pkg.PkgAddOptions{
 		Target: target,
@@ -332,7 +338,7 @@ func cmdPkgInstall(extra string, jsonOut bool, rawArgs []string) int {
 	}
 	if jsonOut {
 		emitJSON(map[string]interface{}{
-			"ok":           true,
+			"ok":           exit == 0,
 			"packages":     packagesJSON(result.Resolved),
 			"changes":      changesJSON(result.Changes),
 			"lock_changed": result.LockChanged,

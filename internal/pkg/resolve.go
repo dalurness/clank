@@ -185,6 +185,7 @@ type resolver struct {
 
 	// Rebuilt on every pass over the graph.
 	reqs     map[string][]requirement
+	unmet    map[string]error // repositories with no usable choice so far
 	packages map[string]*ResolvedDep
 	order    []string
 }
@@ -205,13 +206,17 @@ func newResolver(manifestPath string, m *Manifest) (*resolver, error) {
 // resolve walks the graph, choosing one commit per repository, until the
 // choices are stable. Each repository gets the highest of the minimum
 // versions asked for (minimal version selection), so adding a package never
-// moves another one further than something actually needs.
+// moves another one further than something actually needs. A dependency
+// without a version goes along with whatever the others ask for.
 func (r *resolver) resolve() (*PackageResolution, error) {
 	const maxPasses = 100
 	for pass := 0; pass < maxPasses; pass++ {
 		r.reqs = map[string][]requirement{}
+		r.unmet = map[string]error{}
 		r.packages = map[string]*ResolvedDep{}
 		r.order = nil
+		r.requireDirect(r.manifest.Deps)
+		r.requireDirect(r.manifest.DevDeps)
 
 		root := filepath.Dir(r.manifestPath)
 		imports, err := r.visitDeps(r.manifest.Name, true, r.manifest.Deps, root, []string{root})
@@ -224,7 +229,7 @@ func (r *resolver) resolve() (*PackageResolution, error) {
 				return nil, err
 			}
 		}
-		stable, err := r.settle()
+		stable, err := r.settle(pass)
 		if err != nil {
 			return nil, err
 		}
@@ -233,6 +238,19 @@ func (r *resolver) resolve() (*PackageResolution, error) {
 		}
 	}
 	return nil, &PkgError{"E501", "could not settle on a set of package versions: the packages' requirements keep changing each other"}
+}
+
+// requireDirect notes the project's own requirements before anything is
+// chosen, because its `rev` outranks everyone else's. Those of [dev-deps]
+// count even when dev-deps are not followed: the lock file was written with
+// them in mind.
+func (r *resolver) requireDirect(deps map[string]Dependency) {
+	for _, dep := range sortedDeps(deps) {
+		if dep.GitHub != "" && checkDependency(r.manifest.Name, dep) == nil {
+			id := packageID(dep.GitHub)
+			r.reqs[id] = append(r.reqs[id], requirement{by: r.manifest.Name, root: true, dep: dep})
+		}
+	}
 }
 
 // visitDeps follows one manifest's dependencies and returns its import map.
@@ -249,11 +267,16 @@ func (r *resolver) visitDeps(by string, root bool, deps map[string]Dependency, d
 			id, err = r.visitPath(dep, dir, stack)
 		} else {
 			id = packageID(dep.GitHub)
-			r.reqs[id] = append(r.reqs[id], requirement{by: by, root: root, dep: dep})
+			if !root {
+				r.reqs[id] = append(r.reqs[id], requirement{by: by, dep: dep})
+			}
 			err = r.visitGitHub(id, dep, stack)
 		}
 		if err != nil {
 			return nil, err
+		}
+		if r.packages[id] == nil {
+			continue // settle reports it, if it still matters by then
 		}
 		if got := r.packages[id].Name; got != dep.Package {
 			return nil, &PkgError{"E508", fmt.Sprintf(
@@ -298,11 +321,15 @@ func (r *resolver) visitPath(dep Dependency, dir string, stack []string) (string
 }
 
 func (r *resolver) visitGitHub(id string, dep Dependency, stack []string) error {
-	if _, seen := r.packages[id]; seen {
+	if _, seen := r.packages[id]; seen || r.unmet[id] != nil {
 		return nil
 	}
 	if r.selected[id] == nil {
-		sel, err := r.choose(id, r.reqs[id])
+		sel, err := r.firstChoice(id)
+		if mayPass(err) {
+			r.unmet[id] = err
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -338,57 +365,122 @@ func (r *resolver) visitGitHub(id string, dep Dependency, stack []string) error 
 	return err
 }
 
-// settle compares every choice with the full set of requirements found in
-// this pass, and replaces those that no longer fit.
-func (r *resolver) settle() (stable bool, err error) {
+// mayPass reports whether an error can go away once more of the graph is
+// known: whoever asks for the impossible version may itself be superseded.
+func mayPass(err error) bool {
+	code := ErrorCode(err)
+	return err != nil && (code == "E501" || code == "E503")
+}
+
+// firstChoice picks a commit to go on with before all requirements are
+// known.
+func (r *resolver) firstChoice(id string) (*selection, error) {
+	reqs := r.reqs[id]
+	if !r.locked {
+		w, err := combine(id, reqs)
+		if err != nil {
+			if w, err = combine(id, reqs[:1]); err != nil {
+				return nil, err
+			}
+		}
+		return r.choose(id, w, reqs)
+	}
+	if r.lock == nil {
+		return nil, r.outOfDate(id, reqs)
+	}
+	p, ok := r.lock.Packages[id]
+	if !ok {
+		return nil, r.outOfDate(id, reqs)
+	}
+	// Don't download something the project itself has moved away from.
+	var direct []requirement
+	for _, q := range reqs {
+		if q.root {
+			direct = append(direct, q)
+		}
+	}
+	if w, err := combine(id, direct); err == nil && (w != want{}) && !w.accepts(p.Version, p.Rev) {
+		return nil, r.outOfDate(id, direct)
+	}
+	return &selection{version: p.Version, rev: p.Rev, commit: p.Commit, hash: p.Hash}, nil
+}
+
+// fits reports whether a chosen version or rev meets w. When dev-deps are
+// not followed, the one who asked for a rev may be out of sight.
+func (r *resolver) fits(w want, version, rev string) bool {
+	return w.accepts(version, rev) || (!r.includeDev && w == want{})
+}
+
+// settle chooses again with the full set of requirements found in this
+// pass, and reports whether that changed anything. Choosing afresh, rather
+// than keeping whatever is still acceptable, makes the result independent
+// of the order in which packages were visited.
+func (r *resolver) settle(pass int) (stable bool, err error) {
+	// Packages whose versions undo each other's requirements would go round
+	// in circles. After this many passes versions only change when they
+	// have to.
+	const settleAfter = 20
+
 	stable = true
-	var conflict error
+	var problem error
+	note := func(err error) {
+		// A choice that is still changing may remove the problem.
+		if problem == nil {
+			problem = err
+		}
+	}
 	for _, id := range sortedKeys(r.reqs) {
+		old := r.selected[id]
+		if old == nil && r.unmet[id] == nil {
+			continue // a dev-dep that isn't followed
+		}
+		if old != nil && r.packages[id] == nil {
+			continue // chosen in an earlier pass, not needed any more
+		}
 		w, err := combine(id, r.reqs[id])
 		if err != nil {
-			// A choice that is still changing may remove the conflict.
-			if conflict == nil {
-				conflict = err
+			note(err)
+			continue
+		}
+		fits := old != nil && r.fits(w, old.version, old.rev)
+		if r.locked {
+			if !fits {
+				return false, r.outOfDate(id, r.reqs[id])
 			}
 			continue
 		}
-		if w.accepts(r.selected[id].version, r.selected[id].rev) {
+		if fits && pass >= settleAfter {
 			continue
 		}
-		sel, err := r.choose(id, r.reqs[id])
+		sel, err := r.choose(id, w, r.reqs[id])
+		if mayPass(err) {
+			note(err)
+			continue
+		}
 		if err != nil {
 			return false, err
+		}
+		if old != nil && sel.commit == old.commit && sel.version == old.version && sel.rev == old.rev {
+			continue
 		}
 		r.selected[id] = sel
 		stable = false
 	}
-	if stable && conflict != nil {
-		return false, conflict
+	if stable && problem != nil {
+		return false, problem
 	}
 	return stable, nil
 }
 
-// choose picks a commit that meets reqs: the locked one when it still fits,
+// choose picks a commit that meets w: the locked one when it still fits,
 // otherwise one looked up on GitHub.
-func (r *resolver) choose(id string, reqs []requirement) (*selection, error) {
-	w, err := combine(id, reqs)
-	if err != nil {
-		// Report the conflict only if it survives the whole pass; until
-		// then go on with the first request alone.
-		if w, err = combine(id, reqs[:1]); err != nil {
-			return nil, err
-		}
-	}
-	if r.lock != nil && (r.locked || !(r.refreshAll || r.refresh[id])) {
+func (r *resolver) choose(id string, w want, reqs []requirement) (*selection, error) {
+	if r.lock != nil && !r.refreshAll && !r.refresh[id] {
 		if p, ok := r.lock.Packages[id]; ok && w.accepts(p.Version, p.Rev) {
 			return &selection{version: p.Version, rev: p.Rev, commit: p.Commit, hash: p.Hash}, nil
 		}
 	}
-	if r.locked {
-		return nil, r.outOfDate(id, reqs)
-	}
-	slug := reqs[0].dep.GitHub
-	refs, err := r.remote(id, slug)
+	refs, err := r.remote(id, reqs[0].dep.GitHub)
 	if err != nil {
 		return nil, err
 	}
