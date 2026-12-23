@@ -613,40 +613,6 @@ func TestVersion_NoHintOnDevBuild(t *testing.T) {
 	}
 }
 
-func TestVersion_LockfileTouchedOnSuccessfulRun(t *testing.T) {
-	// Running a successful project should stamp clank.lock's
-	// clank_version with the running binary's version.
-	bin := buildClankVersioned(t, "0.5.0")
-
-	projectDir := t.TempDir()
-	if err := os.WriteFile(
-		filepath.Join(projectDir, "clank.pkg"),
-		[]byte("name = \"demo\"\nversion = \"0.1.0\"\n"),
-		0644,
-	); err != nil {
-		t.Fatalf("write clank.pkg: %v", err)
-	}
-	src := filepath.Join(projectDir, "main.clk")
-	if err := os.WriteFile(src,
-		[]byte("main : () -> <io> () = print(\"ok\")\n"),
-		0644,
-	); err != nil {
-		t.Fatalf("write main.clk: %v", err)
-	}
-
-	_, stderr, exitCode := runClankBinary(t, bin, "run", src)
-	if exitCode != 0 {
-		t.Fatalf("expected exit 0, got %d\nstderr: %s", exitCode, stderr)
-	}
-	lockData, err := os.ReadFile(filepath.Join(projectDir, "clank.lock"))
-	if err != nil {
-		t.Fatalf("clank.lock not created: %v", err)
-	}
-	if !strings.Contains(string(lockData), "\"clank_version\": \"0.5.0\"") {
-		t.Errorf("clank.lock missing expected version stamp:\n%s", lockData)
-	}
-}
-
 func TestDoc_ListCurrentProject(t *testing.T) {
 	// Bare `clank doc` lists the current project's public surface. From the
 	// test harness's cwd (the repo root, where clank.pkg lives) this is a

@@ -3,6 +3,8 @@ package vm
 import (
 	"sort"
 	"strings"
+
+	"github.com/dalurness/clank/internal/ast"
 )
 
 // ── Typeclass builtins (show, eq, clone, cmp for compound types) ──
@@ -59,7 +61,7 @@ func (vm *VM) defaultMethod(name string, args []Value) (result Value, ok bool, e
 			}
 			parts[i] = ValueToString(shown)
 		}
-		return ValStr(vm.runtimeTypeTag(args[0]) + "(" + strings.Join(parts, ", ") + ")"), true, nil
+		return ValStr(ast.SourceName(vm.runtimeTypeTag(args[0])) + "(" + strings.Join(parts, ", ") + ")"), true, nil
 	case "eq":
 		if len(args) != 2 {
 			return Value{}, false, nil

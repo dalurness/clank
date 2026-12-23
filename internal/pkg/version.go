@@ -34,7 +34,13 @@ func compareSemver(a, b semver) int {
 	return a.Patch - b.Patch
 }
 
-// VersionSatisfies checks if a version satisfies a constraint.
+func (v semver) String() string {
+	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
+}
+
+// VersionSatisfies checks a clank version against a manifest's `clank`
+// field, which accepts ranges. Dependency versions do not: they are always
+// a plain minimum (see checkDependency).
 func VersionSatisfies(version, constraint string) bool {
 	if constraint == "*" {
 		return true
@@ -117,112 +123,4 @@ func SatisfiesOrDev(version, constraint string) bool {
 		return true
 	}
 	return VersionSatisfies(version, constraint)
-}
-
-// SelectVersion selects the minimum version satisfying a constraint (MVS).
-func SelectVersion(versions []string, constraint string) string {
-	for _, v := range versions {
-		if VersionSatisfies(v, constraint) {
-			return v
-		}
-	}
-	return ""
-}
-
-// MergeConstraints merges multiple version constraints using MVS (maximum of lower bounds).
-func MergeConstraints(constraints []string) string {
-	if len(constraints) == 0 {
-		return "*"
-	}
-	if len(constraints) == 1 {
-		return constraints[0]
-	}
-
-	var effective []string
-	for _, c := range constraints {
-		if c != "*" {
-			effective = append(effective, c)
-		}
-	}
-	if len(effective) == 0 {
-		return "*"
-	}
-	if len(effective) == 1 {
-		return effective[0]
-	}
-
-	var maxLower *semver
-	var upperBound *semver
-
-	for _, c := range effective {
-		lower, upper := extractBounds(c)
-		if lower != nil {
-			if maxLower == nil || compareSemver(*lower, *maxLower) > 0 {
-				maxLower = lower
-			}
-		}
-		if upper != nil {
-			if upperBound == nil || compareSemver(*upper, *upperBound) < 0 {
-				upperBound = upper
-			}
-		}
-	}
-
-	if maxLower == nil {
-		return effective[0]
-	}
-
-	if upperBound != nil {
-		return fmt.Sprintf(">= %d.%d.%d, < %d.%d.%d",
-			maxLower.Major, maxLower.Minor, maxLower.Patch,
-			upperBound.Major, upperBound.Minor, upperBound.Patch)
-	}
-
-	return fmt.Sprintf(">= %d.%d.%d", maxLower.Major, maxLower.Minor, maxLower.Patch)
-}
-
-func extractBounds(constraint string) (lower, upper *semver) {
-	// Handle compound constraints
-	if strings.Contains(constraint, ",") {
-		for _, part := range strings.Split(constraint, ",") {
-			l, u := extractBounds(strings.TrimSpace(part))
-			if l != nil {
-				lower = l
-			}
-			if u != nil {
-				upper = u
-			}
-		}
-		return
-	}
-
-	if strings.HasPrefix(constraint, ">=") {
-		lower = parseSemver(strings.TrimSpace(constraint[2:]))
-		return
-	}
-	if strings.HasPrefix(constraint, "<") {
-		upper = parseSemver(strings.TrimSpace(constraint[1:]))
-		return
-	}
-
-	// Compatible range "1.2" → lower=1.2.0, upper=2.0.0
-	parts := strings.Split(constraint, ".")
-	if len(parts) == 2 {
-		major, err1 := strconv.Atoi(parts[0])
-		minor, err2 := strconv.Atoi(parts[1])
-		if err1 == nil && err2 == nil {
-			lower = &semver{major, minor, 0}
-			upper = &semver{major + 1, 0, 0}
-			return
-		}
-	}
-
-	// Exact version
-	exact := parseSemver(constraint)
-	if exact != nil {
-		lower = exact
-		return
-	}
-
-	return
 }

@@ -118,13 +118,20 @@ Managing dependencies (go-style, no registry):
 
 ` + "```bash" + `
 clank pkg init [name]                        # new project manifest
-clank pkg add github.com/user/repo           # track default branch
-clank pkg add github.com/user/repo@v1.2.0    # pin a tag (re-add to change pin)
+clank pkg versions user/repo                 # list releases
+clank pkg add user/repo                      # newest release; prints use line + API
+clank pkg add user/repo@1.2.0                # 1.2.0 or later 1.x (re-add to change)
+clank pkg add user/repo@main                 # a branch, tag or full commit
+clank pkg add user/repo --as other-name      # when two packages share a name
 clank pkg add ./local/lib                    # local path dep
-clank pkg install                            # restore everything after clone
-clank pkg update [name]                      # move unpinned deps to latest
-clank pkg list                               # what's resolved (add --json)
+clank pkg install                            # after a clone or a manual edit
+clank pkg update [name]                      # newest release, same major version
+clank pkg list                               # what's in use (add --json)
 ` + "```" + `
+
+Versions in clank.pkg are full X.Y.Z minimums; ranges are errors. clank.lock
+pins exact commits: commit it, and don't edit it. Import only what your own
+clank.pkg declares; ` + "`[dev-deps]`" + ` (add ` + "`--dev`" + `) work only in ` + "`clank test`" + `.
 
 ## Debugging
 

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/compiler"
 	"github.com/dalurness/clank/internal/token"
 )
@@ -196,7 +197,10 @@ func New(mod *compiler.BytecodeModule) *VM {
 	}
 	vm.wordMap[applyWordID] = applyWord
 	// Set package-level variant names so ValueToString can resolve them
-	activeVariantNames = mod.VariantNames
+	activeVariantNames = make([]string, len(mod.VariantNames))
+	for i, name := range mod.VariantNames {
+		activeVariantNames[i] = ast.SourceName(name)
+	}
 	return vm
 }
 
@@ -1005,7 +1009,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			if name == "raise" && len(args) > 0 {
 				return vm.trap("E011", "uncaught raise: "+ValueToString(args[0]))
 			}
-			return vm.trap("E011", fmt.Sprintf("unhandled effect: %s", name))
+			return vm.trap("E011", fmt.Sprintf("unhandled effect: %s", ast.SourceName(name)))
 		}
 
 	case compiler.OpRESUME:
@@ -1092,7 +1096,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 				vm.dataStack = append(vm.dataStack[:firstArgPos], result)
 				return nil
 			}
-			return vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", methodName, typeTag))
+			return vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", ast.SourceName(methodName), ast.SourceName(typeTag)))
 		}
 		return vm.doCall(wordID)
 
@@ -1713,7 +1717,7 @@ func (vm *VM) dispatchMethodSync(methodName string, args []Value) (Value, error)
 		if result, ok, err := vm.defaultMethod(methodName, args); ok {
 			return result, err
 		}
-		return ValUnit(), vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", methodName, typeTag))
+		return ValUnit(), vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", ast.SourceName(methodName), ast.SourceName(typeTag)))
 	}
 	for _, arg := range args {
 		vm.push(arg)
@@ -2556,7 +2560,7 @@ func (vm *VM) trap(code, message string) *VMTrap {
 	word := "unknown"
 	var loc token.Loc
 	if vm.currentWord != nil {
-		word = vm.currentWord.Name
+		word = ast.SourceName(vm.currentWord.Name)
 		// ip is already past the failing instruction, so step back into it:
 		// the next one may belong to another line.
 		loc = vm.currentWord.LocAt(max(vm.ip-1, 0))

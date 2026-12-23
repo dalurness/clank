@@ -213,8 +213,11 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 - **Unqualified import**: `use foo (x, y)` — call as `x()`, `y()`
 - **Qualified import**: `use foo` — call as `foo.x()`, `foo.y()`
 - **Aliased import**: `use foo as f` — call as `f.x()`, `f.y()`
-- **Importing a type** automatically includes its constructors
+- **Importing a type** automatically includes its constructors, importing an effect its operations, and importing an interface its methods
 - **Visibility**: private by default, `pub` to export
+- **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it
+- **Type parameters**: an uppercase name in a signature that is no type of the file, of a module it uses or of the library is a type parameter (`T`, `Elem`)
+- **Duplicates**: defining a function, type, constructor or effect operation twice in one file is error **E309**
 - **Builtins need no import**: `print`, `show`, `map`, `filter`, etc. and all `std.*` modules are always available
 - **Cross-directory resolution**: modules resolve relative to the importing file, then fall back to the project root (entry file's directory)
 
@@ -259,6 +262,8 @@ match xs {
 
 At most one `..` per pattern; `..` alone discards the remainder, `..name`
 binds it as a list. Elements after the `..` match from the end of the list.
+
+A constructor in a pattern must belong to the matched value's type.
 
 **Matches must be exhaustive.** A value no arm covers is error **E308**,
 which names an example (`missing None`, `missing Some(false)`, `missing
@@ -419,13 +424,30 @@ version = "0.1.0"
 
 [deps]
 utils = { github = "user/clank-utils", version = "1.2.0" }
+nightly = { github = "user/nightly", rev = "main" }
+utils as other-utils = { github = "someone/utils", version = "0.3.0" }
 local-lib = { path = "../lib" }
+
+[dev-deps]
+check = { github = "user/check" }
 ```
 
 Dependencies come straight from GitHub URLs or local paths — no registry,
-no package manager account. `clank pkg add github.com/user/repo` fetches,
-caches, and records the dep in one step; `clank pkg install` restores
-everything after a fresh clone.
+no package manager account. `clank pkg add user/repo` picks the newest
+release, downloads it with everything it needs, and prints the `use` line and
+the exported functions. `clank pkg install` restores everything after a clone.
+
+- `version` is always one full `X.Y.Z` and means "this or later, same major".
+  The highest minimum anyone asks for is used, never something newer. Ranges
+  are errors. Two majors of one repository in one program are a conflict.
+- `rev` is one exact tag, branch or commit; with neither, the newest release
+  (or the default branch, if there are none), unless another package asks for
+  a version. A `rev` in your own `clank.pkg` overrides what packages ask for.
+- `clank.lock` records the commit and content hash of every package. Commit
+  it. `run`, `check` and `test` use exactly what it says and never change it;
+  `pkg add`, `install`, `update` and `remove` do.
+- `[dev-deps]` are importable only from `clank test`.
+- A program can import only what its own `clank.pkg` declares.
 
 Importing an external package uses the `&` sigil, keeping external names
 visually distinct from local modules. A package is one flat namespace —

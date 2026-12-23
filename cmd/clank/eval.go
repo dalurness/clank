@@ -16,6 +16,7 @@ import (
 	"github.com/dalurness/clank/internal/lexer"
 	"github.com/dalurness/clank/internal/loader"
 	"github.com/dalurness/clank/internal/parser"
+	"github.com/dalurness/clank/internal/pkg"
 	"github.com/dalurness/clank/internal/pretty"
 	"github.com/dalurness/clank/internal/token"
 	"github.com/dalurness/clank/internal/vm"
@@ -173,6 +174,7 @@ func cmdEval(req evalRequest) int {
 	if linked.Error != nil {
 		return reportError(req.jsonOut, structuredError{
 			Stage:   "link",
+			Code:    pkg.ErrorCode(linked.Error),
 			Message: withFloorHint(linked.Error.Error(), baseDir),
 		})
 	}

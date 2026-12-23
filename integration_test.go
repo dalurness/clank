@@ -124,15 +124,13 @@ func runProgram(source string, baseDir string) (string, error) {
 	// Link imports if baseDir is set
 	linked := desugared
 	if baseDir != "" {
-		// Check for package files map
-		var packageFiles map[string][]string
-		manifestPath := pkg.FindManifest(baseDir)
-		if manifestPath != "" {
-			if resolution, err := pkg.ResolvePackages(manifestPath, false); err == nil {
-				packageFiles = resolution.PackageFiles
+		var packages loader.PackageSource
+		if manifestPath := pkg.FindManifest(baseDir); manifestPath != "" {
+			packages = func() (*pkg.PackageResolution, error) {
+				return pkg.ResolvePackages(manifestPath, false)
 			}
 		}
-		result := loader.LinkWithPackages(desugared, baseDir, packageFiles)
+		result := loader.LinkWithPackages(desugared, baseDir, packages)
 		if result.Error != nil {
 			return "", result.Error
 		}
@@ -528,7 +526,7 @@ func TestPackageResolutionMetadata(t *testing.T) {
 		if !strings.HasPrefix(dep.Origin, "path:") {
 			t.Errorf("%s: expected path: origin, got %q", name, dep.Origin)
 		}
-		if len(resolution.PackageFiles[name]) == 0 {
+		if len(dep.Files) == 0 {
 			t.Errorf("%s: no source files resolved", name)
 		}
 	}

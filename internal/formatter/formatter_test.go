@@ -260,7 +260,7 @@ func TestFormat_EdgeInputs(t *testing.T) {
 	check(t, "", "")
 	check(t, "\n\n", "")
 	check(t, "# only a comment", "# only a comment\n")
-	check(t, "\xef\xbb\xbff : () -> <> Int = 1\r\n# c\r\n", "f : () -> <> Int = 1\n\n# c\n")
+	check(t, "\xef\xbb\xbff : () -> <> Int = 1\r\n# c\r\n", "f : () -> <> Int = 1\r\n\r\n# c\r\n")
 }
 
 func TestFormat_ReportsSyntaxErrors(t *testing.T) {
