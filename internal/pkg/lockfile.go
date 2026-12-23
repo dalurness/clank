@@ -3,9 +3,12 @@ package pkg
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"time"
 )
 
 // ClankVersion is written to the `clank` field of manifests created by
@@ -130,5 +133,17 @@ func writeFileAtomic(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return patiently(func() error { return os.Rename(tmp.Name(), path) })
+}
+
+// patiently repeats a file operation that is denied. Windows refuses to
+// replace a file while another process (a second clank, a virus scanner)
+// has it open, which is over in moments.
+func patiently(op func() error) error {
+	err := op()
+	for wait := time.Millisecond; runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) && wait < time.Second; wait *= 2 {
+		time.Sleep(wait)
+		err = op()
+	}
+	return err
 }

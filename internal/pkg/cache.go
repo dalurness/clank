@@ -101,7 +101,14 @@ func ensureCached(id, slug, commit, wantHash string, offline bool) (dir, hash st
 			}
 			return dir, hash, nil
 		}
-		recorded, _ := os.ReadFile(dir + ".hash")
+		var recorded []byte
+		readErr := patiently(func() (err error) {
+			recorded, err = os.ReadFile(dir + ".hash")
+			return err
+		})
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return "", "", readErr
+		}
 		if err == nil && hash == strings.TrimSpace(string(recorded)) {
 			return dir, hash, nil
 		}
@@ -147,7 +154,12 @@ func ensureCached(id, slug, commit, wantHash string, offline bool) (dir, hash st
 	if err := writeFileAtomic(dir+".hash", []byte(hash+"\n")); err != nil {
 		return "", "", err
 	}
-	if err := os.Rename(tmp, dir); err != nil {
+	if err := patiently(func() error {
+		if _, err := os.Stat(dir); err == nil {
+			return os.ErrExist // renaming onto it would only be denied
+		}
+		return os.Rename(tmp, dir)
+	}); err != nil {
 		// Another clank may have finished the same download first.
 		if got, hashErr := hashPackage(dir); hashErr == nil && got == hash {
 			return dir, hash, nil
