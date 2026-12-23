@@ -7,7 +7,7 @@
 # false
 # true
 
-main : () -> <io> () =
+main : () -> <io, exn> () =
   # Set and check
   let _ = env.set("CLANK_TEST_X", "clank_value")
   let _ = print(show(env.has("CLANK_TEST_X")))

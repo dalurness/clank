@@ -1,7 +1,7 @@
 # Test: environment failures (bad JSON, missing file, dead connection) raise
 # instead of trapping when a handler is installed, so programs can recover.
 
-try : (thunk: () -> <> Str) -> <> Str =
+try : (thunk: () -> <io, exn> Str) -> <io> Str =
   handle thunk() {
     return v -> v,
     raise msg resume _ -> "caught"

@@ -984,18 +984,18 @@ func TestListMatchExhaustiveness(t *testing.T) {
 
 	for _, tc := range cases {
 		var errs []TypeError
-		checkListMatchExhaustiveness(tc.expr, &errs)
-		gotWarning := false
+		checkMatchExhaustiveness(tc.expr, TList{Element: TInt}, map[string][]string{}, &errs)
+		gotError := false
 		for _, e := range errs {
-			if e.Code == "W400" {
-				gotWarning = true
+			if e.Code == "E308" {
+				gotError = true
 			}
 		}
-		if tc.exhaustive && gotWarning {
-			t.Errorf("%s: unexpected W400: %v", tc.name, errs)
+		if tc.exhaustive && gotError {
+			t.Errorf("%s: unexpected E308: %v", tc.name, errs)
 		}
-		if !tc.exhaustive && !gotWarning {
-			t.Errorf("%s: expected W400, got none", tc.name)
+		if !tc.exhaustive && !gotError {
+			t.Errorf("%s: expected E308, got none", tc.name)
 		}
 	}
 }

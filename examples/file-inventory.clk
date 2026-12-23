@@ -38,7 +38,7 @@ label : (kind: FileKind) -> <> Str =
 count-kind : (files: [Str], kind: FileKind) -> <> Int =
   len(filter(files, fn(f: Str) => classify(f) == kind))
 
-main : () -> <io> () =
+main : () -> <io, exn> () =
   let dir = ".."
   let files = fs.ls(dir)
   let total = len(files)
