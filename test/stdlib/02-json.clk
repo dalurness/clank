@@ -46,7 +46,7 @@ main : () -> <io, exn> () =
   let _ = print(show(merged))
 
   # Encode nested structures
-  let nested = {items: [1, [2, 3]], tag: "nested"}
+  let nested = {items: json.dec("[1, [2, 3]]"), tag: "nested"}
   let _ = print(show(cat(nested.items, [nested.tag])))
 
   # Get on non-record returns None

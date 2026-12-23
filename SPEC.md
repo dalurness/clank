@@ -95,11 +95,11 @@ Every function type includes an effect annotation: `T -> <effects> U`.
 ```
 <>              -- pure
 <io>            -- I/O (print, fs, http, proc, env)
-<exn[E]>        -- may raise E
+<exn>           -- may raise
 <async>         -- async operations (spawn, await, channels)
 ```
 
-Built-in effects: `io`, `exn[E]`, `async`. User-defined via `effect Name { op : T -> U }`. Effect aliases: `effect alias Pure = <>`.
+Built-in effects: `io`, `exn`, `async`. User-defined via `effect Name { op : T -> U }`. Effect aliases: `effect alias Pure = <>`.
 
 Effect rows are **inferred and enforced**, not decorative. Builtins carry
 their rows (`print : Str -> <io> ()`, `fs.read : Str -> <io, exn> Str`,
@@ -110,6 +110,18 @@ effect-polymorphic: `map : ([a], (a -> <e> b)) -> <e> [b]` propagates the
 callback's effect. Declaring more effects than you perform is allowed
 (`<> ⊆ <io>`); performing an undeclared effect is error **E401**. A `handle`
 that covers an operation discharges its effect from the row.
+
+`for` loops, `|>` pipelines, and every callback-taking builtin (`map`,
+`col.*`, `iter.*`, `ref-modify`, `spawn`, `select-wait`, ...) propagate the
+effects of the code they run. Three rules worth knowing:
+
+- Lazy `iter.*` combinators are charged where the iterator is built, although
+  the callback runs when it is pulled.
+- `div` and `mod` are pure: division by zero can be caught with a `raise` arm
+  but does not add `exn`. Likewise `<async>` already includes a closed channel
+  or a failed task, so `recv` and `await` do not add `exn`.
+- Registering a `srv.*` handler is pure; it runs under `srv.start`, and a
+  raise inside it becomes a 500 response.
 
 Each effect operation takes exactly one parameter — for multiple values,
 declare a tuple type and perform with a tuple: `put : ((Str, Str)) -> ()`,
@@ -223,14 +235,30 @@ match xs {
 
 At most one `..` per pattern; `..` alone discards the remainder, `..name`
 binds it as a list. Elements after the `..` match from the end of the list.
-A match on lists is exhaustive when a `[..rest]`-style arm (or `_`) covers
-all lengths not handled by fixed-length arms; otherwise you get W400.
+**Matches must be exhaustive.** A value no arm covers is error **E308**,
+which names an example (`missing None`, `missing Some(false)`, `missing
+[_, _]`). Nested patterns are checked too. Lists need a `[..rest]`-style arm
+for the lengths the fixed-length arms leave out; Int, Rat and Str literals
+always need a `_` or variable arm. The same applies to a refutable pattern in
+`let`. Over an `Any` subject whose arms have different shapes the checker
+cannot tell, so add a `_` arm.
+
+**Any.** Dynamic values (`json.dec`, iterators) have type `Any`, which fits
+everywhere and is not checked. A function declared to return `Any` may return
+different types from its branches; elsewhere branches must agree.
+
+**Ordering.** `<`, `<=`, `>`, `>=`, `cmp`, `col.sort`, `col.min` and `col.max`
+take two values of one type: numbers (Int and Rat mix), Str, Bool, and tuples
+and lists of those. Ordering functions is error **E205**.
 
 `col.sum`, `col.prod` and `iter.sum` return an `Int` while every element is
 one, and a `Rat` otherwise. The comparator of `col.sortby` returns an `Int`
 (negative, zero, positive) or an `Ordering`, so `fn(a, b) => cmp(a, b)` works.
 `json.dec` keeps whole numbers in the `Int` range exact; larger ones become
 the nearest `Rat`.
+
+| Category | Functions |
+|----------|-----------|
 | Tuples | `fst`, `snd`, `tuple.get` |
 | Concat | `concat` (`++` operator — works on strings and lists) |
 | Effects | `raise` |
@@ -262,7 +290,7 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 
 | Function | Signature | Purpose |
 |----------|-----------|---------|
-| `spawn` | `(() -> a) -> <async> Future[a]` | Spawn task (runs in parallel goroutine) |
+| `spawn` | `(() -> <e> a) -> <e, async> Future[a]` | Spawn task (runs in parallel goroutine) |
 | `await` | `Future[a] -> <async> a` | Wait for result |
 | `channel` | `Int -> <async> (Sender[a], Receiver[a])` | Create channel with buffer capacity n; `channel(0)` is a rendezvous channel (send blocks until a receiver is ready — real backpressure) |
 | `send` | `(Sender[a], a) -> <async> ()` | Send value (blocks when buffer full; raises `"channel closed"` if closed) |
@@ -270,12 +298,12 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 | `try-recv` | `Receiver[a] -> <async> Option[a]` | Non-blocking receive |
 | `recv-opt` | `Receiver[a] -> <async> Option[a]` | Blocking receive: `Some(v)`, or `None` once closed and drained — the idiomatic drain loop |
 | `iter-recv` | `Receiver[a] -> <async> Iterator[a]` | Channel as lazy iterator (receivers also work directly in `for x in rx` and all `iter.*` combinators) |
-| `select-wait` | `[(source, a -> b)] -> <async> b` | Block until first ready arm; source is a `Receiver` (handler gets value), `Future` (handler gets result), or `Int` timeout in ms (handler gets `()`). Raises `"channel closed"` if every channel arm closes with no timeout arm |
+| `select-wait` | `[(source, a -> <e> b)] -> <e, async> b` | Block until first ready arm; source is a `Receiver` (handler gets value), `Future` (handler gets result), or `Int` timeout in ms (handler gets `()`). Raises `"channel closed"` if every channel arm closes with no timeout arm |
 | `close-sender` | `Sender[a] -> <async> ()` | Close sender half (wakes blocked senders/receivers) |
 | `close-receiver` | `Receiver[a] -> <async> ()` | Close receiver half |
 | `sleep` | `Int -> <async> ()` | Sleep milliseconds (interruptible) |
-| `task-group` | `(() -> a) -> <async> a` | Structured concurrency (cancels children on failure) |
-| `shield` | `(() -> a) -> <async> a` | Cancellation protection |
+| `task-group` | `(() -> <e> a) -> <e, async> a` | Structured concurrency (cancels children on failure) |
+| `shield` | `(() -> <e> a) -> <e, async> a` | Cancellation protection |
 | `http.set-timeout` | `Int -> <io> ()` | Set HTTP timeout in ms (default: 30000) |
 
 ### Mutable State (Refs & TVars)
@@ -288,7 +316,7 @@ Refs are mutable reference cells. TVars are transactional variables for STM.
 | `ref-read` | `Ref[a] -> a` | Read current value |
 | `ref-write` | `(Ref[a], a) -> ()` | Overwrite value |
 | `ref-cas` | `(Ref[a], a, a) -> (Bool, a)` | Compare-and-swap: if current == expected, set new; returns (success, old) |
-| `ref-modify` | `(Ref[a], (a) -> a) -> a` | Apply function to ref value, return new value |
+| `ref-modify` | `(Ref[a], a -> <e> a) -> <e> a` | Apply function to ref value, return new value |
 | `ref-close` | `Ref[a] -> ()` | Close ref (affine cleanup) |
 | `ref-swap` | `(Ref[a], a) -> a` | Swap value, return old |
 | `tvar-new` | `a -> TVar[a]` | Create transactional variable |
@@ -296,20 +324,22 @@ Refs are mutable reference cells. TVars are transactional variables for STM.
 | `tvar-write` | `(TVar[a], a) -> ()` | Write (inside `atomically`) |
 | `tvar-take` | `TVar[a] -> a` | Take value (empties cell) |
 | `tvar-put` | `(TVar[a], a) -> ()` | Put value (cell must be empty) |
-| `atomically` | `(() -> a) -> a` | Run STM transaction |
-| `or-else` | `(() -> a, () -> a) -> a` | Try first, fall back to second on `retry()` |
+| `atomically` | `(() -> <e> a) -> <e> a` | Run STM transaction |
+| `or-else` | `(() -> <e> a, () -> <f> a) -> <e, f> a` | Try first, fall back to second on `retry()` |
 | `retry` | `() -> a` | Abort current STM branch |
 
 ### Common Types
 
-`Option` and `Ordering` are used by many builtins but must be declared in your program if you pattern match on them:
+`Option` and `Ordering` are built in: construct them and match on them without declaring them.
 
 ```
 type Option<a> = Some(a) | None
 type Ordering = Lt | Eq_ | Gt
 ```
 
-Functions that return `Option`: `json.get`, `env.get`, `col.nth`, `col.find`, `iter.find`, `iter.first`, `iter.last`, `iter.nth`, `iter.min`, `iter.max`, `str.int`, `str.rat`, `cli.get`, `cli.pos`, `try-recv`, `recv-opt`.
+Functions that return `Option`: `json.get`, `env.get`, `col.nth`, `col.find`, `iter.find`, `iter.first`, `iter.last`, `iter.nth`, `iter.min`, `iter.max`, `str.int`, `str.rat`, `cli.get`, `cli.pos`, `try-recv`, `recv-opt`. Unwrap the result before using it: `col.nth(xs, 0) + 1` is a type error. By contrast `head`, `get`, `str.get`, `col.min` and `col.max` stop the program when there is no such element, and `str.idx`/`str.ridx` return -1.
+
+Record results: `proc.run` returns `{code: Int, stdout: Str, stderr: Str}`, the `http` calls `{status: Int, body: Str, headers: [(Str, Str)]}`, and `dt` functions `{year, month, day, hour, min, sec: Int, tz: Str}`.
 
 ### Error Handling
 
@@ -379,7 +409,7 @@ area : (s: Shape) -> <> Rat =
     Rect(w, h) => w * h
   }
 
-main : () -> <io> () =
+main : () -> <io, exn> () =
   let shapes = [Circle(5.0), Rect(3.0, 4.0)]
   let areas = map(shapes, fn(s) => area(s))
   for a in areas do print("area: ${a}")
