@@ -365,15 +365,14 @@ version = "0.1.0"
 entry = "main"
 
 [deps]
-std = "0.1"
-net-http = "1.2"
+net-http = { github = "user/net-http", version = "1.2.0" }
 ```
 
 Fields:
 - `name`: package identifier (lowercase, hyphens allowed)
 - `version`: semver version
 - `entry`: module containing `main` function (for executables)
-- `deps`: dependency map (name → version constraint)
+- `deps`: dependencies (name → GitHub repository or path; see [tooling-spec.md §6](tooling-spec.md))
 
 ### 7.2 Directory Layout
 

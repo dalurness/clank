@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/dalurness/clank/internal/ast"
@@ -198,37 +197,56 @@ Examples:
 
 Subcommands:
   init [<name>]          Create a new clank.pkg in the current directory
-  add <target>           Add a dependency (github URL, slug, or local path)
-  install                Fetch + resolve + lockfile + lint for a clean clone
-  update [<name>]        Update unpinned github deps to their latest snapshot
-  list                   List resolved dependencies (direct + transitive)
-  remove <name>          Remove a dependency from the manifest
+  add <target>           Add a dependency (GitHub repository or local path)
+  install                Download what clank.lock lists; bring it up to date
+  update [<name>]        Move dependencies to their newest compatible release
+  list                   List every package the project uses
+  versions <repo>        List a repository's releases
+  remove <name>          Remove a dependency
+
+clank.pkg says what the project needs; clank.lock records the exact commit
+and content hash of every package. Commit both. Only add, install, update
+and remove change them. run, check, test and list use exactly what is
+locked, downloading it if it isn't cached.
+
+Environment:
+  GITHUB_TOKEN       Read private repositories (sent to github.com only)
+  CLANK_OFFLINE=1    Never download anything
 
 See 'clank pkg <subcommand> --help' for details.
 `,
 
-	"pkg update": `clank pkg update [<name>] [--dev]
+	"pkg update": `clank pkg update [<name>]
 
-Re-fetch unpinned GitHub dependencies (those added without @<ref>)
-from their default branch, refresh the cache, and rewrite
-clank.lock. With <name>, only that dependency is updated.
+Move the project's GitHub dependencies, or just <name>, to the newest
+release with the same major version, and rewrite clank.pkg and clank.lock.
+Dependencies without a version move to the newest release, or the newest
+commit of the default branch if there are no releases. A dependency on a
+branch ('rev') moves to that branch's newest commit.
 
-Pinned dependencies are skipped — change a pin by re-adding:
+A new major version is reported but never applied. To accept it:
 
-  clank pkg add github.com/user/repo@v2.0.0
+  clank pkg add user/repo@2.0.0
 
 Flags:
-  --dev     Include dev-deps
+  --json    Structured output
 `,
 
-	"pkg list": `clank pkg list [--dev]
+	"pkg list": `clank pkg list
 
-List every dependency the project resolves, direct and transitive,
-with version and source. Deps declared in clank.pkg but absent
-from the cache are flagged MISSING (fix with 'clank pkg install').
+List every package the project uses, direct and transitive, with its
+version, commit and source. Fails if clank.lock doesn't match clank.pkg.
 
 Flags:
-  --dev     Include dev-deps
+  --json    Structured output
+`,
+
+	"pkg versions": `clank pkg versions <user/repo | dependency name>
+
+List a GitHub repository's releases (tags like v1.2.3), newest first, and
+mark the one this project has locked.
+
+Flags:
   --json    Structured output
 `,
 
@@ -243,44 +261,47 @@ a '>= <version>' floor under the 'clank' field. On a dev build the
 field is omitted.
 `,
 
-	"pkg add": `clank pkg add <target> [--dev]
+	"pkg add": `clank pkg add <target> [--as <name>] [--dev]
 
-Add a dependency. The target is one positional — no flags for name,
-version, path, or source. Clank infers everything from the target:
+Add a dependency, download it and everything it needs, and print how to
+import it and what it exports. Adding one that is already there changes
+its version.
 
-  clank pkg add github.com/user/repo          latest from default branch
-  clank pkg add github.com/user/repo@v1.2.3   pinned tag
-  clank pkg add user/repo                     bare slug form
-  clank pkg add https://github.com/user/repo  URL form
-  clank pkg add git@github.com:user/repo.git  SSH form
+  clank pkg add user/repo                     newest release
+  clank pkg add user/repo@1.2.0               1.2.0, or later 1.x if needed
+  clank pkg add user/repo@main                a branch, tag or full commit
+  clank pkg add https://github.com/user/repo  URL and SSH forms also work
   clank pkg add ./libs/util                   local path
 
-For github targets, the package is fetched immediately into
-~/.clank/cache/, its own clank.pkg is parsed, and its declared
-'name' becomes the dep key in your manifest. No --name required.
+A repository without releases is recorded at its default branch's newest
+commit. If anything fails, clank.pkg and clank.lock are left unchanged.
 
 Flags:
-  --dev     Add to [dev-deps] instead of [deps]
+  --as <name>   Import it as <name>, when two packages share a name
+  --dev         Add to [dev-deps]: only 'clank test' can use it
+  --json        Structured output
 `,
 
-	"pkg install": `clank pkg install [--dev]
+	"pkg install": `clank pkg install [--locked] [--offline]
 
-Post-clone installer. Reads clank.pkg, fetches any GitHub deps
-missing from the cache, resolves the full module graph, writes
-clank.lock, and runs package-level lint (duplicate-pub-name)
-against each resolved dep.
-
-This is the single command to run after cloning a project — it
-covers what used to be 'install', 'resolve', and 'verify'.
+Download every package the project needs, including [dev-deps], and check
+them against clank.lock. Run it after cloning a project, or after editing
+clank.pkg by hand. Versions that are already locked don't move; clank.lock
+changes only where clank.pkg asks for something else.
 
 Flags:
-  --dev     Include dev-deps
+  --locked    Fail instead of changing clank.lock (use this in CI)
+  --offline   Use only packages that are already downloaded
+  --json      Structured output
 `,
 
 	"pkg remove": `clank pkg remove <name> [--dev]
 
-Remove a dependency from clank.pkg by name. --dev removes from
-the [dev-deps] section instead of [deps].
+Remove a dependency by its import name, and drop packages that only it
+needed from clank.lock. --dev looks only in [dev-deps].
+
+Flags:
+  --json    Structured output
 `,
 
 	"skill": `clank skill [show|install] [--user]
@@ -408,7 +429,7 @@ func run() int {
 				return 1
 			}
 			continue
-		case "--rule", "--filter", "--name", "--entry", "--path", "--version", "--github":
+		case "--rule", "--filter", "--name", "--entry", "--path", "--version", "--github", "--as":
 			if i+1 < len(rawArgs) {
 				if rawArgs[i] == "--rule" {
 					ruleFlags = append(ruleFlags, rawArgs[i+1])
@@ -417,7 +438,7 @@ func run() int {
 			}
 		case "--pretty":
 			prettyMode = true
-		case "--dev", "--all", "--yes":
+		case "--dev", "--all", "--yes", "--locked", "--offline":
 			// boolean flags for pkg/test/doc — just consume
 		case "--help", "-h":
 			// Don't dispatch to top-level usage here — let it fall
@@ -619,6 +640,7 @@ func run() int {
 		if checkLinked.Error != nil {
 			return reportError(jsonOut, structuredError{
 				Stage:   "link",
+				Code:    pkg.ErrorCode(checkLinked.Error),
 				Message: withFloorHint(checkLinked.Error.Error(), baseDir),
 			})
 		}
@@ -629,6 +651,7 @@ func run() int {
 		if linked.Error != nil {
 			return reportError(jsonOut, structuredError{
 				Stage:   "link",
+				Code:    pkg.ErrorCode(linked.Error),
 				Message: withFloorHint(linked.Error.Error(), baseDir),
 			})
 		}
@@ -656,36 +679,9 @@ func run() int {
 			}
 			return 1
 		}
-		exitCode := cmdRun(linked.Program, programArgs, jsonOut)
-		if exitCode == 0 {
-			// Stamp the lockfile with the running binary's version so the
-			// project records which clank actually executed it. Scoped to
-			// projects (has a clank.pkg) — single-file scripts don't get
-			// a surprise lockfile dropped next to them.
-			if manifestPath := pkg.FindManifest(baseDir); manifestPath != "" {
-				_ = pkg.TouchLockfileVersion(filepath.Dir(manifestPath), Version)
-			}
-		}
-		return exitCode
+		return cmdRun(linked.Program, programArgs, jsonOut)
 	}
 	return 0
-}
-
-// resolvePackageFiles checks for a clank.pkg manifest and resolves the
-// package file map if one exists. The return value maps each dep package
-// name to the list of .clk files in its src/ tree — the loader loads all
-// of them and merges their pub symbols into a single flat namespace per
-// package. Returns nil if no manifest found.
-func resolvePackageFiles(baseDir string) map[string][]string {
-	manifestPath := pkg.FindManifest(baseDir)
-	if manifestPath == "" {
-		return nil
-	}
-	resolution, err := pkg.ResolvePackages(manifestPath, false)
-	if err != nil {
-		return nil
-	}
-	return resolution.PackageFiles
 }
 
 // makeEffectAliasResolver builds a ModuleEffectAliasResolver that parses
@@ -1495,7 +1491,7 @@ func cmdTest(args []string, jsonOut bool, rawArgs []string) int {
 		// Link imports for this test file
 		absFile, _ := filepath.Abs(file)
 		fileDir := filepath.Dir(absFile)
-		linked := loader.LinkWithPackages(program, fileDir, resolvePackageFiles(fileDir))
+		linked := loader.LinkWithPackages(program, fileDir, resolveTestPackages(fileDir))
 		if linked.Error != nil {
 			fmt.Fprintf(os.Stderr, "warning: %s: link error: %v\n", file, linked.Error)
 			continue
@@ -1519,6 +1515,9 @@ func cmdTest(args []string, jsonOut bool, rawArgs []string) int {
 		// For each test, we compile and execute a program where the test body
 		// replaces main. All other top-levels (definitions, types, impls) are kept.
 		baseTops := linked.Program.TopLevels
+		// Linking binds references to external packages, so run the linked
+		// test bodies, not the ones parsed above.
+		tests = testrunner.FilterTests(testrunner.DiscoverTests(*linked.Program, moduleName), filterFlag)
 		evalFn := func(expr ast.Expr) error {
 			// Build a program with all definitions + a main that runs the test body
 			var testTops []ast.TopLevel
@@ -1604,474 +1603,6 @@ func cmdTest(args []string, jsonOut bool, rawArgs []string) int {
 
 	if ok {
 		return 0
-	}
-	return 1
-}
-
-// ── Pkg subcommand ──
-
-// cmdPkg implements: clank pkg <init|add|install|update|list|remove>
-//
-// `resolve` and `verify` were folded into `install` — both used to produce
-// state that made deps importable, but the split confused first-time
-// users. `install` now does fetch + resolve + lockfile + lint in one
-// step, and `add` does the same when given a new target.
-func cmdPkg(args []string, jsonOut bool, rawArgs []string) int {
-	if len(args) == 0 {
-		fmt.Fprintf(os.Stderr, "usage: clank pkg <init|add|install|update|list|remove>\nSee `clank pkg <subcommand> --help` for details.\n")
-		return 1
-	}
-
-	subCmd := args[0]
-	subArgs := args[1:]
-
-	switch subCmd {
-	case "init":
-		return cmdPkgInit(subArgs, jsonOut, rawArgs)
-	case "add":
-		return cmdPkgAdd(subArgs, jsonOut, rawArgs)
-	case "remove":
-		return cmdPkgRemove(subArgs, jsonOut, rawArgs)
-	case "install":
-		return cmdPkgInstall(jsonOut, rawArgs)
-	case "update":
-		return cmdPkgUpdate(subArgs, jsonOut, rawArgs)
-	case "list":
-		return cmdPkgList(jsonOut, rawArgs)
-	default:
-		fmt.Fprintf(os.Stderr, "unknown pkg subcommand: %s\nsee `clank pkg --help`\n", subCmd)
-		return 1
-	}
-}
-
-func cmdPkgInit(args []string, jsonOut bool, rawArgs []string) int {
-	// `clank pkg init <name>` — positional name, falling back to the
-	// directory's base name inside PkgInit when omitted.
-	var name string
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			name = a
-			break
-		}
-	}
-	entry := getFlagValue(rawArgs, "--entry")
-
-	result := pkg.PkgInit(pkg.PkgInitOptions{
-		Name:  name,
-		Entry: entry,
-		Dir:   ".",
-	})
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":            result.Ok,
-			"package":       result.Package,
-			"created_files": result.CreatedFiles,
-			"error":         result.Error,
-		})
-	} else {
-		if result.Ok {
-			fmt.Printf("Initialized package '%s'\n", result.Package)
-			for _, f := range result.CreatedFiles {
-				fmt.Printf("  created %s\n", f)
-			}
-		} else {
-			fmt.Fprintf(os.Stderr, "Error: %s\n", result.Error)
-			return 1
-		}
-	}
-	return 0
-}
-
-// cmdPkgAdd implements: clank pkg add <target> [--dev]
-//
-// The target is one positional: a github slug (user/repo), a GitHub
-// URL (https/ssh), or a local path (./libs/util). Github targets are
-// fetched eagerly, cached, and the dep is keyed by its own manifest's
-// declared name — no --name flag needed.
-func cmdPkgAdd(args []string, jsonOut bool, rawArgs []string) int {
-	// Drop flags from positional args (main's flag loop already consumed
-	// known flags but leaves them in args).
-	var positional []string
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		positional = append(positional, a)
-	}
-	if len(positional) == 0 {
-		msg := "usage: clank pkg add <target>\n  target: github.com/user/repo, user/repo, git@github.com:user/repo, or ./path"
-		if jsonOut {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			enc.Encode(map[string]interface{}{"ok": false, "error": msg})
-		} else {
-			fmt.Fprintf(os.Stderr, "%s\n", msg)
-		}
-		return 1
-	}
-
-	target := positional[0]
-	result := pkg.PkgAddFromTarget(target, hasFlag(rawArgs, "--dev"), ".")
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":         result.Ok,
-			"name":       result.Name,
-			"section":    result.Section,
-			"constraint": result.Constraint,
-			"path":       result.Path,
-			"github":     result.GitHub,
-			"updated":    result.Updated,
-			"error":      result.Error,
-		})
-		if !result.Ok {
-			return 1
-		}
-		return 0
-	}
-
-	if !result.Ok {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", result.Error)
-		return 1
-	}
-	var desc string
-	switch {
-	case result.GitHub != "" && result.Constraint != "*":
-		desc = fmt.Sprintf(`{ github = "%s", version = "%s" }`, result.GitHub, result.Constraint)
-	case result.GitHub != "":
-		desc = fmt.Sprintf(`{ github = "%s" }`, result.GitHub)
-	case result.Path != "":
-		desc = fmt.Sprintf(`{ path = "%s" }`, result.Path)
-	default:
-		desc = fmt.Sprintf(`"%s"`, result.Constraint)
-	}
-	verb := "Added"
-	if result.Updated {
-		verb = "Updated"
-	}
-	fmt.Printf("%s %s = %s in [%s]\n", verb, result.Name, desc, result.Section)
-	return 0
-}
-
-// cmdPkgRemove implements: clank pkg remove <name> [--dev]
-func cmdPkgRemove(args []string, jsonOut bool, rawArgs []string) int {
-	var positional []string
-	for _, a := range args {
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		positional = append(positional, a)
-	}
-	if len(positional) == 0 {
-		msg := "usage: clank pkg remove <name>"
-		if jsonOut {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			enc.Encode(map[string]interface{}{"ok": false, "error": msg})
-		} else {
-			fmt.Fprintf(os.Stderr, "%s\n", msg)
-		}
-		return 1
-	}
-
-	result := pkg.PkgRemove(pkg.PkgRemoveOptions{
-		Name: positional[0],
-		Dev:  hasFlag(rawArgs, "--dev"),
-		Dir:  ".",
-	})
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":      result.Ok,
-			"name":    result.Name,
-			"section": result.Section,
-			"error":   result.Error,
-		})
-	} else {
-		if result.Ok {
-			fmt.Printf("Removed %s from [%s]\n", result.Name, result.Section)
-		} else {
-			fmt.Fprintf(os.Stderr, "Error: %s\n", result.Error)
-			return 1
-		}
-	}
-	return 0
-}
-
-// cmdPkgInstall implements the collapsed post-clone install flow.
-// One command: fetch missing GitHub deps, resolve the full module graph,
-// rewrite the lockfile, and run package-level lint (duplicate-pub-name)
-// against each resolved dep. This replaces what used to be three
-// separate commands (install/resolve/verify) with overlapping
-// responsibilities.
-func cmdPkgInstall(jsonOut bool, rawArgs []string) int {
-	// Step 1: fetch any missing GitHub deps into the global cache.
-	installResult := pkg.PkgInstall(pkg.PkgInstallOptions{
-		Dev: hasFlag(rawArgs, "--dev"),
-		Dir: ".",
-	})
-	if !installResult.Ok {
-		return pkgInstallError(jsonOut, installResult.Error)
-	}
-
-	// Step 2: resolve the module graph. This picks up everything in
-	// ~/.clank/cache/ that matches the manifest.
-	manifestPath := pkg.FindManifest(".")
-	if manifestPath == "" {
-		return pkgInstallError(jsonOut, "No clank.pkg found in current directory or any parent")
-	}
-	resolution, err := pkg.ResolvePackages(manifestPath, hasFlag(rawArgs, "--dev"))
-	if err != nil {
-		return pkgInstallError(jsonOut, err.Error())
-	}
-
-	// Step 3: write the lockfile.
-	if _, err := pkg.WriteLockfile(manifestPath, hasFlag(rawArgs, "--dev")); err != nil {
-		return pkgInstallError(jsonOut, "writing lockfile: "+err.Error())
-	}
-
-	// Step 4: run the package-level linter across each resolved dep.
-	// Duplicate-pub-name collisions within a single dep turn into
-	// install-time errors so consumers never hit them at use site.
-	var lintIssues []string
-	for _, dep := range resolution.Packages {
-		diags := linter.LintPackage(dep.Files)
-		for _, d := range diags {
-			lintIssues = append(lintIssues, fmt.Sprintf("[%s] %s: %s", dep.Name, d.Code, d.Message))
-		}
-	}
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		installed := make([]map[string]interface{}, len(installResult.Installed))
-		for i, p := range installResult.Installed {
-			installed[i] = map[string]interface{}{
-				"name":    p.Name,
-				"version": p.Version,
-				"github":  p.GitHub,
-				"path":    p.Path,
-			}
-		}
-		resolved := make([]map[string]interface{}, len(resolution.Packages))
-		for i, p := range resolution.Packages {
-			resolved[i] = map[string]interface{}{
-				"name":    p.Name,
-				"version": p.Manifest.Version,
-				"path":    p.Path,
-				"files":   p.Files,
-			}
-		}
-		enc.Encode(map[string]interface{}{
-			"ok":          true,
-			"installed":   installed,
-			"resolved":    resolved,
-			"lint_issues": lintIssues,
-		})
-		if len(lintIssues) > 0 {
-			return 1
-		}
-		return 0
-	}
-
-	if len(installResult.Installed) == 0 && len(resolution.Packages) == 0 {
-		fmt.Println("No dependencies to install.")
-	} else {
-		for _, p := range installResult.Installed {
-			fmt.Printf("Installed %s@%s from %s\n", p.Name, p.Version, p.GitHub)
-		}
-		fmt.Printf("Resolved %d package(s), wrote clank.lock.\n", len(resolution.Packages))
-	}
-	if len(lintIssues) > 0 {
-		fmt.Fprintf(os.Stderr, "\nPackage lint issues found:\n")
-		for _, issue := range lintIssues {
-			fmt.Fprintf(os.Stderr, "  %s\n", issue)
-		}
-		return 1
-	}
-	return 0
-}
-
-// cmdPkgUpdate implements: clank pkg update [<name>] [--dev]
-//
-// Re-fetches unpinned GitHub deps from their default branch, refreshes
-// the cache and lockfile, and reports what moved. Pinned deps are left
-// alone — change a pin with `clank pkg add user/repo@<ref>`.
-func cmdPkgUpdate(args []string, jsonOut bool, rawArgs []string) int {
-	var name string
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			name = a
-			break
-		}
-	}
-
-	result := pkg.PkgUpdate(pkg.PkgUpdateOptions{
-		Name: name,
-		Dev:  hasFlag(rawArgs, "--dev"),
-		Dir:  ".",
-	})
-
-	if jsonOut {
-		updated := make([]map[string]interface{}, len(result.Updated))
-		for i, u := range result.Updated {
-			updated[i] = map[string]interface{}{
-				"name":        u.Name,
-				"github":      u.GitHub,
-				"old_version": u.OldVersion,
-				"new_version": u.NewVersion,
-				"changed":     u.Changed,
-			}
-		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":      result.Ok,
-			"updated": updated,
-			"skipped": result.Skipped,
-			"error":   result.Error,
-		})
-		if !result.Ok {
-			return 1
-		}
-		return 0
-	}
-
-	if !result.Ok {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", result.Error)
-		return 1
-	}
-	if len(result.Updated) == 0 && len(result.Skipped) == 0 {
-		fmt.Println("No GitHub dependencies to update.")
-		return 0
-	}
-	for _, u := range result.Updated {
-		switch {
-		case u.Changed && u.OldVersion != "":
-			fmt.Printf("Updated %s: %s -> %s\n", u.Name, u.OldVersion, u.NewVersion)
-		case u.Changed:
-			fmt.Printf("Updated %s to %s\n", u.Name, u.NewVersion)
-		default:
-			fmt.Printf("Refreshed %s (still %s)\n", u.Name, u.NewVersion)
-		}
-	}
-	for _, s := range result.Skipped {
-		fmt.Printf("Skipped %s (pinned — use `clank pkg add <repo>@<ref>` to change the pin)\n", s)
-	}
-	return 0
-}
-
-// cmdPkgList implements: clank pkg list [--dev]
-//
-// Shows every dependency the project resolves to, direct and transitive,
-// with versions and where they came from.
-func cmdPkgList(jsonOut bool, rawArgs []string) int {
-	manifestPath := pkg.FindManifest(".")
-	if manifestPath == "" {
-		return pkgInstallError(jsonOut, "No clank.pkg found in current directory or any parent")
-	}
-	manifest, err := pkg.LoadManifest(manifestPath)
-	if err != nil {
-		return pkgInstallError(jsonOut, err.Error())
-	}
-	includeDev := hasFlag(rawArgs, "--dev")
-	resolution, err := pkg.ResolvePackages(manifestPath, includeDev)
-	if err != nil {
-		return pkgInstallError(jsonOut, err.Error())
-	}
-
-	direct := make(map[string]pkg.Dependency)
-	for k, v := range manifest.Deps {
-		direct[k] = v
-	}
-	if includeDev {
-		for k, v := range manifest.DevDeps {
-			direct[k] = v
-		}
-	}
-	resolvedNames := make(map[string]bool)
-
-	type row struct {
-		Name       string `json:"name"`
-		Version    string `json:"version"`
-		Source     string `json:"source"`
-		Direct     bool   `json:"direct"`
-		Constraint string `json:"constraint,omitempty"`
-		Path       string `json:"path"`
-	}
-	var rows []row
-	for _, p := range resolution.Packages {
-		resolvedNames[p.Name] = true
-		src := p.Origin
-		if src == "" {
-			src = "path"
-		}
-		constraint := ""
-		d, isDirect := direct[p.Name]
-		if isDirect {
-			constraint = d.Constraint
-		}
-		rows = append(rows, row{
-			Name:       p.Name,
-			Version:    p.Manifest.Version,
-			Source:     src,
-			Direct:     isDirect,
-			Constraint: constraint,
-			Path:       p.Path,
-		})
-	}
-
-	// Deps declared in the manifest but not resolvable right now.
-	var missing []string
-	for name := range direct {
-		if !resolvedNames[name] {
-			missing = append(missing, name)
-		}
-	}
-	sort.Strings(missing)
-
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{
-			"ok":       true,
-			"packages": rows,
-			"missing":  missing,
-		})
-		return 0
-	}
-
-	if len(rows) == 0 && len(missing) == 0 {
-		fmt.Println("No dependencies.")
-		return 0
-	}
-	for _, r := range rows {
-		kind := "direct"
-		if !r.Direct {
-			kind = "transitive"
-		}
-		fmt.Printf("%s@%s  %s  (%s)\n", r.Name, r.Version, r.Source, kind)
-	}
-	for _, name := range missing {
-		fmt.Printf("%s  MISSING — run `clank pkg install`\n", name)
-	}
-	return 0
-}
-
-func pkgInstallError(jsonOut bool, msg string) int {
-	if jsonOut {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		enc.Encode(map[string]interface{}{"ok": false, "error": msg})
-	} else {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
 	}
 	return 1
 }

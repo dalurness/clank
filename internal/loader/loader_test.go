@@ -9,6 +9,7 @@ import (
 	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/lexer"
 	"github.com/dalurness/clank/internal/parser"
+	"github.com/dalurness/clank/internal/pkg"
 )
 
 // writeFile creates a file (and parents) under dir.
@@ -49,6 +50,23 @@ func definitionNames(p *ast.Program) map[string]bool {
 	return names
 }
 
+// packagesOf builds a resolution in which every package, and the project,
+// can import every package.
+func packagesOf(files map[string][]string) PackageSource {
+	return func() (*pkg.PackageResolution, error) {
+		imports := map[string]string{}
+		res := &pkg.PackageResolution{Imports: imports, DevOnly: map[string]bool{}}
+		for name, list := range files {
+			imports[name] = "path:/" + name
+			res.Packages = append(res.Packages, pkg.ResolvedDep{
+				ID: "path:/" + name, Name: name, Files: list, Imports: imports,
+				Path: filepath.Dir(packageSrcRoot(list[0])),
+			})
+		}
+		return res, nil
+	}
+}
+
 func TestLinkExternalPackageFlatMerge(t *testing.T) {
 	tmp := t.TempDir()
 	a := writeFile(t, tmp, "pkg/src/greet.clk", `
@@ -66,37 +84,41 @@ use &mylib
 main : () -> <> Str =
   mylib.greet("x")
 `)
-	result := LinkWithPackages(program, tmp, map[string][]string{"mylib": {a, b}})
+	result := LinkWithPackages(program, tmp, packagesOf(map[string][]string{"mylib": {a, b}}))
 	if result.Error != nil {
 		t.Fatalf("link error: %v", result.Error)
 	}
 	defs := definitionNames(result.Program)
-	if !defs["greet"] || !defs["farewell"] {
+	if !defs["mylib::greet"] || !defs["mylib::farewell"] {
 		t.Errorf("expected both package files merged, got defs %v", defs)
 	}
 
-	// The qualified use decl should have its import list filled with all
-	// merged pub names so the compiler can register mylib.greet etc.
-	for _, tl := range result.Program.TopLevels {
-		use, ok := tl.(ast.TopUseDecl)
-		if !ok || !use.External {
-			continue
-		}
-		var names []string
-		for _, imp := range use.Imports {
-			names = append(names, imp.Name)
-		}
-		joined := strings.Join(names, ",")
-		if !strings.Contains(joined, "greet") || !strings.Contains(joined, "farewell") {
-			t.Errorf("qualified external use not expanded: imports = %v", names)
+	// The qualified call is bound straight to the package's function.
+	if got := calledFunction(t, result.Program, "main"); got != "mylib::greet" {
+		t.Errorf("mylib.greet bound to %q", got)
+	}
+}
+
+// calledFunction returns the name a definition's body calls.
+func calledFunction(t *testing.T, p *ast.Program, def string) string {
+	t.Helper()
+	for _, tl := range p.TopLevels {
+		if d, ok := tl.(ast.TopDefinition); ok && d.Name == def {
+			if call, ok := d.Body.(ast.ExprApply); ok {
+				if v, ok := call.Fn.(ast.ExprVar); ok {
+					return v.Name
+				}
+			}
+			t.Fatalf("%s is not a plain call: %#v", def, d.Body)
 		}
 	}
+	t.Fatalf("no definition %s", def)
+	return ""
 }
 
 func TestLinkExternalPackageInternalQualifiedUse(t *testing.T) {
 	// A package file uses another file of the same package with qualified
-	// access (`use util` + `util.shout`). The internal use decl must be
-	// expanded so the compiler can register the dotted name.
+	// access (`use util` + `util.shout`).
 	tmp := t.TempDir()
 	util := writeFile(t, tmp, "pkg/src/util.clk", `
 pub shout : (s: Str) -> <> Str =
@@ -106,7 +128,7 @@ pub shout : (s: Str) -> <> Str =
 use util
 
 pub greet : (name: Str) -> <> Str =
-  util.shout("hi " ++ name)
+  util.shout(name)
 `)
 
 	program := parseSource(t, `
@@ -115,25 +137,13 @@ use &mylib (greet)
 main : () -> <> Str =
   greet("x")
 `)
-	result := LinkWithPackages(program, tmp, map[string][]string{"mylib": {main, util}})
+	result := LinkWithPackages(program, tmp, packagesOf(map[string][]string{"mylib": {main, util}}))
 	if result.Error != nil {
 		t.Fatalf("link error: %v", result.Error)
 	}
 
-	// The internal `use util` decl must survive with imports filled.
-	found := false
-	for _, tl := range result.Program.TopLevels {
-		use, ok := tl.(ast.TopUseDecl)
-		if !ok || use.External || len(use.Path) != 1 || use.Path[0] != "util" {
-			continue
-		}
-		found = true
-		if len(use.Imports) == 0 {
-			t.Error("internal qualified use not expanded — util.shout would not resolve")
-		}
-	}
-	if !found {
-		t.Error("internal use decl was dropped")
+	if got := calledFunction(t, result.Program, "mylib::greet"); got != "mylib::shout" {
+		t.Errorf("util.shout bound to %q", got)
 	}
 }
 
@@ -158,15 +168,15 @@ use &pkg-a (top)
 main : () -> <> Str =
   top()
 `)
-	result := LinkWithPackages(program, tmp, map[string][]string{
+	result := LinkWithPackages(program, tmp, packagesOf(map[string][]string{
 		"pkg-a": {aFile},
 		"pkg-b": {bFile},
-	})
+	}))
 	if result.Error != nil {
 		t.Fatalf("link error: %v", result.Error)
 	}
 	defs := definitionNames(result.Program)
-	if !defs["top"] || !defs["base"] {
+	if !defs["pkg-a::top"] || !defs["pkg-b::base"] {
 		t.Errorf("transitive package not merged, got defs %v", defs)
 	}
 }
@@ -183,7 +193,7 @@ pub greet : (name: Str) -> <> Str =
 `)
 
 	program := parseSource(t, `use &mylib`)
-	result := LinkWithPackages(program, tmp, map[string][]string{"mylib": {a, b}})
+	result := LinkWithPackages(program, tmp, packagesOf(map[string][]string{"mylib": {a, b}}))
 	if result.Error == nil {
 		t.Fatal("expected duplicate export error")
 	}
@@ -207,7 +217,7 @@ func TestLinkExternalPackageUnknown(t *testing.T) {
 pub x : () -> <> Int =
   1
 `)
-	result = LinkWithPackages(program, tmp, map[string][]string{"other": {f}})
+	result = LinkWithPackages(program, tmp, packagesOf(map[string][]string{"other": {f}}))
 	if result.Error == nil || !strings.Contains(result.Error.Error(), "available: other") {
 		t.Errorf("expected available-packages hint, got: %v", result.Error)
 	}
@@ -222,7 +232,7 @@ pub x : () -> <> Int =
   1
 `)
 	program := parseSource(t, `use foo`)
-	result := LinkWithPackages(program, tmp, map[string][]string{"foo": {f}})
+	result := LinkWithPackages(program, tmp, packagesOf(map[string][]string{"foo": {f}}))
 	if result.Error == nil || !strings.Contains(result.Error.Error(), "use &foo") {
 		t.Errorf("expected &foo hint, got: %v", result.Error)
 	}
@@ -241,7 +251,7 @@ use &mylib (greet)
 main : () -> <> Str =
   greet()
 `)
-	result := LinkWithPackages(program, tmp, map[string][]string{"mylib": {a}})
+	result := LinkWithPackages(program, tmp, packagesOf(map[string][]string{"mylib": {a}}))
 	if result.Error == nil {
 		t.Fatal("expected link error for unknown export, got none")
 	}

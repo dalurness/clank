@@ -357,50 +357,67 @@ The `smt_query`, `smt_result`, and `smt_model` fields are refinement-specific ex
 
 ```bash
 clank pkg init [<name>]           # create clank.pkg in current dir
-clank pkg add <target>            # add a dep — github URL, slug, or ./path
-clank pkg install                 # post-clone: fetch + resolve + lockfile + lint
-clank pkg update [<name>]         # refresh unpinned github deps to latest
-clank pkg list                    # list resolved deps (direct + transitive)
+clank pkg add <target>            # add a dep, or change its version
+clank pkg install                 # download everything, bring clank.lock up to date
+clank pkg update [<name>]         # newest release with the same major version
+clank pkg list                    # every package in use (direct + transitive)
+clank pkg versions <repo>         # a repository's releases
 clank pkg remove <name>           # remove a dep
 ```
 
-There's intentionally no `resolve` or `verify` subcommand. `install`
-does the full post-clone flow in one step: fetches missing GitHub deps
-(including transitive ones) into `~/.clank/cache/`, rebuilds the module
-graph, writes `clank.lock`, and runs the package-level
-`duplicate-pub-name` lint against each resolved dep.
-
-`pkg add` takes a single positional target. There's no `--name`,
-`--github`, or `--version` flag. Clank fetches the package
-immediately, reads its own `clank.pkg`, and uses its declared name
-as the local dep key.
+`pkg add` takes one target and works out the rest:
 
 ```bash
-clank pkg add github.com/user/repo        # latest, default branch
-clank pkg add github.com/user/repo@v1.2   # pinned tag
-clank pkg add user/repo                   # bare slug
+clank pkg add user/repo                   # newest release, or the default branch if there are none
+clank pkg add user/repo@1.2.0             # a release (v1.2.0 is the same)
+clank pkg add user/repo@main              # any other tag, a branch, or a full commit hash
 clank pkg add https://github.com/user/repo
 clank pkg add git@github.com:user/repo.git
-clank pkg add ./libs/util                 # local path dep
+clank pkg add ./libs/util                 # local path (..\util and C:\util work on Windows)
+clank pkg add user/repo --as other        # import name, when two packages share one
+clank pkg add user/repo --dev             # [dev-deps]: importable only from `clank test`
 ```
 
-Re-adding an existing dep replaces its entry (go-get semantics) —
-`clank pkg add user/repo@v2.0.0` is how a pin gets changed.
+It resolves everything the package needs before writing anything, so a
+failure leaves `clank.pkg` and `clank.lock` as they were. Edits to `clank.pkg`
+keep comments and layout. It then prints the `use` line and the package's
+public functions and types.
+
+Only `add`, `install`, `update` and `remove` change `clank.lock`. `run`,
+`check`, `eval`, `test` and `list` follow it exactly, download locked packages
+that aren't cached, and fail with `E507` when it doesn't cover what
+`clank.pkg` asks for. A program that imports no external package needs no
+lock file and no network.
+
+- `install --locked` fails instead of changing `clank.lock` (for CI).
+- `install --offline`, or `CLANK_OFFLINE=1` for any command, never downloads.
+- `GITHUB_TOKEN` gives access to private repositories. It is sent only to
+  github.com, over HTTPS.
+- `CLANK_GITHUB_URL` fetches from a mirror of github.com instead. The token is
+  not sent to it.
 
 ### 6.1.0 Versioning model
 
-A dep added without `@<ref>` records constraint `*`: it tracks the
-repo's **default branch**. `clank pkg install` reuses whatever
-satisfying version is already cached (deterministic, offline-friendly);
-`clank pkg update` is the explicit action that re-fetches the branch
-and refreshes the cache and lockfile. A dep added with `@<tag>` is
-pinned to that exact version; `pkg update` skips pinned deps.
+A package is identified by its repository, not by its name: `al/util` and
+`bob/util` are different packages. Releases are tags of the form `v1.2.3` or
+`1.2.3`; other tags, including prereleases, are reachable only with `rev`.
 
-The cache lives in `~/.clank/cache/<name>@<version>/`, keyed by the
-version each package's own `clank.pkg` declares. When several cached
-versions satisfy a constraint, the highest semver wins. `clank.lock`
-records what was actually resolved (version + content hash) as the
-drift-detection breadcrumb.
+- `version = "1.2.0"` is a minimum: 1.2.0 or any later 1.x. Ranges, `1.2`
+  and `^1.2.0` are errors that suggest the full version to write.
+- Resolution is minimal version selection. Each repository gets the highest
+  minimum that any package in the program asks for, and never anything newer.
+- A program contains one version of each repository. When packages need
+  different majors, `E501` names both; `rev` in the project's own `clank.pkg`
+  settles it for everyone.
+- `update` moves the project's own deps to the newest release with the same
+  major and writes the new minimum to `clank.pkg`. It reports newer majors
+  without moving to them.
+
+Downloads are cached in `~/.clank/cache/github.com/<owner>/<repo>@<commit>/`
+and shared by all projects. The contents are hashed each time they are used
+and compared with `clank.lock`; a mismatch is `E504`, and the code is not run.
+Archives are unpacked without links, and names that leave the package folder
+are refused.
 
 ### 6.1.1 Consuming a dependency
 
@@ -413,6 +430,15 @@ use &hello-clank                 # all public symbols as hello-clank.X
 use &hello-clank as hc           # alias: hc.X
 use &hello-clank (greet)         # selective, unqualified
 ```
+
+Only packages declared in the importing project's (or package's) own
+`clank.pkg` can be imported. A package that is present because another one
+needs it is an error until it is added.
+
+Functions of different packages never clash, private ones included. Types,
+constructors, effects and interface methods do share one namespace across a
+program: two packages may each declare an identical type, such as
+`type Option<a> = None | Some(a)`, and anything else is reported when linking.
 
 If two files in the same package declare the same `pub` name (function,
 type, variant, effect, or op), the `duplicate-pub-name` linter (rule
@@ -431,30 +457,50 @@ license = "MIT"
 repository = "https://github.com/user/my-app"
 
 [deps]
-std = "0.1"
-net-http = "1.2"
-json-schema = "0.3"
+net-http = { github = "user/net-http", version = "1.2.0" }
+json-schema = { github = "user/json-schema", rev = "main" }
+util as bobs-util = { github = "bob/util" }     # imported as &bobs-util
+shared = { path = "../shared" }
 
 [dev-deps]
-test-helpers = "0.1"
+test-helpers = { github = "user/test-helpers", version = "0.1.0" }
 ```
+
+A dependency has `github` or `path`. With `github`, `version` (a minimum) or
+`rev` (one exact tag, branch or commit) is optional. The left side is the
+package's own name; `name as other` imports it as `&other`. `#` starts a
+comment outside quotes.
+
+Path deps are read from disk as they are and may have path and GitHub deps of
+their own. A package published on GitHub can't have path deps.
 
 ### 6.3 Lock File (`clank.lock`)
 
-The lock file is JSON — designed for machine consumption:
+The lock file is JSON, written by clank and meant to be committed:
 
 ```json
 {
-  "version": 1,
+  "lock_version": 2,
   "packages": {
-    "net-http@1.2.3": {
-      "resolved": "https://registry.clank.dev/net-http/1.2.3.tar.gz",
-      "integrity": "sha256-abc123...",
-      "deps": { "std": "0.1.0" }
+    "github.com/user/net-http": {
+      "name": "net-http",
+      "version": "1.2.3",
+      "commit": "a167aef2cf8aa0f4e0712399b261967e383b8958",
+      "hash": "sha256:62420abb16c94c85...",
+      "deps": { "strx": "github.com/user/strx" }
     }
   }
 }
 ```
+
+Packages are keyed by full address. `version` is present for releases and
+`rev` for `rev` deps; `deps` maps the package's own import names to
+addresses; `dev: true` marks packages needed only through `[dev-deps]`. Path
+deps are not listed. There are no timestamps, so the file changes only when a
+package does.
+
+Lock files written by clank 0.x before this format (`lock_version` 1) didn't
+record commits. They are never used: `clank pkg install` replaces them.
 
 ### 6.4 Registry Protocol
 

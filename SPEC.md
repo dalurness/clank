@@ -330,13 +330,29 @@ version = "0.1.0"
 
 [deps]
 utils = { github = "user/clank-utils", version = "1.2.0" }
+nightly = { github = "user/nightly", rev = "main" }
+utils as other-utils = { github = "someone/utils", version = "0.3.0" }
 local-lib = { path = "../lib" }
+
+[dev-deps]
+check = { github = "user/check" }
 ```
 
 Dependencies come straight from GitHub URLs or local paths — no registry,
-no package manager account. `clank pkg add github.com/user/repo` fetches,
-caches, and records the dep in one step; `clank pkg install` restores
-everything after a fresh clone.
+no package manager account. `clank pkg add user/repo` picks the newest
+release, downloads it with everything it needs, and prints the `use` line and
+the exported functions. `clank pkg install` restores everything after a clone.
+
+- `version` is always one full `X.Y.Z` and means "this or later, same major".
+  The highest minimum anyone asks for is used, never something newer. Ranges
+  are errors. Two majors of one repository in one program are a conflict.
+- `rev` is one exact tag, branch or commit; with neither, the newest release
+  (or the default branch, if there are none).
+- `clank.lock` records the commit and content hash of every package. Commit
+  it. `run`, `check` and `test` use exactly what it says and never change it;
+  `pkg add`, `install`, `update` and `remove` do.
+- `[dev-deps]` are importable only from `clank test`.
+- A program can import only what its own `clank.pkg` declares.
 
 Importing an external package uses the `&` sigil, keeping external names
 visually distinct from local modules. A package is one flat namespace —

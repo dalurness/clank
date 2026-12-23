@@ -10,10 +10,9 @@
 > GitHub URL dependencies with no registry** — `clank pkg add
 > github.com/user/repo[@tag]`, a global content cache, `use &pkg` flat
 > imports, and `pkg install`/`update`/`list`. See
-> [tooling-spec.md §6](tooling-spec.md) for what actually exists. The
-> registry protocol, signature search, and MVS-from-registry sections
-> below are unimplemented design history; the manifest and lockfile
-> sections remain broadly accurate.
+> [tooling-spec.md §6](tooling-spec.md) for what actually exists,
+> including the manifest and lock file formats. Except for the error
+> codes in §12, everything below is unimplemented design history.
 
 ---
 
@@ -888,16 +887,13 @@ Package management errors use the E500 range (module/import errors):
 
 | Code | Description |
 |------|-------------|
-| E501 | Version conflict — incompatible constraints |
-| E502 | Package not found in registry |
-| E503 | Version not found for package |
+| E501 | Version conflict — two packages need incompatible versions of a third |
+| E502 | Package not found, or not reachable (private, offline) |
+| E503 | Release, tag, branch or commit not found in a repository |
 | E504 | Integrity check failed — hash mismatch |
 | E505 | Circular dependency between packages |
-| E506 | Yanked version in lock file (warning, promoted to error with `--strict`) |
-| E507 | Incompatible Clank version |
-| E508 | Stale lock file — manifest changed but lock not updated |
-| E509 | Registry unreachable |
-| E510 | Publish validation failed |
+| E507 | `clank.lock` missing, out of date, unreadable or in another format |
+| E508 | Invalid manifest or dependency declaration |
 
 All errors follow the standard diagnostic schema (§3.1 of tooling-spec.md).
 
