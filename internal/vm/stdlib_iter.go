@@ -23,7 +23,7 @@ func (vm *VM) extractIter(v Value) (*IteratorState, Value, error) {
 }
 
 // newIter creates a new IteratorState with a NativeNext function.
-func (vm *VM) newIter(next func() *Value) Value {
+func (vm *VM) newIter(next func(vm *VM) *Value) Value {
 	return vm.newIterWithCleanup(next, nil)
 }
 
@@ -32,7 +32,7 @@ func (vm *VM) newIter(next func() *Value) Value {
 // iterator is exhausted or short-circuited (e.g. by iter.take); a GC
 // finalizer backstops iterators that are simply dropped so the resource
 // doesn't leak until process exit.
-func (vm *VM) newIterWithCleanup(next func() *Value, cleanup func()) Value {
+func (vm *VM) newIterWithCleanup(next func(vm *VM) *Value, cleanup func()) Value {
 	root := vm.root()
 	root.mu.Lock()
 	iter := &IteratorState{
@@ -59,13 +59,14 @@ func (vm *VM) builtinIterMap() error {
 	if err != nil {
 		return err
 	}
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		v := vm.iterNext(srcIter, srcVal)
 		if v == nil {
 			return nil
 		}
 		result, callErr := vm.callBuiltinFn(fn, []Value{*v})
 		if callErr != nil {
+			vm.iterErr = callErr
 			return nil
 		}
 		return &result
@@ -80,7 +81,7 @@ func (vm *VM) builtinIterFilter() error {
 	if err != nil {
 		return err
 	}
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		for {
 			v := vm.iterNext(srcIter, srcVal)
 			if v == nil {
@@ -88,6 +89,7 @@ func (vm *VM) builtinIterFilter() error {
 			}
 			result, callErr := vm.callBuiltinFn(fn, []Value{*v})
 			if callErr != nil {
+				vm.iterErr = callErr
 				return nil
 			}
 			if result.Tag == TagBOOL && result.BoolVal {
@@ -107,7 +109,7 @@ func (vm *VM) builtinIterTake() error {
 	}
 	n := numVal(nVal)
 	taken := 0
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if taken >= n {
 			return nil
 		}
@@ -135,7 +137,7 @@ func (vm *VM) builtinIterDrop() error {
 	}
 	n := numVal(nVal)
 	dropped := false
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if !dropped {
 			for i := 0; i < n; i++ {
 				if vm.iterNext(srcIter, srcVal) == nil {
@@ -157,7 +159,7 @@ func (vm *VM) builtinIterTakeWhile() error {
 		return err
 	}
 	done := false
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
@@ -166,7 +168,11 @@ func (vm *VM) builtinIterTakeWhile() error {
 			return nil
 		}
 		result, callErr := vm.callBuiltinFn(fn, []Value{*v})
-		if callErr != nil || (result.Tag == TagBOOL && !result.BoolVal) {
+		if callErr != nil {
+			vm.iterErr = callErr
+			return nil
+		}
+		if result.Tag == TagBOOL && !result.BoolVal {
 			done = true
 			srcIter.ReleaseResources()
 			return nil
@@ -184,14 +190,18 @@ func (vm *VM) builtinIterDropWhile() error {
 		return err
 	}
 	dropping := true
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		for dropping {
 			v := vm.iterNext(srcIter, srcVal)
 			if v == nil {
 				return nil
 			}
 			result, callErr := vm.callBuiltinFn(fn, []Value{*v})
-			if callErr != nil || (result.Tag == TagBOOL && !result.BoolVal) {
+			if callErr != nil {
+				vm.iterErr = callErr
+				return nil
+			}
+			if result.Tag == TagBOOL && !result.BoolVal {
 				dropping = false
 				return v
 			}
@@ -210,7 +220,7 @@ func (vm *VM) builtinIterFlatMap() error {
 	}
 	var inner []Value
 	innerIdx := 0
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		for {
 			if innerIdx < len(inner) {
 				v := inner[innerIdx]
@@ -223,6 +233,7 @@ func (vm *VM) builtinIterFlatMap() error {
 			}
 			result, callErr := vm.callBuiltinFn(fn, []Value{*v})
 			if callErr != nil {
+				vm.iterErr = callErr
 				return nil
 			}
 			if result.Tag == TagHEAP && result.Heap.Kind == KindList {
@@ -243,7 +254,7 @@ func (vm *VM) builtinIterEnumerate() error {
 		return err
 	}
 	idx := 0
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		v := vm.iterNext(srcIter, srcVal)
 		if v == nil {
 			return nil
@@ -267,7 +278,7 @@ func (vm *VM) builtinIterChain() error {
 		return err
 	}
 	firstDone := false
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if !firstDone {
 			v := vm.iterNext(srcIter1, srcVal1)
 			if v != nil {
@@ -291,7 +302,7 @@ func (vm *VM) builtinIterZip() error {
 	if err != nil {
 		return err
 	}
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		v1 := vm.iterNext(srcIter1, srcVal1)
 		v2 := vm.iterNext(srcIter2, srcVal2)
 		if v1 == nil || v2 == nil {
@@ -312,13 +323,14 @@ func (vm *VM) builtinIterScan() error {
 		return err
 	}
 	acc := accVal
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		v := vm.iterNext(srcIter, srcVal)
 		if v == nil {
 			return nil
 		}
 		result, callErr := vm.callBuiltinFn(fn, []Value{acc, *v})
 		if callErr != nil {
+			vm.iterErr = callErr
 			return nil
 		}
 		acc = result
@@ -334,7 +346,7 @@ func (vm *VM) builtinIterDedup() error {
 		return err
 	}
 	var last *Value
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		for {
 			v := vm.iterNext(srcIter, srcVal)
 			if v == nil {
@@ -362,7 +374,7 @@ func (vm *VM) builtinIterChunk() error {
 	if n <= 0 {
 		return vm.trap("E002", "iter.chunk: chunk size must be > 0")
 	}
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		var chunk []Value
 		for i := 0; i < n; i++ {
 			v := vm.iterNext(srcIter, srcVal)
@@ -393,7 +405,7 @@ func (vm *VM) builtinIterWindow() error {
 	}
 	buf := make([]Value, 0, n)
 	filled := false
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if !filled {
 			for len(buf) < n {
 				v := vm.iterNext(srcIter, srcVal)
@@ -430,7 +442,7 @@ func (vm *VM) builtinIterIntersperse() error {
 	}
 	first := true
 	var nextVal *Value
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if nextVal != nil {
 			v := *nextVal
 			nextVal = nil
@@ -460,7 +472,7 @@ func (vm *VM) builtinIterCycle() error {
 	var collected []Value
 	collecting := true
 	cycleIdx := 0
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if collecting {
 			v := vm.iterNext(srcIter, srcVal)
 			if v != nil {
@@ -524,15 +536,17 @@ func (vm *VM) builtinIterSum() error {
 	if err != nil {
 		return err
 	}
-	sum := 0
+	sum := ValInt(0)
 	for {
 		v := vm.iterNext(srcIter, srcVal)
 		if v == nil {
 			break
 		}
-		sum += numVal(*v)
+		if sum, err = vm.arith('+', sum, *v); err != nil {
+			return err
+		}
 	}
-	vm.push(ValInt(sum))
+	vm.push(sum)
 	return nil
 }
 
@@ -754,40 +768,13 @@ func (vm *VM) builtinIterNth() error {
 	return nil
 }
 
-func (vm *VM) builtinIterMin() error {
-	iterVal, _ := vm.pop()
-	srcIter, srcVal, err := vm.extractIter(iterVal)
-	if err != nil {
-		return err
-	}
-	someTag, err := vm.findVariantTag("Some")
-	if err != nil {
-		return err
-	}
-	noneTag, err := vm.findVariantTag("None")
-	if err != nil {
-		return err
-	}
-	var min *Value
-	for {
-		v := vm.iterNext(srcIter, srcVal)
-		if v == nil {
-			break
-		}
-		if min == nil || valLess(*v, *min) {
-			cp := *v
-			min = &cp
-		}
-	}
-	if min == nil {
-		vm.push(ValUnion(noneTag, nil))
-	} else {
-		vm.push(ValUnion(someTag, []Value{*min}))
-	}
-	return nil
-}
+func (vm *VM) builtinIterMin() error { return vm.iterExtreme(-1) }
 
-func (vm *VM) builtinIterMax() error {
+func (vm *VM) builtinIterMax() error { return vm.iterExtreme(1) }
+
+// iterExtreme pushes Some of the first smallest (sign -1) or largest (sign 1)
+// value of an iterator, or None when it is empty.
+func (vm *VM) iterExtreme(sign int) error {
 	iterVal, _ := vm.pop()
 	srcIter, srcVal, err := vm.extractIter(iterVal)
 	if err != nil {
@@ -801,21 +788,28 @@ func (vm *VM) builtinIterMax() error {
 	if err != nil {
 		return err
 	}
-	var max *Value
+	var best *Value
 	for {
 		v := vm.iterNext(srcIter, srcVal)
 		if v == nil {
 			break
 		}
-		if max == nil || valLess(*max, *v) {
-			cp := *v
-			max = &cp
+		if best != nil {
+			c, err := vm.compareValues(*v, *best)
+			if err != nil {
+				return err
+			}
+			if c*sign <= 0 {
+				continue
+			}
 		}
+		next := *v
+		best = &next
 	}
-	if max == nil {
+	if best == nil {
 		vm.push(ValUnion(noneTag, nil))
 	} else {
-		vm.push(ValUnion(someTag, []Value{*max}))
+		vm.push(ValUnion(someTag, []Value{*best}))
 	}
 	return nil
 }
@@ -824,7 +818,7 @@ func (vm *VM) builtinIterMax() error {
 
 func (vm *VM) builtinIterRepeat() error {
 	val, _ := vm.pop()
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		v := val
 		return &v
 	}))
@@ -834,7 +828,7 @@ func (vm *VM) builtinIterRepeat() error {
 func (vm *VM) builtinIterOnce() error {
 	val, _ := vm.pop()
 	done := false
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
@@ -846,7 +840,7 @@ func (vm *VM) builtinIterOnce() error {
 }
 
 func (vm *VM) builtinIterEmpty() error {
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		return nil
 	}))
 	return nil
@@ -856,9 +850,10 @@ func (vm *VM) builtinIterUnfold() error {
 	fn, _ := vm.pop()
 	state, _ := vm.pop()
 	current := state
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		result, callErr := vm.callBuiltinFn(fn, []Value{current})
 		if callErr != nil {
+			vm.iterErr = callErr
 			return nil
 		}
 		// Expect Option[(value, newState)] — Some((v, s)) or None
@@ -885,9 +880,10 @@ func (vm *VM) builtinIterUnfold() error {
 
 func (vm *VM) builtinIterGenerate() error {
 	fn, _ := vm.pop()
-	vm.push(vm.newIter(func() *Value {
+	vm.push(vm.newIter(func(vm *VM) *Value {
 		result, callErr := vm.callBuiltinFn(fn, []Value{ValUnit()})
 		if callErr != nil {
+			vm.iterErr = callErr
 			return nil
 		}
 		// Expect Option[value] — Some(v) or None

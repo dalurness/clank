@@ -818,6 +818,7 @@ func TestEffectRowUnification(t *testing.T) {
 		rowSubst:       make(map[int]*rowSubstEntry),
 		typeSubst:      make(map[int]Type),
 		knownTypes:     make(map[string]bool),
+		slackEffects:   make(map[int]bool),
 	}
 
 	// Row a: <E, io> where E is var 100
@@ -825,10 +826,8 @@ func TestEffectRowUnification(t *testing.T) {
 	// Row b: <io, exn> (closed)
 	rowB := []Effect{ENamed{Name: "io"}, ENamed{Name: "exn"}}
 
-	var errs []TypeError
-	ok := s.unifyEffectRows(rowA, rowB, &errs, token.Loc{})
-	if !ok {
-		t.Fatalf("unifyEffectRows should succeed, got errors: %v", errs)
+	if !s.unifyEffectRows(rowA, rowB) {
+		t.Fatal("unifyEffectRows should succeed")
 	}
 
 	// E (var 100) should now be bound to contain exn
@@ -984,18 +983,18 @@ func TestListMatchExhaustiveness(t *testing.T) {
 
 	for _, tc := range cases {
 		var errs []TypeError
-		checkListMatchExhaustiveness(tc.expr, &errs)
-		gotWarning := false
+		checkMatchExhaustiveness(tc.expr, TList{Element: TInt}, map[string][]string{}, &errs)
+		gotError := false
 		for _, e := range errs {
-			if e.Code == "W400" {
-				gotWarning = true
+			if e.Code == "E308" {
+				gotError = true
 			}
 		}
-		if tc.exhaustive && gotWarning {
-			t.Errorf("%s: unexpected W400: %v", tc.name, errs)
+		if tc.exhaustive && gotError {
+			t.Errorf("%s: unexpected E308: %v", tc.name, errs)
 		}
-		if !tc.exhaustive && !gotWarning {
-			t.Errorf("%s: expected W400, got none", tc.name)
+		if !tc.exhaustive && !gotError {
+			t.Errorf("%s: expected E308, got none", tc.name)
 		}
 	}
 }

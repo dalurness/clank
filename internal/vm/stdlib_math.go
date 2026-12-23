@@ -12,7 +12,11 @@ func (vm *VM) builtinMathAbs() error {
 	switch v.Tag {
 	case TagINT:
 		if v.IntVal < 0 {
-			vm.push(ValInt(-v.IntVal))
+			negated, err := vm.negate(v)
+			if err != nil {
+				return err
+			}
+			vm.push(negated)
 		} else {
 			vm.push(v)
 		}
@@ -33,12 +37,10 @@ func (vm *VM) builtinMathMin() error {
 	if err != nil {
 		return err
 	}
-	av, aok := NumericValue(a)
-	bv, bok := NumericValue(b)
-	if !aok || !bok {
+	if !isNumber(a) || !isNumber(b) {
 		return vm.trap("E002", "math.min: expected numeric type")
 	}
-	if av <= bv {
+	if compareNumbers(a, b) <= 0 {
 		vm.push(a)
 	} else {
 		vm.push(b)
@@ -55,12 +57,10 @@ func (vm *VM) builtinMathMax() error {
 	if err != nil {
 		return err
 	}
-	av, aok := NumericValue(a)
-	bv, bok := NumericValue(b)
-	if !aok || !bok {
+	if !isNumber(a) || !isNumber(b) {
 		return vm.trap("E002", "math.max: expected numeric type")
 	}
-	if av >= bv {
+	if compareNumbers(a, b) >= 0 {
 		vm.push(a)
 	} else {
 		vm.push(b)
@@ -77,7 +77,15 @@ func (vm *VM) builtinMathFloor() error {
 	if !ok {
 		return vm.trap("E002", "math.floor: expected numeric type")
 	}
-	vm.push(ValInt(int(math.Floor(fv))))
+	if v.Tag == TagINT {
+		vm.push(v)
+		return nil
+	}
+	result, err := vm.ratToInt("math.floor", math.Floor(fv))
+	if err != nil {
+		return err
+	}
+	vm.push(result)
 	return nil
 }
 
@@ -90,7 +98,15 @@ func (vm *VM) builtinMathCeil() error {
 	if !ok {
 		return vm.trap("E002", "math.ceil: expected numeric type")
 	}
-	vm.push(ValInt(int(math.Ceil(fv))))
+	if v.Tag == TagINT {
+		vm.push(v)
+		return nil
+	}
+	result, err := vm.ratToInt("math.ceil", math.Ceil(fv))
+	if err != nil {
+		return err
+	}
+	vm.push(result)
 	return nil
 }
 

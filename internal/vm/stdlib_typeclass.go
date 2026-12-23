@@ -1,47 +1,97 @@
 package vm
 
 import (
-	"fmt"
 	"sort"
 	"strings"
 )
 
 // ── Typeclass builtins (show, eq, clone, cmp for compound types) ──
 
+// builtinCmp implements cmp for every type the runtime orders itself.
 func (vm *VM) builtinCmp() error {
-	b, _ := vm.pop()
-	a, _ := vm.pop()
-	ltTag, err := vm.findVariantTag("Lt")
+	b, err := vm.pop()
 	if err != nil {
 		return err
 	}
-	eqTag, err := vm.findVariantTag("Eq_")
+	a, err := vm.pop()
 	if err != nil {
 		return err
 	}
-	gtTag, err := vm.findVariantTag("Gt")
+	c, err := vm.compareValues(a, b)
 	if err != nil {
 		return err
 	}
-	var av, bv interface{}
-	if a.Tag == TagSTR {
-		av = a.StrVal
-		bv = b.StrVal
-	} else {
-		av2, _ := NumericValue(a)
-		bv2, _ := NumericValue(b)
-		av = av2
-		bv = bv2
+	name := "Eq_"
+	if c < 0 {
+		name = "Lt"
+	} else if c > 0 {
+		name = "Gt"
 	}
-	switch {
-	case fmt.Sprint(av) < fmt.Sprint(bv):
-		vm.push(ValUnion(ltTag, nil))
-	case fmt.Sprint(av) > fmt.Sprint(bv):
-		vm.push(ValUnion(gtTag, nil))
-	default:
-		vm.push(ValUnion(eqTag, nil))
+	tag, err := vm.findVariantTag(name)
+	if err != nil {
+		return err
 	}
+	vm.push(ValUnion(tag, nil))
 	return nil
+}
+
+// defaultMethod gives show, eq and clone for a value whose type has no impl of
+// its own: what they do in a program without impls, except that the parts of
+// a variant still use theirs. ok is false for every other method.
+func (vm *VM) defaultMethod(name string, args []Value) (result Value, ok bool, err error) {
+	args = append([]Value(nil), args...)
+	fields := func(v Value) []Value {
+		if v.Tag == TagHEAP && v.Heap.Kind == KindUnion {
+			return v.Heap.UFields
+		}
+		return nil
+	}
+	switch name {
+	case "show":
+		parts := make([]string, len(fields(args[0])))
+		if len(parts) == 0 {
+			return ValStr(ValueToString(args[0])), true, nil
+		}
+		for i, f := range fields(args[0]) {
+			shown, err := vm.dispatchMethodSync("show", []Value{f})
+			if err != nil {
+				return Value{}, true, err
+			}
+			parts[i] = ValueToString(shown)
+		}
+		return ValStr(vm.runtimeTypeTag(args[0]) + "(" + strings.Join(parts, ", ") + ")"), true, nil
+	case "eq":
+		if len(args) != 2 {
+			return Value{}, false, nil
+		}
+		a, b := fields(args[0]), fields(args[1])
+		if len(a) == 0 || len(a) != len(b) || args[0].Heap.VariantTag != args[1].Heap.VariantTag {
+			return ValBool(ValuesEqual(args[0], args[1])), true, nil
+		}
+		for i := range a {
+			same, err := vm.dispatchMethodSync("eq", []Value{a[i], b[i]})
+			if err != nil {
+				return Value{}, true, err
+			}
+			if same.Tag != TagBOOL || !same.BoolVal {
+				return ValBool(false), true, nil
+			}
+		}
+		return ValBool(true), true, nil
+	case "clone":
+		src := fields(args[0])
+		if len(src) == 0 {
+			return args[0], true, nil
+		}
+		cloned := make([]Value, len(src))
+		for i, f := range src {
+			if cloned[i], err = vm.dispatchMethodSync("clone", []Value{f}); err != nil {
+				return Value{}, true, err
+			}
+		}
+		return ValUnion(args[0].Heap.VariantTag, cloned), true, nil
+	}
+	return Value{}, false, nil
 }
 
 func (vm *VM) builtinShowRecord() error {
@@ -49,11 +99,7 @@ func (vm *VM) builtinShowRecord() error {
 	if rec.Tag != TagHEAP || rec.Heap.Kind != KindRecord {
 		return vm.trap("E002", "show$Record: expected record")
 	}
-	keys := make([]string, 0, len(rec.Heap.Fields))
-	for k := range rec.Heap.Fields {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := sortedKeys(rec.Heap.Fields)
 	parts := make([]string, len(keys))
 	for i, k := range keys {
 		v := rec.Heap.Fields[k]
@@ -114,63 +160,6 @@ func (vm *VM) builtinCloneRecord() error {
 		newFields[k] = cloned
 	}
 	vm.push(ValRecord(newFields, rec.Heap.FieldOrder))
-	return nil
-}
-
-func (vm *VM) builtinCmpRecord() error {
-	bRec, _ := vm.pop()
-	aRec, _ := vm.pop()
-	if aRec.Tag != TagHEAP || aRec.Heap.Kind != KindRecord || bRec.Tag != TagHEAP || bRec.Heap.Kind != KindRecord {
-		return vm.trap("E002", "cmp$Record: expected records")
-	}
-	ltTag, _ := vm.findVariantTag("Lt")
-	eqTag, _ := vm.findVariantTag("Eq_")
-	gtTag, _ := vm.findVariantTag("Gt")
-
-	aKeys := make([]string, 0, len(aRec.Heap.Fields))
-	for k := range aRec.Heap.Fields {
-		aKeys = append(aKeys, k)
-	}
-	sort.Strings(aKeys)
-	bKeys := make([]string, 0, len(bRec.Heap.Fields))
-	for k := range bRec.Heap.Fields {
-		bKeys = append(bKeys, k)
-	}
-	sort.Strings(bKeys)
-
-	minLen := len(aKeys)
-	if len(bKeys) < minLen {
-		minLen = len(bKeys)
-	}
-	for i := 0; i < minLen; i++ {
-		if aKeys[i] < bKeys[i] {
-			vm.push(ValUnion(ltTag, nil))
-			return nil
-		}
-		if aKeys[i] > bKeys[i] {
-			vm.push(ValUnion(gtTag, nil))
-			return nil
-		}
-	}
-	if len(aKeys) < len(bKeys) {
-		vm.push(ValUnion(ltTag, nil))
-		return nil
-	}
-	if len(aKeys) > len(bKeys) {
-		vm.push(ValUnion(gtTag, nil))
-		return nil
-	}
-	for _, k := range aKeys {
-		r, err := vm.dispatchMethodSync("cmp", []Value{aRec.Heap.Fields[k], bRec.Heap.Fields[k]})
-		if err != nil {
-			return err
-		}
-		if r.Tag == TagHEAP && r.Heap.Kind == KindUnion && r.Heap.VariantTag != eqTag {
-			vm.push(r)
-			return nil
-		}
-	}
-	vm.push(ValUnion(eqTag, nil))
 	return nil
 }
 
@@ -298,72 +287,6 @@ func (vm *VM) builtinCloneTuple() error {
 	return nil
 }
 
-func (vm *VM) builtinCmpList() error {
-	b, _ := vm.pop()
-	a, _ := vm.pop()
-	if a.Tag != TagHEAP || a.Heap.Kind != KindList || b.Tag != TagHEAP || b.Heap.Kind != KindList {
-		return vm.trap("E002", "cmp$List: expected lists")
-	}
-	ltTag, _ := vm.findVariantTag("Lt")
-	eqTag, _ := vm.findVariantTag("Eq_")
-	gtTag, _ := vm.findVariantTag("Gt")
-	minLen := len(a.Heap.Items)
-	if len(b.Heap.Items) < minLen {
-		minLen = len(b.Heap.Items)
-	}
-	for i := 0; i < minLen; i++ {
-		r, err := vm.dispatchMethodSync("cmp", []Value{a.Heap.Items[i], b.Heap.Items[i]})
-		if err != nil {
-			return err
-		}
-		if r.Tag == TagHEAP && r.Heap.Kind == KindUnion && r.Heap.VariantTag != eqTag {
-			vm.push(r)
-			return nil
-		}
-	}
-	if len(a.Heap.Items) < len(b.Heap.Items) {
-		vm.push(ValUnion(ltTag, nil))
-	} else if len(a.Heap.Items) > len(b.Heap.Items) {
-		vm.push(ValUnion(gtTag, nil))
-	} else {
-		vm.push(ValUnion(eqTag, nil))
-	}
-	return nil
-}
-
-func (vm *VM) builtinCmpTuple() error {
-	b, _ := vm.pop()
-	a, _ := vm.pop()
-	if a.Tag != TagHEAP || a.Heap.Kind != KindTuple || b.Tag != TagHEAP || b.Heap.Kind != KindTuple {
-		return vm.trap("E002", "cmp$Tuple: expected tuples")
-	}
-	ltTag, _ := vm.findVariantTag("Lt")
-	eqTag, _ := vm.findVariantTag("Eq_")
-	gtTag, _ := vm.findVariantTag("Gt")
-	minLen := len(a.Heap.Items)
-	if len(b.Heap.Items) < minLen {
-		minLen = len(b.Heap.Items)
-	}
-	for i := 0; i < minLen; i++ {
-		r, err := vm.dispatchMethodSync("cmp", []Value{a.Heap.Items[i], b.Heap.Items[i]})
-		if err != nil {
-			return err
-		}
-		if r.Tag == TagHEAP && r.Heap.Kind == KindUnion && r.Heap.VariantTag != eqTag {
-			vm.push(r)
-			return nil
-		}
-	}
-	if len(a.Heap.Items) < len(b.Heap.Items) {
-		vm.push(ValUnion(ltTag, nil))
-	} else if len(a.Heap.Items) > len(b.Heap.Items) {
-		vm.push(ValUnion(gtTag, nil))
-	} else {
-		vm.push(ValUnion(eqTag, nil))
-	}
-	return nil
-}
-
 func (vm *VM) builtinCloneRef() error {
 	v, _ := vm.pop()
 	if v.Tag != TagHEAP || v.Heap.Kind != KindRef {
@@ -382,4 +305,13 @@ func (vm *VM) builtinCloneTVar() error {
 	v.Heap.TVar.HandleCount++
 	vm.push(ValTVarVal(v.Heap.TVar))
 	return nil
+}
+
+func sortedKeys(fields map[string]Value) []string {
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

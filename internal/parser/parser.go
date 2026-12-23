@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -1238,6 +1239,20 @@ func (p *parser) parseHandle() ast.Expr {
 
 // ── Pattern ──
 
+// parseIntLiteral rejects literals outside the 64-bit range of Int instead
+// of clamping them to the nearest value.
+func parseIntLiteral(t token.Token) int64 {
+	v, err := strconv.ParseInt(t.Value, 10, 64)
+	if err != nil {
+		panic(&ParseError{
+			Code:     "E100",
+			Message:  "integer literal " + t.Value + " does not fit in Int (64-bit signed)",
+			Location: t.Loc,
+		})
+	}
+	return v
+}
+
 func (p *parser) parsePattern() ast.Pattern {
 	t := p.peek()
 
@@ -1250,7 +1265,7 @@ func (p *parser) parsePattern() ast.Pattern {
 	// Literal patterns
 	if t.Tag == token.Int {
 		p.advance()
-		v, _ := strconv.ParseInt(t.Value, 10, 64)
+		v := parseIntLiteral(t)
 		return ast.PatLiteral{Value: ast.LitInt{Value: v}, Loc: t.Loc}
 	}
 	if t.Tag == token.Rat {
@@ -1488,6 +1503,12 @@ func (p *parser) parseMulExpr() ast.Expr {
 func (p *parser) parseUnaryExpr() ast.Expr {
 	if p.at(token.Op, "-") || p.at(token.Op, "!") {
 		op := p.advance()
+		// The smallest Int is one further from zero than the largest, so
+		// its digits only fit when read together with the sign.
+		if t := p.peek(); op.Value == "-" && t.Tag == token.Int && t.Value == "9223372036854775808" {
+			p.advance()
+			return ast.ExprLiteral{Value: ast.LitInt{Value: math.MinInt64}, Loc: op.Loc}
+		}
 		operand := p.parseUnaryExpr()
 		return ast.ExprUnary{Op: op.Value, Operand: operand, Loc: op.Loc}
 	}
@@ -1575,7 +1596,7 @@ func (p *parser) parseAtom() ast.Expr {
 
 	if t.Tag == token.Int {
 		p.advance()
-		v, _ := strconv.ParseInt(t.Value, 10, 64)
+		v := parseIntLiteral(t)
 		return ast.ExprLiteral{Value: ast.LitInt{Value: v}, Loc: t.Loc}
 	}
 
@@ -1728,7 +1749,7 @@ func (p *parser) parseStringInterp(accumulated ast.Expr) ast.Expr {
 
 		// Wrap in show() for auto-string conversion
 		showExpr := ast.ExprApply{
-			Fn:   ast.ExprVar{Name: "show", Loc: loc},
+			Fn:   ast.ExprVar{Name: "show", Loc: loc, Builtin: true},
 			Args: []ast.Expr{expr},
 			Loc:  loc,
 		}

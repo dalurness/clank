@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Tag discriminates value types on the data stack.
@@ -53,24 +54,25 @@ type Value struct {
 
 // HeapObject is a compound value stored on the heap.
 type HeapObject struct {
-	Kind       string
-	Items      []Value            // list, tuple
-	Fields     map[string]Value   // record
-	FieldOrder []string           // record field insertion order
-	VariantTag int                // union
-	UFields    []Value            // union fields
-	WordID     int                // closure
-	Captures   []Value            // closure
-	Cont       *ContinuationData  // continuation
-	TaskID     int                // future
-	Channel    *Channel           // sender, receiver
-	Iter       *IteratorState     // iterator
-	Ref        *RefCell           // ref
-	TVar       *TVar              // tvar
-	SelectArms []SelectArm        // select-set
-	Server     *HttpServerState  // server
+	Kind        string
+	Items       []Value           // list, tuple
+	Fields      map[string]Value  // record
+	FieldOrder  []string          // record field insertion order
+	VariantTag  int               // union
+	UFields     []Value           // union fields
+	WordID      int               // closure
+	Captures    []Value           // closure
+	Cont        *ContinuationData // continuation
+	TaskID      int               // future
+	Channel     *Channel          // sender, receiver
+	Iter        *IteratorState    // iterator
+	Ref         *RefCell          // ref
+	TVar        *TVar             // tvar
+	SelectArms  []SelectArm       // select-set
+	Server      *HttpServerState  // server
 	NativeFn    NativeFunc        // native-fn
 	NativeArity int               // native-fn
+	Partial     *PartialApp       // native-fn: a function still missing arguments
 }
 
 // NativeFunc is a Go function callable from Clank code like a closure.
@@ -85,9 +87,11 @@ type ContinuationData struct {
 	IP               int
 	WordID           int
 	Locals           []Value
+	HandlerLocals    []Value // of the frame that installed the handler
 	BaseDataDepth    int
 	BaseCallDepth    int
 	BaseHandlerDepth int
+	InBuiltin        bool // performed inside a builtin's callback; cannot be resumed
 }
 
 // Channel for inter-task communication, backed by a Go channel.
@@ -155,17 +159,21 @@ type HttpRoute struct {
 
 // IteratorState tracks streaming iterator state.
 type IteratorState struct {
-	ID           int
-	GeneratorFn  Value
-	CleanupFn    Value
-	Done         bool
-	Closed       bool
-	Buffer       []Value
-	Index        int
-	Source       []Value // nil if not list-backed
-	NativeNext   func() *Value
+	ID          int
+	GeneratorFn Value
+	CleanupFn   Value
+	Done        bool
+	Closed      bool
+	Buffer      []Value
+	Index       int
+	Source      []Value // nil if not list-backed
+	// NativeNext produces the next value on the VM that asks for it, which
+	// need not be the one that created the iterator.
+	NativeNext    func(vm *VM) *Value
+	mu            sync.Mutex         // held while a value is produced
+	puller        atomic.Pointer[VM] // the VM holding mu
 	NativeCleanup func()
-	cleanupMu    sync.Mutex
+	cleanupMu     sync.Mutex
 }
 
 // ReleaseResources runs the iterator's native cleanup (close file handles,
@@ -203,12 +211,12 @@ type CallFrame struct {
 
 // ── Value constructors ──
 
-func ValInt(n int) Value    { return Value{Tag: TagINT, IntVal: n} }
-func ValRat(n float64) Value { return Value{Tag: TagRAT, RatVal: n} }
-func ValBool(b bool) Value  { return Value{Tag: TagBOOL, BoolVal: b} }
-func ValStr(s string) Value { return Value{Tag: TagSTR, StrVal: s} }
-func ValByte(b byte) Value  { return Value{Tag: TagBYTE, ByteVal: b} }
-func ValUnit() Value        { return Value{Tag: TagUNIT} }
+func ValInt(n int) Value        { return Value{Tag: TagINT, IntVal: n} }
+func ValRat(n float64) Value    { return Value{Tag: TagRAT, RatVal: n} }
+func ValBool(b bool) Value      { return Value{Tag: TagBOOL, BoolVal: b} }
+func ValStr(s string) Value     { return Value{Tag: TagSTR, StrVal: s} }
+func ValByte(b byte) Value      { return Value{Tag: TagBYTE, ByteVal: b} }
+func ValUnit() Value            { return Value{Tag: TagUNIT} }
 func ValQuote(wordID int) Value { return Value{Tag: TagQUOTE, WordID: wordID} }
 
 func ValList(items []Value) Value {
@@ -253,6 +261,19 @@ func ValRef(ref *RefCell) Value {
 
 func ValServer(srv *HttpServerState) Value {
 	return Value{Tag: TagHEAP, Heap: &HeapObject{Kind: KindServer, Server: srv}}
+}
+
+// PartialApp is a function applied to its first few arguments.
+type PartialApp struct {
+	Callee Value
+	Args   []Value
+}
+
+// ValPartial builds a partial application that still needs missing arguments.
+func ValPartial(callee Value, args []Value, missing int) Value {
+	return Value{Tag: TagHEAP, Heap: &HeapObject{
+		Kind: KindNative, NativeArity: missing, Partial: &PartialApp{Callee: callee, Args: args},
+	}}
 }
 
 // ValNative wraps a Go function as a Clank-callable value taking arity args.
@@ -360,6 +381,9 @@ func heapToString(o *HeapObject) string {
 
 // ValuesEqual checks structural equality of two values.
 func ValuesEqual(a, b Value) bool {
+	if isNumber(a) && isNumber(b) && a.Tag != b.Tag {
+		return compareNumbers(a, b) == 0
+	}
 	if a.Tag != b.Tag {
 		return false
 	}

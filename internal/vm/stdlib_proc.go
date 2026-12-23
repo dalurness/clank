@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -75,15 +74,21 @@ func (vm *VM) builtinProcSh() error {
 	return nil
 }
 
+// builtinProcExit ends the program from any task. The CLI prints the buffered
+// stdout and passes the code to the OS.
 func (vm *VM) builtinProcExit() error {
 	v, err := vm.pop()
 	if err != nil {
 		return err
 	}
-	code := 0
-	if v.Tag == TagINT {
-		code = v.IntVal
+	if v.Tag != TagINT {
+		return vm.trap("E002", fmt.Sprintf("proc.exit: expected Int, got %s", tagName(v)))
 	}
-	os.Exit(code)
-	return nil // unreachable
+	root := vm.root()
+	ex := &ExitError{Code: v.IntVal}
+	if root.exit.CompareAndSwap(nil, ex) {
+		root.cancel()
+		close(root.exitCh)
+	}
+	return root.exit.Load()
 }

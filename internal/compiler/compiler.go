@@ -1,7 +1,9 @@
 package compiler
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/token"
@@ -122,6 +124,8 @@ var vmBuiltins = map[string]int{
 	"col.chunk": 336, "col.win": 337, "col.intersperse": 338, "col.rep": 339,
 	"col.sum": 340, "col.prod": 341, "col.min": 342, "col.max": 343,
 	"col.group": 344, "col.scan": 345,
+	// Assertions
+	"assert": 390, "assert-eq": 391,
 }
 
 // ── Code Emitter ──
@@ -155,31 +159,150 @@ func (e *codeEmitter) pos() int { return len(e.code) }
 
 func (e *codeEmitter) emit(op byte) { e.code = append(e.code, op) }
 
+// limit reports that val does not fit an operand of the given maximum. An
+// operand must never be masked: that turns an oversized program into one
+// that runs and gives wrong answers.
+func (e *codeEmitter) limit(what string, val, max int) {
+	e.fail("E024", fmt.Sprintf("program too large: %s is %d, the limit is %d", what, val, max))
+}
+
+// fail abandons compilation. Compile turns the panic into BytecodeModule.Err.
+func (e *codeEmitter) fail(code, message string) {
+	var loc token.Loc
+	if n := len(e.lines); n > 0 {
+		loc = e.lines[n-1].Loc
+	}
+	panic(&CompileError{Code: code, Message: message, Loc: loc})
+}
+
+func (e *codeEmitter) u8(what string, val int) {
+	if val < 0 || val > math.MaxUint8 {
+		e.limit(what, val, math.MaxUint8)
+	}
+	e.code = append(e.code, byte(val))
+}
+
+func (e *codeEmitter) u16(what string, val int) {
+	if val < 0 || val > math.MaxUint16 {
+		e.limit(what, val, math.MaxUint16)
+	}
+	e.code = binary.BigEndian.AppendUint16(e.code, uint16(val))
+}
+
+func (e *codeEmitter) u32(what string, val int) {
+	if val < 0 || uint64(val) > math.MaxUint32 {
+		e.limit(what, val, math.MaxUint32)
+	}
+	e.code = binary.BigEndian.AppendUint32(e.code, uint32(val))
+}
+
+// operandNames says what an opcode's operand counts, for limit errors.
+var operandNames = map[byte]string{
+	OpTUPLE_NEW:     "number of tuple elements",
+	OpTUPLE_GET:     "tuple element index",
+	OpRECORD_NEW:    "number of record fields",
+	OpRECORD_REST:   "number of record pattern fields",
+	OpUNION_NEW:     "number of variants declared by the program",
+	OpVARIANT_FIELD: "number of variant fields",
+	OpLOCAL_GET16:   "number of local variables in one function",
+	OpLOCAL_SET16:   "number of local variables in one function",
+	OpRECORD_GET:    "number of distinct strings and names",
+	OpRECORD_SET:    "number of distinct strings and names",
+	OpRECORD_HAS:    "number of distinct strings and names",
+	OpCALL:          "number of functions",
+	OpTAIL_CALL:     "number of functions",
+	OpQUOTE:         "number of functions",
+}
+
+func operandName(op byte) string {
+	if name, ok := operandNames[op]; ok {
+		return name
+	}
+	return fmt.Sprintf("operand of opcode 0x%02X", op)
+}
+
 func (e *codeEmitter) emitU8(op byte, val int) {
-	e.code = append(e.code, op, byte(val&0xFF))
+	e.code = append(e.code, op)
+	e.u8(operandName(op), val)
 }
 
 func (e *codeEmitter) emitU16(op byte, val int) {
-	e.code = append(e.code, op, byte((val>>8)&0xFF), byte(val&0xFF))
+	e.code = append(e.code, op)
+	e.u16(operandName(op), val)
 }
 
 func (e *codeEmitter) emitU32(op byte, val int) {
-	e.code = append(e.code, op,
-		byte((val>>24)&0xFF), byte((val>>16)&0xFF),
-		byte((val>>8)&0xFF), byte(val&0xFF))
+	e.code = append(e.code, op)
+	e.u32(operandName(op), val)
 }
 
+// emitInt pushes an Int constant with the narrowest encoding that holds it.
+func (e *codeEmitter) emitInt(v int64) {
+	switch {
+	case v >= 0 && v <= math.MaxUint8:
+		e.emitU8(OpPUSH_INT, int(v))
+	case v >= 0 && v <= math.MaxUint16:
+		e.emitU16(OpPUSH_INT16, int(v))
+	case v >= 0 && v <= math.MaxUint32:
+		e.emitU32(OpPUSH_INT32, int(v))
+	default:
+		e.code = append(e.code, OpPUSH_INT64)
+		e.code = binary.BigEndian.AppendUint64(e.code, uint64(v))
+	}
+}
+
+// emitStr pushes the string at a string table index.
+func (e *codeEmitter) emitStr(idx int) {
+	if idx <= math.MaxUint16 {
+		e.emitU16(OpPUSH_STR, idx)
+	} else {
+		e.emitU32(OpPUSH_STR32, idx)
+	}
+}
+
+// emitList builds a list from the top count stack values.
+func (e *codeEmitter) emitList(count int) {
+	if count <= math.MaxUint8 {
+		e.emitU8(OpLIST_NEW, count)
+	} else {
+		e.emitU32(OpLIST_NEW32, count)
+	}
+}
+
+func (e *codeEmitter) emitLocalGet(slot int) {
+	if slot <= math.MaxUint8 {
+		e.emitU8(OpLOCAL_GET, slot)
+	} else {
+		e.emitU16(OpLOCAL_GET16, slot)
+	}
+}
+
+func (e *codeEmitter) emitLocalSet(slot int) {
+	if slot <= math.MaxUint8 {
+		e.emitU8(OpLOCAL_SET, slot)
+	} else {
+		e.emitU16(OpLOCAL_SET16, slot)
+	}
+}
+
+// Jump operands are 32 bits wide, so no realistic function body can outgrow
+// them; patchJump still checks.
 func (e *codeEmitter) emitJumpPlaceholder(op byte) int {
 	e.code = append(e.code, op)
 	patch := len(e.code)
-	e.code = append(e.code, 0, 0)
+	e.code = append(e.code, 0, 0, 0, 0)
 	return patch
 }
 
 func (e *codeEmitter) patchJump(patch int) {
-	offset := len(e.code) - patch - 2
-	e.code[patch] = byte((offset >> 8) & 0xFF)
-	e.code[patch+1] = byte(offset & 0xFF)
+	e.patchU32(patch, len(e.code)-patch-4)
+}
+
+func (e *codeEmitter) patchU32(at, val int) {
+	if uint64(val) > math.MaxUint32 {
+		e.limit("size of one function's code", val, math.MaxUint32)
+	}
+	binary.BigEndian.PutUint32(e.code[at:], uint32(val))
 }
 
 // ── Local Scope ──
@@ -198,6 +321,12 @@ func (s *localScope) allocate(name string) int {
 	s.nextSlot++
 	s.slots[name] = slot
 	return slot
+}
+
+// has reports whether name is a local here.
+func (s *localScope) has(name string) bool {
+	_, ok := s.get(name)
+	return ok
 }
 
 func (s *localScope) get(name string) (int, bool) {
@@ -241,6 +370,7 @@ type Compiler struct {
 	words        []BytecodeWord
 	wordIDs      map[string]int
 	wordParams   map[string]int // top-level word name → declared param count
+	unionVariants map[string][]string // type name → its variant names
 	nextWordID   int
 	resumeVars   map[string]int
 	lambdaBodies []deferredLambda
@@ -260,7 +390,11 @@ func NewCompiler() *Compiler {
 		rationalIdx:          make(map[float64]int),
 		wordIDs:              make(map[string]int),
 		wordParams:           make(map[string]int),
-		nextWordID:           450,
+		unionVariants: map[string][]string{
+			"Option":   {"Some", "None"},
+			"Ordering": {"Lt", "Eq_", "Gt"},
+		},
+		nextWordID:           firstUserWordID,
 		resumeVars:           make(map[string]int),
 		variantInfos:         make(map[string]variantInfo),
 		effectOps:            make(map[string]int),
@@ -290,6 +424,10 @@ func (c *Compiler) internRational(r float64) int {
 	return idx
 }
 
+// firstUserWordID is where IDs of a program's own words start; the VM reads
+// anything lower as a builtin.
+const firstUserWordID = 450
+
 func (c *Compiler) allocWordID(name string) int {
 	if id, ok := c.wordIDs[name]; ok {
 		return id
@@ -301,7 +439,20 @@ func (c *Compiler) allocWordID(name string) int {
 }
 
 // Compile compiles a program into a BytecodeModule.
-func (c *Compiler) Compile(program *ast.Program) *BytecodeModule {
+//
+// A program that cannot be compiled faithfully yields a module with Err set,
+// which the VM refuses to run.
+func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
+	defer func() {
+		if r := recover(); r != nil {
+			compileErr, ok := r.(*CompileError)
+			if !ok {
+				panic(r)
+			}
+			mod = &BytecodeModule{Err: compileErr}
+		}
+	}()
+
 	// Register VM builtin word IDs
 	for name, id := range vmBuiltins {
 		c.wordIDs[name] = id
@@ -324,8 +475,12 @@ func (c *Compiler) Compile(program *ast.Program) *BytecodeModule {
 			code := make([]byte, len(ops)+1)
 			copy(code, ops)
 			code[len(ops)] = OpRET
+			numParams, known := builtinArity[name]
+			if !known {
+				numParams = -1
+			}
 			c.words = append(c.words, BytecodeWord{
-				Name: name, WordID: id, Code: code, NumParams: -1, IsPublic: false,
+				Name: name, WordID: id, Code: code, NumParams: numParams, IsPublic: false,
 			})
 		}
 	}
@@ -352,6 +507,16 @@ func (c *Compiler) Compile(program *ast.Program) *BytecodeModule {
 
 	// Register built-in interface methods
 	c.registerBuiltinImpls()
+
+	for _, tl := range program.TopLevels {
+		if t, ok := tl.(ast.TopTypeDecl); ok {
+			variants := make([]string, len(t.Variants))
+			for i, v := range t.Variants {
+				variants[i] = v.Name
+			}
+			c.unionVariants[t.Name] = variants
+		}
+	}
 
 	// First pass: allocate word IDs, register variants, effect ops, etc.
 	for _, tl := range program.TopLevels {
@@ -387,6 +552,11 @@ func (c *Compiler) Compile(program *ast.Program) *BytecodeModule {
 func (c *Compiler) firstPass(tl ast.TopLevel) {
 	switch t := tl.(type) {
 	case ast.TopDefinition:
+		if id, ok := c.wordIDs[t.Name]; ok && id < firstUserWordID {
+			// Defining a builtin's name adds a word; the builtin keeps its
+			// own for operators and for the library code that relies on it.
+			delete(c.wordIDs, t.Name)
+		}
 		c.allocWordID(t.Name)
 		c.wordParams[t.Name] = len(t.Sig.Params)
 	case ast.TopTypeDecl:
@@ -423,21 +593,41 @@ func (c *Compiler) firstPass(tl ast.TopLevel) {
 			if t.Interface == "From" && m.Name == "from" && len(t.TypeArgs) > 0 {
 				dispatchTag = c.typeExprToTag(t.TypeArgs[0])
 			}
-			implWordName := m.Name + "$" + dispatchTag
+			implWordName := c.implWordName(m.Name, dispatchTag)
 			c.allocWordID(implWordName)
 			if _, ok := c.dispatchTable[m.Name]; !ok {
 				c.dispatchTable[m.Name] = make(map[string]int)
 			}
-			c.dispatchTable[m.Name][dispatchTag] = c.wordIDs[implWordName]
+			// Values of a union type are tagged with their variant, not the
+			// type, so its impl answers for each of them.
+			tags := []string{dispatchTag}
+			if variants, ok := c.unionVariants[dispatchTag]; ok {
+				tags = variants
+			}
+			for _, tag := range tags {
+				c.dispatchTable[m.Name][tag] = c.wordIDs[implWordName]
+			}
+			switch m.Name {
+			case "show", "eq", "clone":
+				// Plain programs use opcodes for these; an impl makes them
+				// dispatch.
+				c.interfaceMethods[m.Name] = true
+			}
 		}
 		if t.Interface == "From" && len(t.TypeArgs) > 0 {
 			sourceTag := c.typeExprToTag(t.TypeArgs[0])
-			fromWordName := "from$" + sourceTag
+			fromWordName := c.implWordName("from", sourceTag)
 			if fromWordID, ok := c.wordIDs[fromWordName]; ok {
 				if _, ok := c.dispatchTable["into"]; !ok {
 					c.dispatchTable["into"] = make(map[string]int)
 				}
-				c.dispatchTable["into"][sourceTag] = fromWordID
+				tags := []string{sourceTag}
+				if variants, ok := c.unionVariants[sourceTag]; ok {
+					tags = variants
+				}
+				for _, tag := range tags {
+					c.dispatchTable["into"][tag] = fromWordID
+				}
 			}
 		}
 	case ast.TopUseDecl:
@@ -485,7 +675,7 @@ func (c *Compiler) compileTopLevel(tl ast.TopLevel) {
 		}
 		for i := len(t.Sig.Params) - 1; i >= 0; i-- {
 			slot, _ := scope.get(t.Sig.Params[i].Name)
-			e.emitU8(OpLOCAL_SET, slot)
+			e.emitLocalSet(slot)
 		}
 
 		c.compileExpr(t.Body, e, scope, true)
@@ -509,7 +699,7 @@ func (c *Compiler) compileTopLevel(tl ast.TopLevel) {
 			if t.Interface == "From" && m.Name == "from" && len(t.TypeArgs) > 0 {
 				dispatchTag = c.typeExprToTag(t.TypeArgs[0])
 			}
-			implWordName := m.Name + "$" + dispatchTag
+			implWordName := c.implWordName(m.Name, dispatchTag)
 			wordID := c.wordIDs[implWordName]
 			e := &codeEmitter{}
 			scope := newLocalScope()
@@ -522,7 +712,7 @@ func (c *Compiler) compileTopLevel(tl ast.TopLevel) {
 				}
 				for i := len(lam.Params) - 1; i >= 0; i-- {
 					slot, _ := scope.get(lam.Params[i].Name)
-					e.emitU8(OpLOCAL_SET, slot)
+					e.emitLocalSet(slot)
 				}
 				c.compileExpr(lam.Body, e, scope, true)
 			} else {
@@ -536,15 +726,15 @@ func (c *Compiler) compileTopLevel(tl ast.TopLevel) {
 				}
 				for i := paramCount - 1; i >= 0; i-- {
 					slot, _ := scope.get(fmt.Sprintf("__arg%d", i))
-					e.emitU8(OpLOCAL_SET, slot)
+					e.emitLocalSet(slot)
 				}
 				for i := 0; i < paramCount; i++ {
 					slot, _ := scope.get(fmt.Sprintf("__arg%d", i))
-					e.emitU8(OpLOCAL_GET, slot)
+					e.emitLocalGet(slot)
 				}
 				c.compileExpr(m.Body, e, scope, false)
 				e.emit(OpTAIL_CALL_DYN)
-				e.code = append(e.code, byte(paramCount&0xFF))
+				e.u8("number of call arguments", paramCount)
 			}
 			e.emit(OpRET)
 
@@ -567,21 +757,23 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 
 	case ast.ExprVar:
 		if slot, ok := scope.get(x.Name); ok {
-			e.emitU8(OpLOCAL_GET, slot)
+			e.emitLocalGet(slot)
 		} else if vi, ok := c.variantInfos[x.Name]; ok && vi.arity == 0 {
 			e.emitU8(OpUNION_NEW, vi.tag)
 			e.code = append(e.code, 0) // arity = 0
+		} else if arity := c.operationArity(x); arity > 0 {
+			c.compileLambda(etaExpand(x, arity), e, scope)
 		} else if wordID, ok := c.wordIDs[x.Name]; ok {
 			e.emitU16(OpQUOTE, wordID)
 		} else {
 			strIdx := c.internString(x.Name)
-			e.emitU16(OpPUSH_STR, strIdx)
+			e.emitStr(strIdx)
 		}
 
 	case ast.ExprLet:
 		c.compileExpr(x.Value, e, scope, false)
 		slot := scope.allocate(x.Name)
-		e.emitU8(OpLOCAL_SET, slot)
+		e.emitLocalSet(slot)
 		if x.Body != nil {
 			c.compileExpr(x.Body, e, scope, tail)
 		} else {
@@ -610,7 +802,7 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 		for _, el := range x.Elements {
 			c.compileExpr(el, e, scope, false)
 		}
-		e.emitU8(OpLIST_NEW, len(x.Elements))
+		e.emitList(len(x.Elements))
 
 	case ast.ExprTuple:
 		for _, el := range x.Elements {
@@ -634,19 +826,14 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 			e.emitU8(OpRECORD_NEW, len(x.Fields))
 			for _, f := range x.Fields {
 				nameIdx := c.internString(f.Name)
-				e.code = append(e.code, byte((nameIdx>>8)&0xFF), byte(nameIdx&0xFF))
+				e.u16("number of distinct strings and names", nameIdx)
 			}
 		}
 
 	case ast.ExprFieldAccess:
 		if varExpr, ok := x.Object.(ast.ExprVar); ok {
 			dottedName := varExpr.Name + "." + x.Field
-			if _, ok := builtinOps[dottedName]; ok {
-				strIdx := c.internString(dottedName)
-				e.emitU16(OpPUSH_STR, strIdx)
-				return
-			}
-			if dottedWordID, ok := c.wordIDs[dottedName]; ok {
+			if dottedWordID, ok := c.wordIDs[dottedName]; ok && (isBuiltinName(dottedName) || !scope.has(varExpr.Name)) {
 				e.emitU16(OpQUOTE, dottedWordID)
 				return
 			}
@@ -691,14 +878,7 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 func (c *Compiler) compileLiteral(lit ast.Literal, e *codeEmitter) {
 	switch l := lit.(type) {
 	case ast.LitInt:
-		v := l.Value
-		if v >= 0 && v <= 255 {
-			e.emitU8(OpPUSH_INT, int(v))
-		} else if v >= 0 && v <= 0xFFFF {
-			e.emitU16(OpPUSH_INT16, int(v))
-		} else {
-			e.emitU32(OpPUSH_INT32, int(v))
-		}
+		e.emitInt(l.Value)
 	case ast.LitRat:
 		idx := c.internRational(l.Value)
 		e.emitU32(OpPUSH_RAT, idx)
@@ -710,7 +890,7 @@ func (c *Compiler) compileLiteral(lit ast.Literal, e *codeEmitter) {
 		}
 	case ast.LitStr:
 		idx := c.internString(l.Value)
-		e.emitU16(OpPUSH_STR, idx)
+		e.emitStr(idx)
 	case ast.LitUnit:
 		e.emit(OpPUSH_UNIT)
 	}
@@ -718,14 +898,14 @@ func (c *Compiler) compileLiteral(lit ast.Literal, e *codeEmitter) {
 
 func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *localScope, tail bool) {
 	// Check if calling a resume continuation
-	if varExpr, ok := expr.Fn.(ast.ExprVar); ok {
+	if varExpr, ok := expr.Fn.(ast.ExprVar); ok && !varExpr.Builtin {
 		if kSlot, isResume := c.resumeVars[varExpr.Name]; isResume {
 			if len(expr.Args) > 0 {
 				c.compileExpr(expr.Args[0], e, scope, false)
 			} else {
 				e.emit(OpPUSH_UNIT)
 			}
-			e.emitU8(OpLOCAL_GET, kSlot)
+			e.emitLocalGet(kSlot)
 			e.emit(OpRESUME)
 			return
 		}
@@ -733,42 +913,60 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 
 	if varExpr, ok := expr.Fn.(ast.ExprVar); ok {
 		name := varExpr.Name
+		// Nothing the program defines hides the builtin behind an operator;
+		// everything else resolves local, then top-level, then builtin.
+		isLocal := !varExpr.Builtin && scope.has(name)
+		_, isWord := c.wordParams[name]
+		isWord = isWord && !varExpr.Builtin
+		wordID, isKnownWord := c.wordIDs[name]
+		if builtinID, ok := vmBuiltins[name]; ok && varExpr.Builtin {
+			wordID = builtinID
+		}
 
 		// Effect operation
-		if arity, isEffect := c.effectOps[name]; isEffect {
-			if _, isLocal := scope.get(name); !isLocal {
-				_ = arity
+		if _, isEffect := c.effectOps[name]; isEffect && !isWord && !varExpr.Builtin {
+			if !isLocal {
 				effectID := c.internString(name)
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
 				}
 				e.emit(OpEFFECT_PERFORM)
-				e.code = append(e.code, byte((effectID>>8)&0xFF), byte(effectID&0xFF))
-				e.code = append(e.code, byte(len(expr.Args)&0xFF))
+				e.u16("number of distinct strings and names", effectID)
+				e.u8("number of call arguments", len(expr.Args))
 				return
 			}
 		}
 
 		// Variant constructor
-		if vi, ok := c.variantInfos[name]; ok && vi.arity > 0 {
+		if vi, ok := c.variantInfos[name]; ok && vi.arity > 0 && len(expr.Args) >= vi.arity {
 			for _, arg := range expr.Args {
 				c.compileExpr(arg, e, scope, false)
 			}
 			e.emitU8(OpUNION_NEW, vi.tag)
-			e.code = append(e.code, byte(vi.arity&0xFF))
+			e.u8("number of variant fields", vi.arity)
+			return
+		}
+
+		// a != b is the negation of an Eq impl.
+		if name == "neq" && !isWord && !isLocal && c.interfaceMethods["eq"] && len(expr.Args) == 2 {
+			eq := ast.ExprVar{Name: "eq", Loc: varExpr.Loc, Builtin: true}
+			c.compileApply(ast.ExprApply{Fn: eq, Args: expr.Args, Loc: expr.Loc}, e, scope, false)
+			e.emit(OpNOT)
 			return
 		}
 
 		// Interface method dispatch
-		if c.interfaceMethods[name] {
-			if _, isLocal := scope.get(name); !isLocal {
+		dispatches := c.interfaceMethods[name] && !isWord &&
+			(!varExpr.Builtin || operatorMethods[name])
+		if dispatches && (len(expr.Args) == 0 || len(expr.Args) >= c.interfaceMethodParam[name]) {
+			if !isLocal {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
 				}
 				methodIdx := c.internString(name)
 				e.emit(OpDISPATCH)
-				e.code = append(e.code, byte((methodIdx>>8)&0xFF), byte(methodIdx&0xFF))
-				e.code = append(e.code, byte(len(expr.Args)&0xFF))
+				e.u16("number of distinct strings and names", methodIdx)
+				e.u8("number of call arguments", len(expr.Args))
 				return
 			}
 		}
@@ -776,9 +974,9 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		// Builtins and top-level words — but locals shadow both, so a
 		// parameter named e.g. 'next' or 'map' called as a function goes
 		// through the dynamic-call path below instead.
-		if _, isLocal := scope.get(name); !isLocal {
+		if !isLocal && !dispatches {
 			// Builtin direct opcode
-			if ops, ok := builtinOps[name]; ok {
+			if ops, ok := builtinOps[name]; ok && !isWord && takesExactly(name, len(expr.Args)) {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
 				}
@@ -789,8 +987,8 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 			// Known word. Static calls require an exact arity match; partial
 			// and over-application go through the dynamic path below, where
 			// the VM adapts the call (functions are curried).
-			if wordID, ok := c.wordIDs[name]; ok {
-				if want, known := c.wordParams[name]; !known || want == len(expr.Args) {
+			if isKnownWord {
+				if want := c.wordParams[name]; want == len(expr.Args) || !isWord && takesExactly(name, len(expr.Args)) {
 					for _, arg := range expr.Args {
 						c.compileExpr(arg, e, scope, false)
 					}
@@ -807,8 +1005,15 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 
 	// Dotted builtin calls (str.cat, http.get, etc.)
 	if fa, ok := expr.Fn.(ast.ExprFieldAccess); ok {
-		if varExpr, ok := fa.Object.(ast.ExprVar); ok {
-			dottedName := varExpr.Name + "." + fa.Field
+		// A builtin's dotted name means the builtin even where a local has the
+		// module's name: `let json = json.dec(s)` is common.
+		var dottedName string
+		varExpr, ok := fa.Object.(ast.ExprVar)
+		if ok {
+			dottedName = varExpr.Name + "." + fa.Field
+			ok = takesExactly(dottedName, len(expr.Args)) && (isBuiltinName(dottedName) || !scope.has(varExpr.Name))
+		}
+		if ok {
 			if ops, ok := builtinOps[dottedName]; ok {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
@@ -840,7 +1045,46 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 	} else {
 		e.emit(OpCALL_DYN)
 	}
-	e.code = append(e.code, byte(len(expr.Args)&0xFF))
+	e.u8("number of call arguments", len(expr.Args))
+}
+
+// operatorMethods are the interface methods that syntax calls: == through
+// Eq, and string interpolation through Show. No other operator dispatches.
+var operatorMethods = map[string]bool{"eq": true, "show": true}
+
+// operationArity returns the parameter count of an effect operation,
+// interface method or constructor used as a value, and 0 for other names.
+// These have no word of their own to refer to.
+func (c *Compiler) operationArity(v ast.ExprVar) int {
+	if _, isWord := c.wordParams[v.Name]; isWord || v.Builtin {
+		return 0
+	}
+	if n, ok := c.effectOps[v.Name]; ok {
+		return n
+	}
+	if vi, ok := c.variantInfos[v.Name]; ok {
+		return vi.arity
+	}
+	if c.interfaceMethods[v.Name] {
+		return c.interfaceMethodParam[v.Name]
+	}
+	if v.Name == "neq" && c.interfaceMethods["eq"] {
+		return 2 // the negation of an Eq impl; see compileApply
+	}
+	return 0
+}
+
+// etaExpand turns the name of an operation into fn(p0, ...) => op(p0, ...).
+func etaExpand(op ast.ExprVar, arity int) ast.ExprLambda {
+	lam := ast.ExprLambda{Loc: op.Loc}
+	call := ast.ExprApply{Fn: op, Loc: op.Loc}
+	for i := 0; i < arity; i++ {
+		name := fmt.Sprintf("__arg%d", i)
+		lam.Params = append(lam.Params, ast.Param{Name: name})
+		call.Args = append(call.Args, ast.ExprVar{Name: name, Loc: op.Loc})
+	}
+	lam.Body = call
+	return lam
 }
 
 func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *localScope, tail bool) {
@@ -864,16 +1108,16 @@ func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *loc
 	for gi, arm := range opArms {
 		armEffectID := c.internString(arm.Name)
 		e.emit(OpHANDLE_PUSH)
-		e.code = append(e.code, byte((armEffectID>>8)&0xFF), byte(armEffectID&0xFF))
+		e.u16("number of distinct strings and names", armEffectID)
 		patch := len(e.code)
-		e.code = append(e.code, 0, 0) // handler_offset placeholder
-		e.code = append(e.code, byte(gi&0xFF))
+		e.code = append(e.code, 0, 0, 0, 0) // handler_offset placeholder
+		e.u8("number of handler arms", gi)
 		handlerPatches = append(handlerPatches, patch)
 	}
 	if len(opArms) == 0 && returnArm != nil {
 		e.emit(OpHANDLE_PUSH)
 		e.code = append(e.code, 0xFF, 0xFF) // sentinel
-		e.code = append(e.code, 0, 0)       // handler_offset unused
+		e.code = append(e.code, 0, 0, 0, 0) // handler_offset unused
 		e.code = append(e.code, 0)           // groupIdx
 	}
 
@@ -887,7 +1131,7 @@ func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *loc
 		returnScope := scope.child()
 		if len(returnArm.Params) > 0 {
 			slot := returnScope.allocate(returnArm.Params[0].Name)
-			e.emitU8(OpLOCAL_SET, slot)
+			e.emitLocalSet(slot)
 		}
 		c.compileExpr(returnArm.Body, e, returnScope, tail)
 	}
@@ -895,15 +1139,13 @@ func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *loc
 	endPatches := []int{e.emitJumpPlaceholder(OpJMP)}
 
 	for gi, arm := range opArms {
-		handlerOff := len(e.code)
-		e.code[handlerPatches[gi]] = byte((handlerOff >> 8) & 0xFF)
-		e.code[handlerPatches[gi]+1] = byte(handlerOff & 0xFF)
+		e.patchU32(handlerPatches[gi], len(e.code))
 
 		armScope := scope.child()
 
 		if arm.ResumeName != "" {
 			kSlot := armScope.allocate(arm.ResumeName)
-			e.emitU8(OpLOCAL_SET, kSlot)
+			e.emitLocalSet(kSlot)
 			c.resumeVars[arm.ResumeName] = kSlot
 		} else {
 			e.emit(OpDROP)
@@ -919,7 +1161,7 @@ func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *loc
 			if i >= opArity {
 				e.emit(OpPUSH_UNIT)
 			}
-			e.emitU8(OpLOCAL_SET, slot)
+			e.emitLocalSet(slot)
 		}
 
 		c.compileExpr(arm.Body, e, armScope, false)
@@ -944,8 +1186,8 @@ func (c *Compiler) compilePerform(expr ast.ExprPerform, e *codeEmitter, scope *l
 				c.compileExpr(arg, e, scope, false)
 			}
 			e.emit(OpEFFECT_PERFORM)
-			e.code = append(e.code, byte((effectID>>8)&0xFF), byte(effectID&0xFF))
-			e.code = append(e.code, byte(len(apply.Args)&0xFF))
+			e.u16("number of distinct strings and names", effectID)
+			e.u8("number of call arguments", len(apply.Args))
 			return
 		}
 	}
@@ -976,12 +1218,12 @@ func (c *Compiler) compileLambda(expr ast.ExprLambda, e *codeEmitter, scope *loc
 	} else {
 		for _, v := range freeVars {
 			if slot, ok := scope.get(v); ok {
-				e.emitU8(OpLOCAL_GET, slot)
+				e.emitLocalGet(slot)
 			}
 		}
-		e.code = append(e.code, OpCLOSURE,
-			byte((lambdaWordID>>8)&0xFF), byte(lambdaWordID&0xFF),
-			byte(len(freeVars)&0xFF))
+		e.emit(OpCLOSURE)
+		e.u16("number of functions", lambdaWordID)
+		e.u8("number of variables a function captures", len(freeVars))
 	}
 }
 
@@ -1128,11 +1370,11 @@ func (c *Compiler) flushLambdaBodies() {
 			// Pop captures first (on top), then args
 			for i := len(lam.captures) - 1; i >= 0; i-- {
 				slot, _ := bodyScope.get(lam.captures[i])
-				e.emitU8(OpLOCAL_SET, slot)
+				e.emitLocalSet(slot)
 			}
 			for i := len(lam.params) - 1; i >= 0; i-- {
 				slot, _ := bodyScope.get(lam.params[i].Name)
-				e.emitU8(OpLOCAL_SET, slot)
+				e.emitLocalSet(slot)
 			}
 
 			c.compileExpr(lam.body, e, bodyScope, true)
@@ -1150,29 +1392,32 @@ func (c *Compiler) flushLambdaBodies() {
 func (c *Compiler) compileMatch(expr ast.ExprMatch, e *codeEmitter, scope *localScope, tail bool) {
 	c.compileExpr(expr.Subject, e, scope, false)
 	subjectSlot := scope.allocate("__match_subject")
-	e.emitU8(OpLOCAL_SET, subjectSlot)
+	e.emitLocalSet(subjectSlot)
 
-	var endPatches []int
-
-	for i, arm := range expr.Arms {
-		isLast := i == len(expr.Arms)-1
-		armScope := scope.child()
-
-		var nextArmPatches []int
-		if !isLast {
-			nextArmPatches = c.compilePatternTest(arm.Pattern, subjectSlot, e, armScope)
-		} else {
-			c.compilePatternBind(arm.Pattern, subjectSlot, e, armScope)
-		}
-
-		c.compileExpr(arm.Body, e, armScope, tail)
-
-		if !isLast {
-			endPatches = append(endPatches, e.emitJumpPlaceholder(OpJMP))
-		}
-		for _, patch := range nextArmPatches {
+	// Every arm is tested, the last one included: the checker cannot prove
+	// that a match on an Any value is exhaustive, and running an arm whose
+	// pattern does not match gives a wrong answer without an error.
+	var endPatches, failPatches []int
+	for _, arm := range expr.Arms {
+		for _, patch := range failPatches {
 			e.patchJump(patch)
 		}
+		armScope := scope.child()
+		failPatches = c.compilePatternTest(arm.Pattern, subjectSlot, e, armScope)
+		c.compileExpr(arm.Body, e, armScope, tail)
+		if len(failPatches) == 0 {
+			break // matches everything, so later arms are unreachable
+		}
+		endPatches = append(endPatches, e.emitJumpPlaceholder(OpJMP))
+	}
+
+	if len(failPatches) > 0 || len(expr.Arms) == 0 {
+		for _, patch := range failPatches {
+			e.patchJump(patch)
+		}
+		e.markLoc(expr.Loc)
+		e.emitLocalGet(subjectSlot)
+		e.emit(OpMATCH_FAIL)
 	}
 
 	for _, p := range endPatches {
@@ -1188,27 +1433,34 @@ func (c *Compiler) compileMatch(expr ast.ExprMatch, e *codeEmitter, scope *local
 func (c *Compiler) compilePatternTest(pat ast.Pattern, subjectSlot int, e *codeEmitter, scope *localScope) []int {
 	var patches []int
 	switch p := pat.(type) {
-	case ast.PatWildcard, ast.PatVar:
-		c.compilePatternBind(pat, subjectSlot, e, scope)
+	case ast.PatWildcard:
+		// matches anything, binds nothing
+
+	case ast.PatVar:
+		e.emitLocalGet(subjectSlot)
+		e.emitLocalSet(scope.allocate(p.Name))
 
 	case ast.PatLiteral:
-		e.emitU8(OpLOCAL_GET, subjectSlot)
+		e.emitLocalGet(subjectSlot)
 		c.compileLiteral(p.Value, e)
 		e.emit(OpEQ)
 		patches = append(patches, e.emitJumpPlaceholder(OpJMP_UNLESS))
 
 	case ast.PatVariant:
+		vi, known := c.variantInfos[p.Name]
+		if !known {
+			e.fail("E010", fmt.Sprintf("unknown variant '%s' in pattern", p.Name))
+		}
 		c.emitKindTest(e, subjectSlot, 2, 0xFF, &patches)
-		e.emitU8(OpLOCAL_GET, subjectSlot)
+		e.emitLocalGet(subjectSlot)
 		e.emit(OpVARIANT_TAG)
-		vi := c.variantInfos[p.Name]
-		e.emitU8(OpPUSH_INT, vi.tag)
+		e.emitInt(int64(vi.tag))
 		e.emit(OpEQ)
 		patches = append(patches, e.emitJumpPlaceholder(OpJMP_UNLESS))
 		for i, argPat := range p.Args {
 			sub := c.testProjected(argPat, e, scope,
 				func() {
-					e.emitU8(OpLOCAL_GET, subjectSlot)
+					e.emitLocalGet(subjectSlot)
 					e.emitU8(OpVARIANT_FIELD, i)
 				},
 				fmt.Sprintf("__variant_arg_%d_%d", subjectSlot, i))
@@ -1220,7 +1472,7 @@ func (c *Compiler) compilePatternTest(pat ast.Pattern, subjectSlot int, e *codeE
 		for i, elPat := range p.Elements {
 			sub := c.testProjected(elPat, e, scope,
 				func() {
-					e.emitU8(OpLOCAL_GET, subjectSlot)
+					e.emitLocalGet(subjectSlot)
 					e.emitU8(OpTUPLE_GET, i)
 				},
 				fmt.Sprintf("__tuple_el_%d_%d", subjectSlot, i))
@@ -1230,7 +1482,7 @@ func (c *Compiler) compilePatternTest(pat ast.Pattern, subjectSlot int, e *codeE
 	case ast.PatRecord:
 		c.emitKindTest(e, subjectSlot, 3, 0xFF, &patches)
 		for _, pf := range p.Fields {
-			e.emitU8(OpLOCAL_GET, subjectSlot)
+			e.emitLocalGet(subjectSlot)
 			e.emitU16(OpRECORD_HAS, c.internString(pf.Name))
 			patches = append(patches, e.emitJumpPlaceholder(OpJMP_UNLESS))
 		}
@@ -1239,34 +1491,34 @@ func (c *Compiler) compilePatternTest(pat ast.Pattern, subjectSlot int, e *codeE
 			if pf.Pattern != nil {
 				sub := c.testProjected(pf.Pattern, e, scope,
 					func() {
-						e.emitU8(OpLOCAL_GET, subjectSlot)
+						e.emitLocalGet(subjectSlot)
 						fieldID := c.internString(pf.Name)
 						e.emitU16(OpRECORD_GET, fieldID)
 					},
 					fmt.Sprintf("__rec_field_%d_%s", subjectSlot, pf.Name))
 				patches = append(patches, sub...)
 			} else {
-				e.emitU8(OpLOCAL_GET, subjectSlot)
+				e.emitLocalGet(subjectSlot)
 				fieldID := c.internString(pf.Name)
 				e.emitU16(OpRECORD_GET, fieldID)
 				slot := scope.allocate(pf.Name)
-				e.emitU8(OpLOCAL_SET, slot)
+				e.emitLocalSet(slot)
 			}
 		}
 		c.compileRecordRest(p, subjectSlot, e, scope)
 
 	case ast.PatList:
 		c.emitKindTest(e, subjectSlot, 0, 0xFF, &patches)
-		e.emitU8(OpLOCAL_GET, subjectSlot)
+		e.emitLocalGet(subjectSlot)
 		e.emit(OpLIST_LEN)
-		e.emitU8(OpPUSH_INT, len(p.Elements))
+		e.emitInt(int64(len(p.Elements)))
 		if p.HasRest {
 			e.emit(OpGTE)
 		} else {
 			e.emit(OpEQ)
 		}
 		patches = append(patches, e.emitJumpPlaceholder(OpJMP_UNLESS))
-		patches = append(patches, c.compileListParts(p, subjectSlot, e, scope, true)...)
+		patches = append(patches, c.compileListParts(p, subjectSlot, e, scope)...)
 	}
 	return patches
 }
@@ -1281,12 +1533,12 @@ func (c *Compiler) testProjected(pat ast.Pattern, e *codeEmitter, scope *localSc
 	case ast.PatVar:
 		emitLoad()
 		slot := scope.allocate(sp.Name)
-		e.emitU8(OpLOCAL_SET, slot)
+		e.emitLocalSet(slot)
 		return nil
 	default:
 		emitLoad()
 		tempSlot := scope.allocate(tempName)
-		e.emitU8(OpLOCAL_SET, tempSlot)
+		e.emitLocalSet(tempSlot)
 		return c.compilePatternTest(pat, tempSlot, e, scope)
 	}
 }
@@ -1296,7 +1548,7 @@ func (c *Compiler) testProjected(pat ast.Pattern, e *codeEmitter, scope *localSc
 // trapping. This matters when matching Any-typed values whose shape varies
 // between arms (e.g. Some([..]) vs Some((a, b))).
 func (c *Compiler) emitKindTest(e *codeEmitter, subjectSlot int, kind, arity byte, patches *[]int) {
-	e.emitU8(OpLOCAL_GET, subjectSlot)
+	e.emitLocalGet(subjectSlot)
 	e.emitU8(OpKIND_TEST, int(kind))
 	e.code = append(e.code, arity)
 	*patches = append(*patches, e.emitJumpPlaceholder(OpJMP_UNLESS))
@@ -1307,22 +1559,21 @@ func (c *Compiler) compileRecordRest(p ast.PatRecord, subjectSlot int, e *codeEm
 	if p.Rest == "" || p.Rest == "_" {
 		return
 	}
-	e.emitU8(OpLOCAL_GET, subjectSlot)
+	e.emitLocalGet(subjectSlot)
 	e.emitU8(OpRECORD_REST, len(p.Fields))
 	for _, pf := range p.Fields {
 		nameIdx := c.internString(pf.Name)
-		e.code = append(e.code, byte((nameIdx>>8)&0xFF), byte(nameIdx&0xFF))
+		e.u16("number of distinct strings and names", nameIdx)
 	}
 	slot := scope.allocate(p.Rest)
-	e.emitU8(OpLOCAL_SET, slot)
+	e.emitLocalSet(slot)
 }
 
-// compileListParts binds (and, when withTests, tests) a list pattern's fixed
-// elements and rest capture. Elements before the rest index from the front;
-// elements after the rest index from the back. The length precondition has
-// already been established by the caller (or is guaranteed by exhaustiveness
-// for the final arm).
-func (c *Compiler) compileListParts(p ast.PatList, subjectSlot int, e *codeEmitter, scope *localScope, withTests bool) []int {
+// compileListParts tests and binds a list pattern's fixed elements and binds
+// its rest capture. Elements before the rest index from the front; elements
+// after the rest index from the back. The caller has already emitted the
+// length test.
+func (c *Compiler) compileListParts(p ast.PatList, subjectSlot int, e *codeEmitter, scope *localScope) []int {
 	var patches []int
 	prefix := p.Elements
 	var suffix []ast.Pattern
@@ -1332,39 +1583,24 @@ func (c *Compiler) compileListParts(p ast.PatList, subjectSlot int, e *codeEmitt
 	}
 
 	handle := func(elPat ast.Pattern, emitLoad func(), tempName string) {
-		if withTests {
-			patches = append(patches, c.testProjected(elPat, e, scope, emitLoad, tempName)...)
-			return
-		}
-		switch sp := elPat.(type) {
-		case ast.PatWildcard:
-		case ast.PatVar:
-			emitLoad()
-			slot := scope.allocate(sp.Name)
-			e.emitU8(OpLOCAL_SET, slot)
-		default:
-			emitLoad()
-			tempSlot := scope.allocate(tempName)
-			e.emitU8(OpLOCAL_SET, tempSlot)
-			c.compilePatternBind(elPat, tempSlot, e, scope)
-		}
+		patches = append(patches, c.testProjected(elPat, e, scope, emitLoad, tempName)...)
 	}
 
 	for i, elPat := range prefix {
 		i := i
 		handle(elPat, func() {
-			e.emitU8(OpLOCAL_GET, subjectSlot)
-			e.emitU8(OpPUSH_INT, i)
+			e.emitLocalGet(subjectSlot)
+			e.emitInt(int64(i))
 			e.emit(OpLIST_IDX)
 		}, fmt.Sprintf("__list_el_%d_%d", subjectSlot, i))
 	}
 	for m, elPat := range suffix {
 		fromEnd := len(suffix) - m
 		handle(elPat, func() {
-			e.emitU8(OpLOCAL_GET, subjectSlot)
-			e.emitU8(OpLOCAL_GET, subjectSlot)
+			e.emitLocalGet(subjectSlot)
+			e.emitLocalGet(subjectSlot)
 			e.emit(OpLIST_LEN)
-			e.emitU8(OpPUSH_INT, fromEnd)
+			e.emitInt(int64(fromEnd))
 			e.emit(OpSUB)
 			e.emit(OpLIST_IDX)
 		}, fmt.Sprintf("__list_sfx_%d_%d", subjectSlot, m))
@@ -1372,100 +1608,30 @@ func (c *Compiler) compileListParts(p ast.PatList, subjectSlot int, e *codeEmitt
 
 	if p.HasRest && p.Rest != "" && p.Rest != "_" {
 		// rest = col.take(col.drop(xs, prefixLen), len(xs) - prefixLen - suffixLen)
-		e.emitU8(OpLOCAL_GET, subjectSlot)
-		e.emitU8(OpPUSH_INT, len(prefix))
+		e.emitLocalGet(subjectSlot)
+		e.emitInt(int64(len(prefix)))
 		e.emitU16(OpCALL, vmBuiltins["col.drop"])
 		if len(suffix) > 0 {
-			e.emitU8(OpLOCAL_GET, subjectSlot)
+			e.emitLocalGet(subjectSlot)
 			e.emit(OpLIST_LEN)
-			e.emitU8(OpPUSH_INT, len(prefix)+len(suffix))
+			e.emitInt(int64(len(prefix)+len(suffix)))
 			e.emit(OpSUB)
 			e.emitU16(OpCALL, vmBuiltins["col.take"])
 		}
 		slot := scope.allocate(p.Rest)
-		e.emitU8(OpLOCAL_SET, slot)
+		e.emitLocalSet(slot)
 	}
 	return patches
 }
 
-func (c *Compiler) compilePatternBind(pat ast.Pattern, subjectSlot int, e *codeEmitter, scope *localScope) {
-	switch p := pat.(type) {
-	case ast.PatVar:
-		e.emitU8(OpLOCAL_GET, subjectSlot)
-		slot := scope.allocate(p.Name)
-		e.emitU8(OpLOCAL_SET, slot)
-	case ast.PatWildcard:
-		// nop
-	case ast.PatVariant:
-		for i, argPat := range p.Args {
-			switch ap := argPat.(type) {
-			case ast.PatVar:
-				e.emitU8(OpLOCAL_GET, subjectSlot)
-				e.emitU8(OpVARIANT_FIELD, i)
-				slot := scope.allocate(ap.Name)
-				e.emitU8(OpLOCAL_SET, slot)
-			case ast.PatWildcard:
-				// skip
-			default:
-				e.emitU8(OpLOCAL_GET, subjectSlot)
-				e.emitU8(OpVARIANT_FIELD, i)
-				tempSlot := scope.allocate(fmt.Sprintf("__variant_bind_%d_%d", subjectSlot, i))
-				e.emitU8(OpLOCAL_SET, tempSlot)
-				c.compilePatternBind(argPat, tempSlot, e, scope)
-			}
-		}
-	case ast.PatTuple:
-		for i, elPat := range p.Elements {
-			switch ep := elPat.(type) {
-			case ast.PatVar:
-				e.emitU8(OpLOCAL_GET, subjectSlot)
-				e.emitU8(OpTUPLE_GET, i)
-				slot := scope.allocate(ep.Name)
-				e.emitU8(OpLOCAL_SET, slot)
-			case ast.PatWildcard:
-				// skip
-			default:
-				e.emitU8(OpLOCAL_GET, subjectSlot)
-				e.emitU8(OpTUPLE_GET, i)
-				tempSlot := scope.allocate(fmt.Sprintf("__tuple_bind_%d_%d", subjectSlot, i))
-				e.emitU8(OpLOCAL_SET, tempSlot)
-				c.compilePatternBind(elPat, tempSlot, e, scope)
-			}
-		}
-	case ast.PatRecord:
-		for _, pf := range p.Fields {
-			if pf.Pattern != nil {
-				switch fp := pf.Pattern.(type) {
-				case ast.PatVar:
-					e.emitU8(OpLOCAL_GET, subjectSlot)
-					fieldID := c.internString(pf.Name)
-					e.emitU16(OpRECORD_GET, fieldID)
-					slot := scope.allocate(fp.Name)
-					e.emitU8(OpLOCAL_SET, slot)
-				case ast.PatWildcard:
-					// skip
-				default:
-					e.emitU8(OpLOCAL_GET, subjectSlot)
-					fieldID := c.internString(pf.Name)
-					e.emitU16(OpRECORD_GET, fieldID)
-					tempSlot := scope.allocate(fmt.Sprintf("__rec_bind_%d_%s", subjectSlot, pf.Name))
-					e.emitU8(OpLOCAL_SET, tempSlot)
-					c.compilePatternBind(pf.Pattern, tempSlot, e, scope)
-				}
-			} else {
-				e.emitU8(OpLOCAL_GET, subjectSlot)
-				fieldID := c.internString(pf.Name)
-				e.emitU16(OpRECORD_GET, fieldID)
-				slot := scope.allocate(pf.Name)
-				e.emitU8(OpLOCAL_SET, slot)
-			}
-		}
-		c.compileRecordRest(p, subjectSlot, e, scope)
-	case ast.PatList:
-		c.compileListParts(p, subjectSlot, e, scope, false)
-	case ast.PatLiteral:
-		// nop (bind phase, no value to extract)
+// implWordName names the word of a written impl. A union type's differs from
+// the per-variant words that deriving creates, since a type and a variant
+// (of itself or another type) may share a name.
+func (c *Compiler) implWordName(method, typeTag string) string {
+	if _, ok := c.unionVariants[typeTag]; ok {
+		return method + "$type$" + typeTag
 	}
+	return method + "$" + typeTag
 }
 
 func (c *Compiler) typeExprToTag(te ast.TypeExpr) string {
@@ -1488,6 +1654,10 @@ func (c *Compiler) typeExprToTag(te ast.TypeExpr) string {
 func (c *Compiler) registerBuiltinImpls() {
 	c.interfaceMethods["cmp"] = true
 	c.interfaceMethodParam["cmp"] = 2
+	// These dispatch only once the program has an impl of them.
+	c.interfaceMethodParam["show"] = 1
+	c.interfaceMethodParam["eq"] = 2
+	c.interfaceMethodParam["clone"] = 1
 
 	for _, prim := range []string{"Int", "Rat", "Str"} {
 		implName := "cmp$" + prim
@@ -1495,6 +1665,10 @@ func (c *Compiler) registerBuiltinImpls() {
 			c.dispatchTable["cmp"] = make(map[string]int)
 		}
 		c.dispatchTable["cmp"][prim] = c.wordIDs[implName]
+	}
+	// The runtime orders these with the same builtin.
+	for _, prim := range []string{"Bool", "Byte", "Unit"} {
+		c.dispatchTable["cmp"][prim] = c.wordIDs["cmp$Int"]
 	}
 
 	c.interfaceMethods["default"] = true
@@ -1521,10 +1695,10 @@ func (c *Compiler) registerPrimitiveDefaultImpls() {
 		}
 		c.dispatchTable["default"][typeTag] = wordID
 	}
-	emitDefault("Int", func(e *codeEmitter) { e.emitU8(OpPUSH_INT, 0) })
+	emitDefault("Int", func(e *codeEmitter) { e.emitInt(0) })
 	emitDefault("Rat", func(e *codeEmitter) { e.emitU32(OpPUSH_RAT, c.internRational(0.0)) })
 	emitDefault("Bool", func(e *codeEmitter) { e.emit(OpPUSH_FALSE) })
-	emitDefault("Str", func(e *codeEmitter) { e.emitU16(OpPUSH_STR, c.internString("")) })
+	emitDefault("Str", func(e *codeEmitter) { e.emitStr(c.internString("")) })
 	emitDefault("Unit", func(e *codeEmitter) { e.emit(OpPUSH_UNIT) })
 }
 
@@ -1692,26 +1866,26 @@ func (c *Compiler) compileDerivedShow(v ast.Variant) {
 	e := &codeEmitter{}
 	scope := newLocalScope()
 	selfSlot := scope.allocate("self")
-	e.emitU8(OpLOCAL_SET, selfSlot)
+	e.emitLocalSet(selfSlot)
 
 	if len(v.Fields) == 0 {
-		e.emitU16(OpPUSH_STR, c.internString(v.Name))
+		e.emitStr(c.internString(v.Name))
 	} else {
-		e.emitU16(OpPUSH_STR, c.internString(v.Name+"("))
+		e.emitStr(c.internString(v.Name+"("))
 		for i := 0; i < len(v.Fields); i++ {
 			if i > 0 {
-				e.emitU16(OpPUSH_STR, c.internString(", "))
+				e.emitStr(c.internString(", "))
 				e.emit(OpSTR_CAT)
 			}
-			e.emitU8(OpLOCAL_GET, selfSlot)
+			e.emitLocalGet(selfSlot)
 			e.emitU8(OpVARIANT_FIELD, i)
 			showIdx := c.internString("show")
 			e.emit(OpDISPATCH)
-			e.code = append(e.code, byte((showIdx>>8)&0xFF), byte(showIdx&0xFF))
+			e.u16("number of distinct strings and names", showIdx)
 			e.code = append(e.code, 1)
 			e.emit(OpSTR_CAT)
 		}
-		e.emitU16(OpPUSH_STR, c.internString(")"))
+		e.emitStr(c.internString(")"))
 		e.emit(OpSTR_CAT)
 	}
 	e.emit(OpRET)
@@ -1728,12 +1902,12 @@ func (c *Compiler) compileDerivedEq(v ast.Variant) {
 	scope := newLocalScope()
 	aSlot := scope.allocate("a")
 	bSlot := scope.allocate("b")
-	e.emitU8(OpLOCAL_SET, bSlot)
-	e.emitU8(OpLOCAL_SET, aSlot)
+	e.emitLocalSet(bSlot)
+	e.emitLocalSet(aSlot)
 
-	e.emitU8(OpLOCAL_GET, aSlot)
+	e.emitLocalGet(aSlot)
 	e.emit(OpVARIANT_TAG)
-	e.emitU8(OpLOCAL_GET, bSlot)
+	e.emitLocalGet(bSlot)
 	e.emit(OpVARIANT_TAG)
 	e.emit(OpEQ)
 	tagMismatch := e.emitJumpPlaceholder(OpJMP_UNLESS)
@@ -1744,13 +1918,13 @@ func (c *Compiler) compileDerivedEq(v ast.Variant) {
 		e.emit(OpPUSH_TRUE)
 	} else {
 		for i := 0; i < len(v.Fields); i++ {
-			e.emitU8(OpLOCAL_GET, aSlot)
+			e.emitLocalGet(aSlot)
 			e.emitU8(OpVARIANT_FIELD, i)
-			e.emitU8(OpLOCAL_GET, bSlot)
+			e.emitLocalGet(bSlot)
 			e.emitU8(OpVARIANT_FIELD, i)
 			eqIdx := c.internString("eq")
 			e.emit(OpDISPATCH)
-			e.code = append(e.code, byte((eqIdx>>8)&0xFF), byte(eqIdx&0xFF))
+			e.u16("number of distinct strings and names", eqIdx)
 			e.code = append(e.code, 2)
 			if i < len(v.Fields)-1 {
 				falseJumps = append(falseJumps, e.emitJumpPlaceholder(OpJMP_UNLESS))
@@ -1779,22 +1953,22 @@ func (c *Compiler) compileDerivedClone(v ast.Variant) {
 	e := &codeEmitter{}
 	scope := newLocalScope()
 	selfSlot := scope.allocate("self")
-	e.emitU8(OpLOCAL_SET, selfSlot)
+	e.emitLocalSet(selfSlot)
 
 	if len(v.Fields) == 0 {
-		e.emitU8(OpLOCAL_GET, selfSlot)
+		e.emitLocalGet(selfSlot)
 	} else {
 		vi := c.variantInfos[v.Name]
 		for i := 0; i < len(v.Fields); i++ {
-			e.emitU8(OpLOCAL_GET, selfSlot)
+			e.emitLocalGet(selfSlot)
 			e.emitU8(OpVARIANT_FIELD, i)
 			cloneIdx := c.internString("clone")
 			e.emit(OpDISPATCH)
-			e.code = append(e.code, byte((cloneIdx>>8)&0xFF), byte(cloneIdx&0xFF))
+			e.u16("number of distinct strings and names", cloneIdx)
 			e.code = append(e.code, 1)
 		}
 		e.emitU8(OpUNION_NEW, vi.tag)
-		e.code = append(e.code, byte(len(v.Fields)&0xFF))
+		e.u8("number of variant fields", len(v.Fields))
 	}
 	e.emit(OpRET)
 	c.words = append(c.words, BytecodeWord{
@@ -1811,24 +1985,24 @@ func (c *Compiler) compileDerivedOrd(variants []ast.Variant) {
 		scope := newLocalScope()
 		aSlot := scope.allocate("a")
 		bSlot := scope.allocate("b")
-		e.emitU8(OpLOCAL_SET, bSlot)
-		e.emitU8(OpLOCAL_SET, aSlot)
+		e.emitLocalSet(bSlot)
+		e.emitLocalSet(aSlot)
 
 		aTagSlot := scope.allocate("atag")
 		bTagSlot := scope.allocate("btag")
 
-		e.emitU8(OpLOCAL_GET, aSlot)
+		e.emitLocalGet(aSlot)
 		e.emit(OpVARIANT_TAG)
-		e.emitU8(OpLOCAL_SET, aTagSlot)
+		e.emitLocalSet(aTagSlot)
 
-		e.emitU8(OpLOCAL_GET, bSlot)
+		e.emitLocalGet(bSlot)
 		e.emit(OpVARIANT_TAG)
-		e.emitU8(OpLOCAL_SET, bTagSlot)
+		e.emitLocalSet(bTagSlot)
 
 		var doneJumps []int
 
-		e.emitU8(OpLOCAL_GET, aTagSlot)
-		e.emitU8(OpLOCAL_GET, bTagSlot)
+		e.emitLocalGet(aTagSlot)
+		e.emitLocalGet(bTagSlot)
 		e.emit(OpLT)
 		notLt := e.emitJumpPlaceholder(OpJMP_UNLESS)
 		e.emitU8(OpUNION_NEW, c.variantInfos["Lt"].tag)
@@ -1836,8 +2010,8 @@ func (c *Compiler) compileDerivedOrd(variants []ast.Variant) {
 		doneJumps = append(doneJumps, e.emitJumpPlaceholder(OpJMP))
 		e.patchJump(notLt)
 
-		e.emitU8(OpLOCAL_GET, aTagSlot)
-		e.emitU8(OpLOCAL_GET, bTagSlot)
+		e.emitLocalGet(aTagSlot)
+		e.emitLocalGet(bTagSlot)
 		e.emit(OpGT)
 		notGt := e.emitJumpPlaceholder(OpJMP_UNLESS)
 		e.emitU8(OpUNION_NEW, c.variantInfos["Gt"].tag)
@@ -1851,22 +2025,22 @@ func (c *Compiler) compileDerivedOrd(variants []ast.Variant) {
 		} else {
 			resultSlot := scope.allocate("result")
 			for i := 0; i < len(v.Fields); i++ {
-				e.emitU8(OpLOCAL_GET, aSlot)
+				e.emitLocalGet(aSlot)
 				e.emitU8(OpVARIANT_FIELD, i)
-				e.emitU8(OpLOCAL_GET, bSlot)
+				e.emitLocalGet(bSlot)
 				e.emitU8(OpVARIANT_FIELD, i)
 				cmpIdx := c.internString("cmp")
 				e.emit(OpDISPATCH)
-				e.code = append(e.code, byte((cmpIdx>>8)&0xFF), byte(cmpIdx&0xFF))
+				e.u16("number of distinct strings and names", cmpIdx)
 				e.code = append(e.code, 2)
 				if i < len(v.Fields)-1 {
-					e.emitU8(OpLOCAL_SET, resultSlot)
-					e.emitU8(OpLOCAL_GET, resultSlot)
+					e.emitLocalSet(resultSlot)
+					e.emitLocalGet(resultSlot)
 					e.emit(OpVARIANT_TAG)
-					e.emitU8(OpPUSH_INT, c.variantInfos["Eq_"].tag)
+					e.emitInt(int64(c.variantInfos["Eq_"].tag))
 					e.emit(OpEQ)
 					isEq := e.emitJumpPlaceholder(OpJMP_IF)
-					e.emitU8(OpLOCAL_GET, resultSlot)
+					e.emitLocalGet(resultSlot)
 					doneJumps = append(doneJumps, e.emitJumpPlaceholder(OpJMP))
 					e.patchJump(isEq)
 				}
