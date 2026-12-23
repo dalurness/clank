@@ -87,7 +87,7 @@ func (vm *VM) builtinDtParse() error {
 	layout := clankFormatToGo(fmtStr)
 	t, parseErr := time.Parse(layout, valStr)
 	if parseErr != nil {
-		return vm.trap("E900", fmt.Sprintf("dt.parse: %v", parseErr))
+		return vm.raiseOrTrap("E900", fmt.Sprintf("dt.parse: %v", parseErr))
 	}
 	vm.push(timeToRecord(vm, t))
 	return nil
@@ -148,7 +148,7 @@ func (vm *VM) builtinDtTz() error {
 	}
 	loc, locErr := time.LoadLocation(tzStr)
 	if locErr != nil {
-		return vm.trap("E900", fmt.Sprintf("dt.tz: unknown timezone %q", tzStr))
+		return vm.raiseOrTrap("E900", fmt.Sprintf("dt.tz: unknown timezone %q", tzStr))
 	}
 	vm.push(timeToRecord(vm, t.In(loc)))
 	return nil

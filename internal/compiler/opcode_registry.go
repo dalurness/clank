@@ -24,7 +24,7 @@ func OpcodeRegistry() []OpcodeEntry {
 		{"PICK", OpPICK, "stack"},
 		{"ROLL", OpROLL, "stack"},
 
-		// Constants / Literals (0x10-0x18)
+		// Constants / Literals (0x10-0x1A)
 		{"PUSH_INT", OpPUSH_INT, "literal"},
 		{"PUSH_INT16", OpPUSH_INT16, "literal"},
 		{"PUSH_INT32", OpPUSH_INT32, "literal"},
@@ -34,6 +34,8 @@ func OpcodeRegistry() []OpcodeEntry {
 		{"PUSH_STR", OpPUSH_STR, "literal"},
 		{"PUSH_BYTE", OpPUSH_BYTE, "literal"},
 		{"PUSH_RAT", OpPUSH_RAT, "literal"},
+		{"PUSH_INT64", OpPUSH_INT64, "literal"},
+		{"PUSH_STR32", OpPUSH_STR32, "literal"},
 
 		// Arithmetic (0x20-0x25)
 		{"ADD", OpADD, "arithmetic"},
@@ -56,7 +58,8 @@ func OpcodeRegistry() []OpcodeEntry {
 		{"OR", OpOR, "logic"},
 		{"NOT", OpNOT, "logic"},
 
-		// Control flow (0x38-0x3F)
+		// Control flow (0x37-0x3F)
+		{"MATCH_FAIL", OpMATCH_FAIL, "control"},
 		{"JMP", OpJMP, "control"},
 		{"JMP_IF", OpJMP_IF, "control"},
 		{"JMP_UNLESS", OpJMP_UNLESS, "control"},
@@ -70,9 +73,11 @@ func OpcodeRegistry() []OpcodeEntry {
 		{"QUOTE", OpQUOTE, "closure"},
 		{"CLOSURE", OpCLOSURE, "closure"},
 
-		// Local variables (0x48-0x49)
+		// Local variables (0x48-0x4B)
 		{"LOCAL_GET", OpLOCAL_GET, "local"},
 		{"LOCAL_SET", OpLOCAL_SET, "local"},
+		{"LOCAL_GET16", OpLOCAL_GET16, "local"},
+		{"LOCAL_SET16", OpLOCAL_SET16, "local"},
 
 		// Collections (0x50-0x61)
 		{"LIST_NEW", OpLIST_NEW, "collection"},
@@ -93,6 +98,7 @@ func OpcodeRegistry() []OpcodeEntry {
 		{"VARIANT_TAG", OpVARIANT_TAG, "collection"},
 		{"VARIANT_FIELD", OpVARIANT_FIELD, "collection"},
 		{"TUPLE_GET_DYN", OpTUPLE_GET_DYN, "collection"},
+		{"LIST_NEW32", OpLIST_NEW32, "collection"},
 
 		// Strings (0x62-0x67)
 		{"STR_CAT", OpSTR_CAT, "string"},

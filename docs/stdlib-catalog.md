@@ -8,7 +8,7 @@ The following modules are **fully implemented** as VM builtins:
 
 | Module | Implemented Functions |
 |--------|----------------------|
-| Core | `add sub mul div mod negate eq neq lt gt lte gte and or not str.cat show print split join trim len head tail cons cat rev get map filter fold flat-map range zip fst snd tuple.get raise` |
+| Core | `add sub mul div mod negate eq neq lt gt lte gte and or not str.cat show print split join trim len head tail cons cat rev get map filter fold flat-map range zip fst snd tuple.get raise assert assert-eq` |
 | `fs` | `fs.read fs.write fs.exists fs.ls fs.mkdir fs.rm` |
 | `json` | `json.enc json.dec json.get json.set json.keys json.merge` |
 | `env` | `env.get env.set env.has env.all` |
@@ -330,7 +330,7 @@ type ProcResult = {
 | `proc.bg` | `(Str, [Str]) -> <io, async, exn[Err]> !ProcHandle` | Start background process |
 | `proc.wait` | `(!ProcHandle) -> <io, async> ProcResult` | Wait for background process |
 | `proc.kill` | `(!ProcHandle) -> <io> ()` | Kill background process |
-| `proc.exit` | `(Int) -> <io> ()` | Exit current process with code |
+| `proc.exit` | `(Int) -> <io> ()` | End the program with an exit code, from any task; printed output is kept and handlers cannot catch it |
 | `proc.pid` | `() -> <io> Int` | Current process ID |
 
 ### 8. Environment Variables (`std.env`)
@@ -503,6 +503,10 @@ Logs are structured JSON by default (agent-optimized):
 ```
 
 ### 14. Testing (`std.test`)
+
+> **Implemented today:** the builtins `assert(cond)` and
+> `assert-eq(actual, expected)`, with `test "name" = expr` declarations run
+> by `clank test`. The `std.test` module below is a design, not available.
 
 ```
 use std.test

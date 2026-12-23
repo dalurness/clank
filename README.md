@@ -103,7 +103,7 @@ main : () -> <io> () =
 ### Pipelines, lambdas, and stdlib
 
 ```clank
-main : () -> <io> () =
+main : () -> <io, exn> () =
   # Read a JSON config file
   let data = fs.read("config.json")
   let config = json.dec(data)

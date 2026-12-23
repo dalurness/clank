@@ -40,14 +40,17 @@ one pass.
 2. ` + "`clank check file.clk`" + ` — type-check without running (structured errors with --json)
 3. ` + "`clank run file.clk [args...]`" + ` — run (calls ` + "`main : () -> <io> ()`" + `);
    args after the file (or after ` + "`--`" + `) reach the program via ` + "`cli.args()`" + `
-4. ` + "`clank test`" + ` — type-checks, then runs inline ` + "`test \"name\" = expr`" + ` blocks
-5. ` + "`clank fmt file.clk`" + ` — canonical formatting (in place)
+4. ` + "`clank test`" + ` — type-checks, then runs every ` + "`test \"name\" = expr`" + ` in the
+   project. A test fails when it is false or stops with an error; prefer
+   ` + "`assert-eq(actual, expected)`" + `, which shows both values
+5. ` + "`clank fmt file.clk`" + ` — canonical formatting (in place, comments kept)
 
 Quick sanity checks: ` + "`clank eval '1 + 2'`" + `. If the code has quotes
 in it, pipe it instead — shell quoting (especially PowerShell) mangles
 inline strings: ` + "`echo 'str.up(\"hi\")' | clank eval --stdin`" + `.
 Unsure of a signature? ` + "`clank eval --type 'str.rep'`" + ` prints the
-inferred type without running anything. Poke at a project's functions
+inferred type without running anything. eval type-checks first and runs
+nothing on an error. Poke at a project's functions
 with ` + "`clank eval --file src/x.clk 'helper(1)'`" + ` — the expression
 runs with that file's definitions in scope.
 
@@ -76,7 +79,7 @@ main : () -> <io> () =
   ` + "`http.get`" + `, ` + "`proc.sh`" + `, ` + "`env.get`" + `, ` + "`rx.find`" + `, ` + "`math.abs`" + `, ` + "`str.*`" + `,
   ` + "`col.*`" + `, ` + "`iter.*`" + `
 - Effects are part of the type and are ENFORCED: pure ` + "`<>`" + `, ` + "`<io>`" + `,
-  ` + "`<exn[E]>`" + `, ` + "`<async>`" + `. The checker tracks builtin effects and
+  ` + "`<exn>`" + `, ` + "`<async>`" + `. The checker tracks builtin effects and
   propagates them through calls and higher-order functions, so a wrong
   row is a compile error (E401). Rules of thumb: printing / ` + "`fs`" + ` / ` + "`env`" + ` /
   ` + "`log`" + ` / ` + "`dt.now`" + ` → ` + "`<io>`" + `; ` + "`fs.read`" + `, ` + "`http.*`" + `, ` + "`proc.run/sh`" + `,
@@ -92,6 +95,7 @@ Gotchas:
   ` + "`[a, b]`" + ` (exact), ` + "`[.., last]`" + `, ` + "`[first, ..mid, last]`" + `; one ` + "`..`" + ` max
 - Effect operations take exactly one parameter (use a tuple for more)
 - Sort with a comparator: ` + "`col.sortby(xs, fn(a, b) => ...)`" + ` returning Int
+  or an Ordering, e.g. ` + "`cmp(a.age, b.age)`" + `
 
 ## Modules and packages
 

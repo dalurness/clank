@@ -23,6 +23,7 @@ func (e TypeError) Error() string {
 // ── Checker state ──
 
 type checkerState struct {
+	operators *typeEnv // builtins behind operators, whatever the program defines
 	// Refinement tracking
 	fnRefInfo       map[string]*fnRefInfo
 	varRefinements  map[string]string
@@ -54,6 +55,15 @@ type checkerState struct {
 	// boundary. Empty stack = not inside a tracked body (effects ignored).
 	opMap        effectOpMap
 	effectScopes []*effectScope
+
+	// lambdaHint carries the parameter types the callee expects from the
+	// application being checked to the lambda argument inferred next, which
+	// uses them for its unannotated parameters. nil entries mean unknown.
+	lambdaHint []Type
+
+	// dynamicBranches holds the if/match expressions in tail position of a
+	// function declared to return Any. Their branches may differ in type.
+	dynamicBranches map[token.Loc]bool
 }
 
 // effectScope accumulates the effects performed by one function or lambda
@@ -125,6 +135,12 @@ func (s *checkerState) addEffectRow(effects []Effect) {
 		}
 	}
 	if tail >= 0 {
+		// A scope tracks one tail. A second open row (two callbacks called
+		// in one body) is linked to the first so neither is forgotten.
+		if _, cur := s.applyEffectRowSubst([]Effect{EVar{ID: sc.tail}}); sc.tail >= 0 && cur >= 0 && cur != tail {
+			s.effectRowSubst[tail] = &effectRowSubstEntry{tail: cur}
+			return
+		}
 		sc.tail = tail
 	}
 }
@@ -542,13 +558,23 @@ func (s *checkerState) unifyTypes(a, b Type) bool {
 		return true
 	}
 
-	// Generic "?" is permissive
+	// Generic "?" is permissive, and dynamic all the way down: elements of an
+	// Any list are Any, not one unknown type they would all have to share.
 	if isAnyType(ra) || isAnyType(rb) {
+		for id := range s.freeTypeVarsInType(ra) {
+			s.typeSubst[id] = TAny
+		}
+		for id := range s.freeTypeVarsInType(rb) {
+			s.typeSubst[id] = TAny
+		}
 		return true
 	}
 
 	if ga, ok := ra.(TGeneric); ok {
 		if gb, ok := rb.(TGeneric); ok {
+			if monoOption(ga, gb) {
+				return true
+			}
 			if ga.Name != gb.Name || len(ga.Args) != len(gb.Args) {
 				return false
 			}
@@ -583,7 +609,7 @@ func (s *checkerState) unifyTypes(a, b Type) bool {
 	switch ra := ra.(type) {
 	case TPrimitive:
 		if rb, ok := rb.(TPrimitive); ok {
-			return ra.Name == rb.Name
+			return ra.Name == rb.Name || numCompatible(ra, rb)
 		}
 		return false
 	case TFn:
@@ -1074,8 +1100,9 @@ func (s *checkerState) unifyEffectRows(
 				newTail = aTail
 			}
 			s.effectRowSubst[bTail] = &effectRowSubstEntry{effects: onlyInA, tail: newTail}
-		} else if aTail < 0 {
-			// Both closed, different concrete sets — not unifiable
+		} else {
+			// b is closed and a performs effects b does not allow. An open
+			// tail on a cannot excuse them: it only ever adds effects.
 			return false
 		}
 	}
@@ -1130,7 +1157,81 @@ type typeEnv struct {
 	bindings    map[string]Type
 	schemes     map[string]TypeScheme
 	constraints map[string]*fnConstraintInfo
+	builtins    map[string]bool // names still bound to their builtin; root only
 	parent      *typeEnv
+}
+
+// isLocal reports whether name is bound inside a definition.
+func (e *typeEnv) isLocal(name string) bool {
+	for ; e.parent != nil; e = e.parent {
+		if _, ok := e.bindings[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isBuiltin reports whether name refers to the builtin of that name here,
+// rather than to something the program defined over it.
+func (e *typeEnv) isBuiltin(name string) bool {
+	if _, ok := e.bindings[name]; ok {
+		return e.builtins[name]
+	}
+	return e.parent != nil && e.parent.isBuiltin(name)
+}
+
+// unknownMemberMessage explains a dotted name that resolves to nothing: when
+// `module` is a namespace (some bound name starts with "module.") rather than
+// a value, the member is what's missing, not the module. Returns "" when the
+// expression is an ordinary field access.
+func unknownMemberMessage(module, member string, env *typeEnv) string {
+	if _, ok := env.get(module); ok {
+		return ""
+	}
+	known := false
+	best, bestDist := "", min(3, len(member))
+	for e := env; e != nil; e = e.parent {
+		for name := range e.bindings {
+			rest, ok := strings.CutPrefix(name, module+".")
+			if !ok {
+				continue
+			}
+			known = true
+			d := editDistance(member, rest)
+			if d < bestDist || (d == bestDist && best != "" && name < best) {
+				best, bestDist = name, d
+			}
+		}
+	}
+	if !known {
+		return ""
+	}
+	msg := fmt.Sprintf("unknown name '%s.%s' — '%s' has no '%s'", module, member, module, member)
+	if best != "" {
+		msg += fmt.Sprintf(" (did you mean '%s'?)", best)
+	}
+	return msg
+}
+
+// editDistance is the Levenshtein distance between two names.
+func editDistance(a, b string) int {
+	row := make([]int, len(b)+1)
+	for j := range row {
+		row[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		diag := row[0]
+		row[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := diag
+			if a[i-1] != b[j-1] {
+				cost++
+			}
+			diag = row[j]
+			row[j] = min(cost, row[j]+1, row[j-1]+1)
+		}
+	}
+	return row[len(b)]
 }
 
 func newTypeEnv(parent *typeEnv) *typeEnv {
@@ -1152,8 +1253,12 @@ func (e *typeEnv) get(name string) (Type, bool) {
 	return nil, false
 }
 
+// set binds name to a monotype. A scheme already at this level is dropped:
+// a program's own `get` or `Some` must not keep the builtin's scheme.
 func (e *typeEnv) set(name string, t Type) {
 	e.bindings[name] = t
+	delete(e.schemes, name)
+	delete(e.builtins, name)
 }
 
 func (e *typeEnv) getScheme(name string) (TypeScheme, bool) {
@@ -1210,7 +1315,7 @@ func (e *typeEnv) extend() *typeEnv {
 
 // ── Resolve TypeExpr → Type ──
 
-var primitiveTypeNames = map[string]bool{"Int": true, "Rat": true, "Bool": true, "Str": true, "Unit": true}
+var primitiveTypeNames = map[string]bool{"Int": true, "Rat": true, "Bool": true, "Str": true, "Unit": true, "Any": true}
 
 func (s *checkerState) isTypeParam(name string) bool {
 	if primitiveTypeNames[name] {
@@ -1290,6 +1395,8 @@ func resolveType(te ast.TypeExpr, s *checkerState) Type {
 			return TStr
 		case "Unit":
 			return TUnit
+		case "Any":
+			return TAny
 		default:
 			return TGeneric{Name: t.Name}
 		}
@@ -1606,6 +1713,9 @@ func typeEqual(a, b Type) bool {
 	// Named generics: compare structurally
 	if ga, ok := a.(TGeneric); ok {
 		if gb, ok := b.(TGeneric); ok {
+			if monoOption(ga, gb) {
+				return true
+			}
 			if ga.Name != gb.Name || len(ga.Args) != len(gb.Args) {
 				return false
 			}
@@ -1630,7 +1740,7 @@ func typeEqual(a, b Type) bool {
 	switch a := a.(type) {
 	case TPrimitive:
 		if b, ok := b.(TPrimitive); ok {
-			return a.Name == b.Name
+			return a.Name == b.Name || numCompatible(a, b)
 		}
 		return false
 	case TFn:
@@ -1714,6 +1824,13 @@ func typeEqual(a, b Type) bool {
 		return false
 	}
 	return false
+}
+
+// monoOption reports whether a and b are both Option and one is a program's
+// own unparameterised `type Option = Some(Int) | None`. It shares its
+// constructors with the builtin type, so lookups like str.int produce it.
+func monoOption(a, b TGeneric) bool {
+	return a.Name == "Option" && b.Name == "Option" && len(a.Args) != len(b.Args) && (len(a.Args) == 0 || len(b.Args) == 0)
 }
 
 func numCompatible(a, b Type) bool {
@@ -2375,137 +2492,6 @@ func (s *checkerState) resolveConstraintInfo(expr ast.Expr, env *typeEnv) *fnCon
 	return nil
 }
 
-// ── Match exhaustiveness ──
-
-func checkMatchExhaustiveness(
-	expr ast.ExprMatch,
-	subjectType Type,
-	registry map[string][]string,
-	errors *[]TypeError,
-) {
-	if _, ok := subjectType.(TList); ok {
-		checkListMatchExhaustiveness(expr, errors)
-		return
-	}
-	for _, arm := range expr.Arms {
-		if _, ok := arm.Pattern.(ast.PatList); ok {
-			checkListMatchExhaustiveness(expr, errors)
-			return
-		}
-	}
-	g, ok := subjectType.(TGeneric)
-	if !ok || g.Name == "?" {
-		return
-	}
-	allVariants := registry[g.Name]
-	if len(allVariants) == 0 {
-		return
-	}
-	for _, arm := range expr.Arms {
-		switch arm.Pattern.(type) {
-		case ast.PatWildcard, ast.PatVar:
-			return
-		}
-	}
-	covered := make(map[string]bool)
-	for _, arm := range expr.Arms {
-		if pv, ok := arm.Pattern.(ast.PatVariant); ok {
-			covered[pv.Name] = true
-		}
-	}
-	var missing []string
-	for _, v := range allVariants {
-		if !covered[v] {
-			missing = append(missing, v)
-		}
-	}
-	if len(missing) > 0 {
-		s := ""
-		if len(missing) > 1 {
-			s = "s"
-		}
-		*errors = append(*errors, TypeError{
-			Code:     "W400",
-			Message:  fmt.Sprintf("non-exhaustive match: missing variant%s %s", s, strings.Join(missing, ", ")),
-			Location: expr.Loc,
-		})
-	}
-}
-
-// irrefutablePattern reports whether pat matches any value of its type.
-func irrefutablePattern(pat ast.Pattern) bool {
-	switch p := pat.(type) {
-	case ast.PatWildcard, ast.PatVar:
-		return true
-	case ast.PatTuple:
-		for _, el := range p.Elements {
-			if !irrefutablePattern(el) {
-				return false
-			}
-		}
-		return true
-	case ast.PatRecord:
-		for _, f := range p.Fields {
-			if f.Pattern != nil && !irrefutablePattern(f.Pattern) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-// checkListMatchExhaustiveness checks matches over list subjects. An arm
-// covers a set of lengths: a fixed pattern of n irrefutable elements covers
-// {n}; a rest pattern with k irrefutable fixed elements covers {k, k+1, ...}.
-// The match is exhaustive when every length from 0 up is covered.
-func checkListMatchExhaustiveness(expr ast.ExprMatch, errors *[]TypeError) {
-	minRest := -1
-	fixedCovered := make(map[int]bool)
-	for _, arm := range expr.Arms {
-		switch p := arm.Pattern.(type) {
-		case ast.PatWildcard, ast.PatVar:
-			return
-		case ast.PatList:
-			allIrrefutable := true
-			for _, el := range p.Elements {
-				if !irrefutablePattern(el) {
-					allIrrefutable = false
-					break
-				}
-			}
-			if !allIrrefutable {
-				continue
-			}
-			if p.HasRest {
-				if minRest == -1 || len(p.Elements) < minRest {
-					minRest = len(p.Elements)
-				}
-			} else {
-				fixedCovered[len(p.Elements)] = true
-			}
-		}
-	}
-	missing := ""
-	if minRest == -1 {
-		missing = "a rest arm like '[..rest]' or a wildcard '_'"
-	} else {
-		for n := 0; n < minRest; n++ {
-			if !fixedCovered[n] {
-				missing = fmt.Sprintf("lists of length %d (add an arm or a wildcard '_')", n)
-				break
-			}
-		}
-	}
-	if missing != "" {
-		*errors = append(*errors, TypeError{
-			Code:     "W400",
-			Message:  "non-exhaustive match on list: missing " + missing,
-			Location: expr.Loc,
-		})
-	}
-}
-
 // ── Infer expression type ──
 
 func (s *checkerState) inferExpr(
@@ -2528,6 +2514,9 @@ func (s *checkerState) inferExpr(
 		}
 
 	case ast.ExprVar:
+		if e.Builtin {
+			env = s.operators
+		}
 		// HM: instantiate polymorphic schemes
 		if scheme, ok := env.getScheme(e.Name); ok && len(scheme.TypeVars) > 0 {
 			if aff.isAffineVar(e.Name) {
@@ -2623,6 +2612,9 @@ func (s *checkerState) inferExpr(
 
 		aff.checkBranchConsistency(preBranch, []map[string]bool{thenConsumed, elseConsumed}, e.Loc, errors)
 
+		if s.dynamicBranches[e.Loc] {
+			return TAny
+		}
 		if !typeEqual(thenType, elseType) && !numCompatible(thenType, elseType) {
 			*errors = append(*errors, TypeError{
 				Code: "E302",
@@ -2633,15 +2625,19 @@ func (s *checkerState) inferExpr(
 				Location: e.Loc,
 			})
 		}
-		return thenType
+		return s.mergeFnEffects(thenType, elseType)
 
 	case ast.ExprLambda:
 		lamEnv := env.extend()
+		hint := s.lambdaHint
+		s.lambdaHint = nil
 		paramTypes := make([]Type, len(e.Params))
 		for i, p := range e.Params {
 			var pt Type
 			if p.Type != nil {
 				pt = resolveType(p.Type, s)
+			} else if i < len(hint) && hint[i] != nil {
+				pt = hint[i]
 			} else {
 				pt = s.freshTypeVar()
 			}
@@ -2707,12 +2703,12 @@ func (s *checkerState) inferExpr(
 			// last arrow, so a full application incurs them while a partial
 			// application (which stops short of that arrow) stays pure.
 			var paramTypes []Type
-			var consumedEffects []Effect
+			var consumedRows [][]Effect
 			cur := fnType
 			for {
 				if f, ok := cur.(TFn); ok && len(paramTypes) < len(e.Args) {
 					paramTypes = append(paramTypes, f.Param)
-					consumedEffects = append(consumedEffects, f.Effects...)
+					consumedRows = append(consumedRows, f.Effects)
 					cur = f.Result
 				} else {
 					break
@@ -2726,12 +2722,16 @@ func (s *checkerState) inferExpr(
 				})
 			}
 
+			builtin := builtinCallee(e.Fn, env)
 			argTypes := make([]Type, 0, len(e.Args))
 			n := len(e.Args)
 			if len(paramTypes) < n {
 				n = len(paramTypes)
 			}
 			for i := 0; i < n; i++ {
+				if lam, ok := e.Args[i].(ast.ExprLambda); ok {
+					s.lambdaHint = s.lambdaParamHint(lam, paramTypes[i], builtin)
+				}
 				argType := s.inferExpr(e.Args[i], env, errors, registry, aff)
 				argTypes = append(argTypes, argType)
 				resolvedArg := s.applyRowSubst(argType)
@@ -2742,7 +2742,7 @@ func (s *checkerState) inferExpr(
 						continue
 					}
 				}
-				if !s.unifyTypes(argType, paramTypes[i]) && !numCompatible(argType, paramTypes[i]) {
+				if !s.unifyTypes(argType, paramTypes[i]) {
 					want, got := s.showT2(paramTypes[i], argType)
 					*errors = append(*errors, TypeError{
 						Code:     "E304",
@@ -2754,8 +2754,10 @@ func (s *checkerState) inferExpr(
 
 			// The effects of the consumed arrows fire now that the args (and
 			// thus any effect-row variables in the callee's type) are bound.
-			if len(consumedEffects) > 0 {
-				s.addEffectRow(consumedEffects)
+			for _, row := range consumedRows {
+				if len(row) > 0 {
+					s.addEffectRow(row)
+				}
 			}
 
 			// Refinement checking at call sites
@@ -2818,6 +2820,15 @@ func (s *checkerState) inferExpr(
 				}
 			}
 
+			s.checkBuiltinOperands(builtin, argTypes, e, errors)
+			if t := s.numericResult(builtin, argTypes, len(paramTypes)); t != nil {
+				return t
+			}
+
+			if builtin == "__for_each" && s.forResultUnused(cur) {
+				return TAny
+			}
+
 			// Return type substitution
 			returnType := cur
 			if len(typeBindings) > 0 {
@@ -2869,7 +2880,7 @@ func (s *checkerState) inferExpr(
 						}
 					}
 				}
-				if refined := refineCompositeReturn(fnName, argTypes); refined != nil {
+				if refined := refineCompositeReturn(builtin, argTypes); refined != nil {
 					return refined
 				}
 			}
@@ -2884,6 +2895,7 @@ func (s *checkerState) inferExpr(
 	case ast.ExprMatch:
 		subjectType := s.inferExpr(e.Subject, env, errors, registry, aff)
 		var resultType Type
+		var armTypes []Type
 		preBranch := aff.snapshot()
 		preMatchBindings := aff.affineBindingNames()
 		preRef := s.saveRefinementState()
@@ -2922,8 +2934,11 @@ func (s *checkerState) inferExpr(
 				}
 			}
 			branchConsumed = append(branchConsumed, scopedConsumed)
+			armTypes = append(armTypes, armType)
 			if resultType == nil {
 				resultType = armType
+			} else if s.dynamicBranches[e.Loc] {
+				resultType = TAny
 			} else if !typeEqual(resultType, armType) && !numCompatible(resultType, armType) {
 				*errors = append(*errors, TypeError{
 					Code: "E305",
@@ -2940,19 +2955,21 @@ func (s *checkerState) inferExpr(
 		if len(branchConsumed) >= 2 {
 			aff.checkBranchConsistency(preBranch, branchConsumed, e.Loc, errors)
 		}
-		checkMatchExhaustiveness(e, subjectType, registry, errors)
+		checkMatchExhaustiveness(e, s.applyTypeSubst(subjectType), registry, errors)
 		if resultType == nil {
 			return TAny
 		}
-		return resultType
+		return s.mergeFnEffects(resultType, armTypes...)
 
 	case ast.ExprList:
 		if len(e.Elements) == 0 {
 			return TList{Element: TAny}
 		}
 		elemType := s.inferExpr(e.Elements[0], env, errors, registry, aff)
+		var elemTypes []Type
 		for i := 1; i < len(e.Elements); i++ {
 			et := s.inferExpr(e.Elements[i], env, errors, registry, aff)
+			elemTypes = append(elemTypes, et)
 			if !typeEqual(elemType, et) && !numCompatible(elemType, et) {
 				*errors = append(*errors, TypeError{
 					Code: "E306",
@@ -2964,7 +2981,7 @@ func (s *checkerState) inferExpr(
 				})
 			}
 		}
-		return TList{Element: elemType}
+		return TList{Element: s.mergeFnEffects(elemType, elemTypes...)}
 
 	case ast.ExprTuple:
 		elems := make([]Type, len(e.Elements))
@@ -3132,14 +3149,20 @@ func (s *checkerState) inferExpr(
 		return TRecord{Fields: fields, RowVar: -1}
 
 	case ast.ExprFieldAccess:
-		// Dotted builtin check
-		if v, ok := e.Object.(ast.ExprVar); ok {
+		// Dotted builtin check; a local named like a module is a value.
+		if v, ok := e.Object.(ast.ExprVar); ok && !env.isLocal(v.Name) {
 			dottedName := v.Name + "." + e.Field
 			if scheme, ok := env.getScheme(dottedName); ok && len(scheme.TypeVars) > 0 {
 				return s.instantiateScheme(scheme)
 			}
 			if bt, ok := env.get(dottedName); ok {
 				return bt
+			}
+		}
+		if v, ok := e.Object.(ast.ExprVar); ok {
+			if msg := unknownMemberMessage(v.Name, e.Field, env); msg != "" {
+				*errors = append(*errors, TypeError{Code: "E300", Message: msg, Location: e.Loc})
+				return TAny
 			}
 		}
 		objType := s.inferExpr(e.Object, env, errors, registry, aff)
@@ -3494,6 +3517,39 @@ func registerPolyBuiltin(env *typeEnv, name string, varCount int, buildType func
 	}
 }
 
+// optionOf is the type of an Option holding t.
+func optionOf(t Type) Type { return TGeneric{Name: "Option", Args: []Type{t}} }
+
+// withLastArrowEffect adds e to the arrow that produces a curried
+// function's final result: the one a full application consumes last.
+func withLastArrowEffect(t Type, e Effect) Type {
+	fn, ok := t.(TFn)
+	if !ok {
+		return t
+	}
+	if _, more := fn.Result.(TFn); more {
+		fn.Result = withLastArrowEffect(fn.Result, e)
+	} else {
+		fn.Effects = append(append([]Effect{}, fn.Effects...), e)
+	}
+	return fn
+}
+
+// BuiltinTypes returns the type of every builtin, so documentation shows
+// exactly what the checker enforces.
+func BuiltinTypes() map[string]Type {
+	env := newTypeEnv(nil)
+	registerBuiltins(env)
+	types := make(map[string]Type, len(env.bindings))
+	for name, t := range env.bindings {
+		types[name] = t
+		if scheme, ok := env.schemes[name]; ok && len(scheme.TypeVars) > 0 {
+			types[name] = scheme.Body
+		}
+	}
+	return types
+}
+
 func registerBuiltins(env *typeEnv) {
 	// Arithmetic
 	env.set("add", NewTFn(TInt, NewTFn(TInt, TInt)))
@@ -3502,10 +3558,10 @@ func registerBuiltins(env *typeEnv) {
 	env.set("div", NewTFn(TInt, NewTFn(TInt, TInt)))
 	env.set("mod", NewTFn(TInt, NewTFn(TInt, TInt)))
 	// Comparison
-	env.set("lt", NewTFn(TInt, NewTFn(TInt, TBool)))
-	env.set("gt", NewTFn(TInt, NewTFn(TInt, TBool)))
-	env.set("lte", NewTFn(TInt, NewTFn(TInt, TBool)))
-	env.set("gte", NewTFn(TInt, NewTFn(TInt, TBool)))
+	// Polymorphic like eq; orderedBuiltins adds the "has an ordering" check.
+	for _, name := range []string{"lt", "gt", "lte", "gte"} {
+		registerPolyBuiltin(env, name, 1, func(v []Type) Type { return NewTFn(v[0], NewTFn(v[0], TBool)) })
+	}
 	// Logic
 	env.set("not", NewTFn(TBool, TBool))
 	env.set("negate", NewTFn(TInt, TInt))
@@ -3520,11 +3576,12 @@ func registerBuiltins(env *typeEnv) {
 	env.set("split", NewTFn(TStr, NewTFn(TStr, TList{Element: TStr})))
 	env.set("join", NewTFn(TList{Element: TStr}, NewTFn(TStr, TStr)))
 	env.set("trim", NewTFn(TStr, TStr))
+	env.set("str.split", NewTFn(TStr, NewTFn(TStr, TList{Element: TStr})))
+	env.set("str.join", NewTFn(TList{Element: TStr}, NewTFn(TStr, TStr)))
+	env.set("str.trim", NewTFn(TStr, TStr))
 
 	// Runtime dispatch helpers (desugared from for-expressions)
-	env.set("__for_each", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("__for_filter", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("__for_fold", NewTFn(TAny, NewTFn(TAny, NewTFn(TAny, TAny))))
+	// share the signatures of map/filter/fold; see the loop after flat-map.
 
 	// Range
 	env.set("range", NewTFn(TInt, NewTFn(TInt, TList{Element: TInt})))
@@ -3550,26 +3607,35 @@ func registerBuiltins(env *typeEnv) {
 	// variable links the callback's effect row to the result, so the
 	// callback's effect propagates to the caller (and an effectful lambda
 	// is accepted where a pure one would be too).
-	registerPolyBuiltin(env, "map", 2, func(v []Type) Type {
+	// Iterators and channel receivers are typed Any, so they are accepted
+	// wherever a list is.
+	mapType := func(v []Type) Type {
 		e := EVar{ID: FreshVar()}
 		cb := TFn{Param: v[0], Result: v[1], Effects: []Effect{e}}
 		return NewTFn(TList{Element: v[0]}, TFn{Param: cb, Result: TList{Element: v[1]}, Effects: []Effect{e}})
-	})
-	registerPolyBuiltin(env, "filter", 1, func(v []Type) Type {
+	}
+	filterType := func(v []Type) Type {
 		e := EVar{ID: FreshVar()}
 		cb := TFn{Param: v[0], Result: TBool, Effects: []Effect{e}}
 		return NewTFn(TList{Element: v[0]}, TFn{Param: cb, Result: TList{Element: v[0]}, Effects: []Effect{e}})
-	})
-	registerPolyBuiltin(env, "fold", 2, func(v []Type) Type {
+	}
+	foldType := func(v []Type) Type {
 		e := EVar{ID: FreshVar()}
 		reducer := NewTFn(v[1], TFn{Param: v[0], Result: v[1], Effects: []Effect{e}})
 		return NewTFn(TList{Element: v[0]}, NewTFn(v[1], TFn{Param: reducer, Result: v[1], Effects: []Effect{e}}))
-	})
-	registerPolyBuiltin(env, "flat-map", 2, func(v []Type) Type {
+	}
+	flatMapType := func(v []Type) Type {
 		e := EVar{ID: FreshVar()}
 		cb := TFn{Param: v[0], Result: TList{Element: v[1]}, Effects: []Effect{e}}
 		return NewTFn(TList{Element: v[0]}, TFn{Param: cb, Result: TList{Element: v[1]}, Effects: []Effect{e}})
-	})
+	}
+	registerPolyBuiltin(env, "map", 2, mapType)
+	registerPolyBuiltin(env, "filter", 1, filterType)
+	registerPolyBuiltin(env, "fold", 2, foldType)
+	registerPolyBuiltin(env, "flat-map", 2, flatMapType)
+	registerPolyBuiltin(env, "__for_each", 2, mapType)
+	registerPolyBuiltin(env, "__for_filter", 1, filterType)
+	registerPolyBuiltin(env, "__for_fold", 2, foldType)
 	registerPolyBuiltin(env, "zip", 2, func(v []Type) Type {
 		return NewTFn(TList{Element: v[0]}, NewTFn(TList{Element: v[1]}, TList{Element: TTuple{Elements: []Type{v[0], v[1]}}}))
 	})
@@ -3577,42 +3643,98 @@ func registerBuiltins(env *typeEnv) {
 	registerPolyBuiltin(env, "snd", 2, func(v []Type) Type { return NewTFn(TTuple{Elements: []Type{v[0], v[1]}}, v[1]) })
 	registerPolyBuiltin(env, "raise", 2, func(v []Type) Type { return NewTFn(v[0], v[1], ENamed{"exn"}) })
 
+	// Assertions: a failure stops the program and cannot be handled, so they
+	// carry no effect.
+	env.set("assert", NewTFn(TBool, TUnit))
+	registerPolyBuiltin(env, "assert-eq", 1, func(v []Type) Type { return NewTFn(v[0], NewTFn(v[0], TUnit)) })
+
 	// Async / concurrency
 	env.set("async", TAny)
-	env.set("spawn", NewTFn(TAny, TAny, ENamed{"async"}))
+	// spawn/task-group/shield run a thunk, so its effects are theirs too.
+	// Futures stay Any: a select-wait arm list mixes futures, receivers and
+	// Int timeouts, which one element type cannot describe. A closed channel
+	// or failed task raises, but that is part of what <async> means: recv-opt
+	// is the variant that cannot fail.
+	thunk := func(result Type, e Effect) Type { return TFn{Param: TUnit, Result: result, Effects: []Effect{e}} }
+	registerPolyBuiltin(env, "spawn", 1, func(v []Type) Type {
+		e := EVar{ID: FreshVar()}
+		return NewTFn(thunk(v[0], e), TAny, ENamed{"async"}, e)
+	})
 	env.set("await", NewTFn(TAny, TAny, ENamed{"async"}))
-	env.set("task-group", NewTFn(TAny, TAny, ENamed{"async"}))
+	for _, name := range []string{"task-group", "shield"} {
+		registerPolyBuiltin(env, name, 1, func(v []Type) Type {
+			e := EVar{ID: FreshVar()}
+			return NewTFn(thunk(v[0], e), v[0], ENamed{"async"}, e)
+		})
+	}
 	env.set("task-yield", NewTFn(TUnit, TUnit, ENamed{"async"}))
 	env.set("sleep", NewTFn(TInt, TUnit, ENamed{"async"}))
 	env.set("is-cancelled", NewTFn(TUnit, TBool, ENamed{"async"}))
 	env.set("check-cancel", NewTFn(TUnit, TUnit, ENamed{"async"}))
-	env.set("shield", NewTFn(TAny, TAny, ENamed{"async"}))
 
 	// Channels
-	env.set("channel", NewTFn(TInt, TAny, ENamed{"async"}))
+	env.set("channel", NewTFn(TInt, TTuple{Elements: []Type{TAny, TAny}}, ENamed{"async"}))
 	env.set("send", NewTFn(TAny, NewTFn(TAny, TUnit, ENamed{"async"})))
 	env.set("recv", NewTFn(TAny, TAny, ENamed{"async"}))
-	env.set("try-recv", NewTFn(TAny, TAny, ENamed{"async"}))
-	env.set("recv-opt", NewTFn(TAny, TAny, ENamed{"async"}))
+	env.set("try-recv", NewTFn(TAny, optionOf(TAny), ENamed{"async"}))
+	env.set("recv-opt", NewTFn(TAny, optionOf(TAny), ENamed{"async"}))
 	env.set("iter-recv", NewTFn(TAny, TAny, ENamed{"async"}))
-	env.set("select-wait", NewTFn(TAny, TAny, ENamed{"async"}))
+	registerPolyBuiltin(env, "select-wait", 1, func(v []Type) Type {
+		e := EVar{ID: FreshVar()}
+		arm := TTuple{Elements: []Type{TAny, TFn{Param: TAny, Result: v[0], Effects: []Effect{e}}}}
+		return NewTFn(TList{Element: arm}, v[0], ENamed{"async"}, e)
+	})
 	env.set("close-sender", NewTFn(TAny, TUnit, ENamed{"async"}))
 	env.set("close-receiver", NewTFn(TAny, TUnit, ENamed{"async"}))
 
-	// Filesystem (std.fs). Reads that can fail to find their target carry
-	// <io, exn>; best-effort/status ops carry <io>.
+	// Shared state: Ref and STM. No effect is recorded for touching a cell;
+	// callbacks still contribute theirs.
+	refOf := func(t Type) Type { return TGeneric{Name: "Ref", Args: []Type{t}} }
+	tvarOf := func(t Type) Type { return TGeneric{Name: "TVar", Args: []Type{t}} }
+	registerPolyBuiltin(env, "ref-new", 1, func(v []Type) Type { return NewTFn(v[0], refOf(v[0])) })
+	registerPolyBuiltin(env, "ref-read", 1, func(v []Type) Type { return NewTFn(refOf(v[0]), v[0]) })
+	registerPolyBuiltin(env, "ref-write", 1, func(v []Type) Type { return NewTFn(refOf(v[0]), NewTFn(v[0], TUnit)) })
+	registerPolyBuiltin(env, "ref-swap", 1, func(v []Type) Type {
+		return NewTFn(refOf(v[0]), NewTFn(v[0], v[0]))
+	})
+	registerPolyBuiltin(env, "ref-cas", 1, func(v []Type) Type {
+		return NewTFn(refOf(v[0]), NewTFn(v[0], NewTFn(v[0], TTuple{Elements: []Type{TBool, v[0]}})))
+	})
+	registerPolyBuiltin(env, "ref-modify", 1, func(v []Type) Type {
+		e := EVar{ID: FreshVar()}
+		return NewTFn(refOf(v[0]), NewTFn(TFn{Param: v[0], Result: v[0], Effects: []Effect{e}}, v[0], e))
+	})
+	env.set("ref-close", NewTFn(TAny, TUnit)) // closes a Ref or a TVar
+	registerPolyBuiltin(env, "tvar-new", 1, func(v []Type) Type { return NewTFn(v[0], tvarOf(v[0])) })
+	registerPolyBuiltin(env, "tvar-read", 1, func(v []Type) Type { return NewTFn(tvarOf(v[0]), v[0]) })
+	registerPolyBuiltin(env, "tvar-write", 1, func(v []Type) Type { return NewTFn(tvarOf(v[0]), NewTFn(v[0], TUnit)) })
+	registerPolyBuiltin(env, "tvar-take", 1, func(v []Type) Type { return NewTFn(tvarOf(v[0]), v[0]) })
+	registerPolyBuiltin(env, "tvar-put", 1, func(v []Type) Type { return NewTFn(tvarOf(v[0]), NewTFn(v[0], TUnit)) })
+	registerPolyBuiltin(env, "atomically", 1, func(v []Type) Type {
+		e := EVar{ID: FreshVar()}
+		return NewTFn(thunk(v[0], e), v[0], e)
+	})
+	registerPolyBuiltin(env, "or-else", 1, func(v []Type) Type {
+		// Each branch has its own row, carried by the arrow that takes it.
+		e1, e2 := EVar{ID: FreshVar()}, EVar{ID: FreshVar()}
+		return NewTFn(thunk(v[0], e1), NewTFn(thunk(v[0], e2), v[0], e2), e1)
+	})
+	registerPolyBuiltin(env, "retry", 1, func(v []Type) Type { return NewTFn(TUnit, v[0]) })
+
+	// Filesystem (std.fs). Anything that raises when the operating system
+	// refuses carries <io, exn>; fs.exists only answers, so <io>.
 	env.set("fs.read", NewTFn(TStr, TStr, ENamed{"io"}, ENamed{"exn"}))
-	env.set("fs.write", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"})))
+	env.set("fs.write", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"})))
 	env.set("fs.exists", NewTFn(TStr, TBool, ENamed{"io"}))
 	env.set("fs.ls", NewTFn(TStr, TList{Element: TStr}, ENamed{"io"}, ENamed{"exn"}))
-	env.set("fs.mkdir", NewTFn(TStr, TUnit, ENamed{"io"}))
-	env.set("fs.rm", NewTFn(TStr, TUnit, ENamed{"io"}))
+	env.set("fs.mkdir", NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"}))
+	env.set("fs.rm", NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"}))
 
 	// JSON (std.json)
 	env.set("json.enc", NewTFn(TAny, TStr))
 	// Decoding can fail on malformed input — <exn>, but no I/O.
 	env.set("json.dec", NewTFn(TStr, TAny, ENamed{"exn"}))
-	env.set("json.get", NewTFn(TAny, NewTFn(TStr, TAny)))
+	env.set("json.get", NewTFn(TAny, NewTFn(TStr, optionOf(TAny))))
 	env.set("json.set", NewTFn(TAny, NewTFn(TStr, NewTFn(TAny, TAny))))
 	env.set("json.keys", NewTFn(TAny, TList{Element: TStr}))
 	env.set("json.merge", NewTFn(TAny, NewTFn(TAny, TAny)))
@@ -3631,22 +3753,32 @@ func registerBuiltins(env *typeEnv) {
 		return TGeneric{Name: "Option", Args: []Type{v[0]}}
 	})
 
+	// Ordering, what cmp returns, is built in the same way.
+	for _, name := range []string{"Lt", "Eq_", "Gt"} {
+		env.set(name, TGeneric{Name: "Ordering"})
+	}
+
 	// Environment (std.env)
-	env.set("env.get", NewTFn(TStr, TAny, ENamed{"io"}))
-	env.set("env.set", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"})))
+	tStrPairs := TList{Element: TTuple{Elements: []Type{TStr, TStr}}}
+	env.set("env.get", NewTFn(TStr, optionOf(TStr), ENamed{"io"}))
+	env.set("env.set", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"})))
 	env.set("env.has", NewTFn(TStr, TBool, ENamed{"io"}))
-	env.set("env.all", NewTFn(TUnit, TAny, ENamed{"io"}))
+	env.set("env.all", NewTFn(TUnit, tStrPairs, ENamed{"io"}))
 
 	// Process execution (std.proc) — spawning can fail, so <io, exn>.
-	env.set("proc.run", NewTFn(TStr, NewTFn(TList{Element: TStr}, TAny, ENamed{"io"}, ENamed{"exn"})))
+	tProcResult := NewTRecord([]RecordField{{Name: "code", Type: TInt}, {Name: "stderr", Type: TStr}, {Name: "stdout", Type: TStr}})
+	env.set("proc.run", NewTFn(TStr, NewTFn(TList{Element: TStr}, tProcResult, ENamed{"io"}, ENamed{"exn"})))
 	env.set("proc.sh", NewTFn(TStr, TStr, ENamed{"io"}, ENamed{"exn"}))
-	env.set("proc.exit", NewTFn(TInt, TUnit, ENamed{"io"}))
+	// proc.exit never returns, so like raise it fits any expected type.
+	registerPolyBuiltin(env, "proc.exit", 1, func(v []Type) Type { return NewTFn(TInt, v[0], ENamed{"io"}) })
 
 	// HTTP (std.http) — network calls can fail, so <io, exn>.
-	env.set("http.get", NewTFn(TStr, TAny, ENamed{"io"}, ENamed{"exn"}))
-	env.set("http.post", NewTFn(TStr, NewTFn(TStr, TAny, ENamed{"io"}, ENamed{"exn"})))
-	env.set("http.put", NewTFn(TStr, NewTFn(TStr, TAny, ENamed{"io"}, ENamed{"exn"})))
-	env.set("http.del", NewTFn(TStr, TAny, ENamed{"io"}, ENamed{"exn"}))
+	tHttpResponse := NewTRecord([]RecordField{{Name: "body", Type: TStr}, {Name: "headers", Type: tStrPairs}, {Name: "status", Type: TInt}})
+	env.set("http.set-timeout", NewTFn(TInt, TUnit, ENamed{"io"}))
+	env.set("http.get", NewTFn(TStr, tHttpResponse, ENamed{"io"}, ENamed{"exn"}))
+	env.set("http.post", NewTFn(TStr, NewTFn(TStr, tHttpResponse, ENamed{"io"}, ENamed{"exn"})))
+	env.set("http.put", NewTFn(TStr, NewTFn(TStr, tHttpResponse, ENamed{"io"}, ENamed{"exn"})))
+	env.set("http.del", NewTFn(TStr, tHttpResponse, ENamed{"io"}, ENamed{"exn"}))
 
 	// Regex (std.rx)
 	env.set("rx.ok", NewTFn(TStr, NewTFn(TStr, TBool)))
@@ -3656,13 +3788,14 @@ func registerBuiltins(env *typeEnv) {
 	env.set("rx.groups", NewTFn(TStr, NewTFn(TStr, TList{Element: TStr})))
 	env.set("rx.groups-all", NewTFn(TStr, NewTFn(TStr, TList{Element: TList{Element: TStr}})))
 
-	// Math (std.math)
+	// Math (std.math). Int stands for "a number": Int and Rat unify, and
+	// numericResult gives abs/min/max a Rat result when an argument is Rat.
 	env.set("math.abs", NewTFn(TInt, TInt))
 	env.set("math.min", NewTFn(TInt, NewTFn(TInt, TInt)))
 	env.set("math.max", NewTFn(TInt, NewTFn(TInt, TInt)))
-	env.set("math.floor", NewTFn(TAny, TInt))
-	env.set("math.ceil", NewTFn(TAny, TInt))
-	env.set("math.sqrt", NewTFn(TAny, TAny))
+	env.set("math.floor", NewTFn(TInt, TInt))
+	env.set("math.ceil", NewTFn(TInt, TInt))
+	env.set("math.sqrt", NewTFn(TInt, TRat))
 
 	// Streaming I/O — opening the stream can fail, so <io, exn>; stdin is
 	// always available so <io>.
@@ -3689,19 +3822,20 @@ func registerBuiltins(env *typeEnv) {
 	env.set("str.lines", NewTFn(TStr, TList{Element: TStr}))
 	env.set("str.words", NewTFn(TStr, TList{Element: TStr}))
 	env.set("str.chars", NewTFn(TStr, TList{Element: TStr}))
-	env.set("str.int", NewTFn(TStr, TAny))
-	env.set("str.rat", NewTFn(TStr, TAny))
+	env.set("str.int", NewTFn(TStr, optionOf(TInt)))
+	env.set("str.rat", NewTFn(TStr, optionOf(TRat)))
 	env.set("str.len", NewTFn(TStr, TInt))
 	env.set("str.chr", NewTFn(TInt, TStr))
 	env.set("str.ord", NewTFn(TStr, TInt))
 
-	// HTTP Server (std.srv)
+	// HTTP Server (std.srv). Registering a handler is pure whatever the
+	// handler does: it runs under srv.start, and a raise becomes a 500.
 	env.set("srv.new", NewTFn(TUnit, TAny))
 	env.set("srv.get", NewTFn(TAny, NewTFn(TStr, NewTFn(TAny, TAny))))
 	env.set("srv.post", NewTFn(TAny, NewTFn(TStr, NewTFn(TAny, TAny))))
 	env.set("srv.put", NewTFn(TAny, NewTFn(TStr, NewTFn(TAny, TAny))))
 	env.set("srv.del", NewTFn(TAny, NewTFn(TStr, NewTFn(TAny, TAny))))
-	env.set("srv.start", NewTFn(TAny, NewTFn(TInt, TAny, ENamed{"io"})))
+	env.set("srv.start", NewTFn(TAny, NewTFn(TInt, TAny, ENamed{"io"}, ENamed{"exn"})))
 	env.set("srv.stop", NewTFn(TAny, TUnit, ENamed{"io"}))
 	env.set("srv.res", NewTFn(TInt, NewTFn(TStr, TAny)))
 	env.set("srv.json", NewTFn(TInt, NewTFn(TAny, TAny)))
@@ -3710,16 +3844,20 @@ func registerBuiltins(env *typeEnv) {
 
 	// DateTime (std.dt) — reading the clock is I/O; the rest are pure
 	// transformations.
-	env.set("dt.now", NewTFn(TUnit, TAny, ENamed{"io"}))
+	tDateTime := NewTRecord([]RecordField{
+		{Name: "day", Type: TInt}, {Name: "hour", Type: TInt}, {Name: "min", Type: TInt}, {Name: "month", Type: TInt},
+		{Name: "sec", Type: TInt}, {Name: "tz", Type: TStr}, {Name: "year", Type: TInt},
+	})
+	env.set("dt.now", NewTFn(TUnit, tDateTime, ENamed{"io"}))
 	env.set("dt.unix", NewTFn(TUnit, TInt, ENamed{"io"}))
 	env.set("dt.unix-ms", NewTFn(TUnit, TInt, ENamed{"io"}))
-	env.set("dt.from", NewTFn(TInt, TAny))
+	env.set("dt.from", NewTFn(TInt, tDateTime))
 	env.set("dt.to", NewTFn(TAny, TInt))
-	env.set("dt.parse", NewTFn(TStr, NewTFn(TStr, TAny)))
+	env.set("dt.parse", NewTFn(TStr, NewTFn(TStr, tDateTime, ENamed{"exn"})))
 	env.set("dt.fmt", NewTFn(TAny, NewTFn(TStr, TStr)))
-	env.set("dt.add", NewTFn(TAny, NewTFn(TInt, TAny)))
+	env.set("dt.add", NewTFn(TAny, NewTFn(TInt, tDateTime)))
 	env.set("dt.sub", NewTFn(TAny, NewTFn(TAny, TInt)))
-	env.set("dt.tz", NewTFn(TAny, NewTFn(TStr, TAny)))
+	env.set("dt.tz", NewTFn(TAny, NewTFn(TStr, tDateTime, ENamed{"exn"})))
 	env.set("dt.iso", NewTFn(TAny, TStr))
 	env.set("dt.ms", NewTFn(TInt, TInt))
 	env.set("dt.sec", NewTFn(TInt, TInt))
@@ -3730,14 +3868,14 @@ func registerBuiltins(env *typeEnv) {
 	// CSV (std.csv)
 	tStrList := TList{Element: TStr}
 	tCsvData := TList{Element: tStrList}
-	env.set("csv.dec", NewTFn(TStr, tCsvData))
+	env.set("csv.dec", NewTFn(TStr, tCsvData, ENamed{"exn"}))
 	env.set("csv.enc", NewTFn(tCsvData, TStr))
 	env.set("csv.decf", NewTFn(TStr, tCsvData, ENamed{"io"}, ENamed{"exn"}))
-	env.set("csv.encf", NewTFn(TStr, NewTFn(tCsvData, TUnit, ENamed{"io"})))
+	env.set("csv.encf", NewTFn(TStr, NewTFn(tCsvData, TUnit, ENamed{"io"}, ENamed{"exn"})))
 	env.set("csv.hdr", NewTFn(tCsvData, tStrList))
 	env.set("csv.rows", NewTFn(tCsvData, tCsvData))
-	env.set("csv.maps", NewTFn(tCsvData, TAny))
-	env.set("csv.opts", NewTFn(TAny, NewTFn(TStr, tCsvData)))
+	env.set("csv.maps", NewTFn(tCsvData, TList{Element: TAny}))
+	env.set("csv.opts", NewTFn(TAny, NewTFn(TStr, tCsvData, ENamed{"exn"})))
 
 	// Logging (std.log)
 	env.set("log.trace", NewTFn(TStr, TUnit, ENamed{"io"}))
@@ -3755,55 +3893,86 @@ func registerBuiltins(env *typeEnv) {
 	env.set("cli.opt", NewTFn(TStr, NewTFn(TStr, NewTFn(TStr, TAny))))
 	env.set("cli.req", NewTFn(TAny, TAny))
 	env.set("cli.def", NewTFn(TAny, NewTFn(TStr, TAny)))
-	env.set("cli.get", NewTFn(TAny, NewTFn(TStr, TAny)))
+	env.set("cli.get", NewTFn(TAny, NewTFn(TStr, optionOf(TStr))))
 	env.set("cli.flag", NewTFn(TAny, NewTFn(TStr, TBool)))
-	env.set("cli.pos", NewTFn(TAny, NewTFn(TInt, TAny)))
+	env.set("cli.pos", NewTFn(TAny, NewTFn(TInt, optionOf(TStr))))
 
-	// Iterator combinators
-	env.set("iter.of", NewTFn(TAny, TAny))
+	// Iterator combinators. An iterator's own type is Any (channel receivers
+	// are iterators too), but callbacks are typed so their effects reach the
+	// caller. A lazy combinator runs its callback only when the iterator is
+	// pulled; its effects are charged to the call that builds the iterator.
+	iterCb := func(name string, vars int, build func(v []Type, cb func(result Type, params ...Type) Type) Type) {
+		registerPolyBuiltin(env, name, vars, func(v []Type) Type {
+			e := EVar{ID: FreshVar()}
+			cb := func(result Type, params ...Type) Type {
+				t := Type(TFn{Param: params[len(params)-1], Result: result, Effects: []Effect{e}})
+				for i := len(params) - 2; i >= 0; i-- {
+					t = NewTFn(params[i], t)
+				}
+				return t
+			}
+			return withLastArrowEffect(build(v, cb), e)
+		})
+	}
+	type mkCb = func(result Type, params ...Type) Type
+	for _, name := range []string{"iter.filter", "iter.take-while", "iter.drop-while"} {
+		iterCb(name, 0, func(_ []Type, cb mkCb) Type { return NewTFn(TAny, NewTFn(cb(TBool, TAny), TAny)) })
+	}
+	for _, name := range []string{"iter.any", "iter.all"} {
+		iterCb(name, 0, func(_ []Type, cb mkCb) Type { return NewTFn(TAny, NewTFn(cb(TBool, TAny), TBool)) })
+	}
+	for _, name := range []string{"iter.map", "iter.flatmap"} {
+		iterCb(name, 1, func(v []Type, cb mkCb) Type { return NewTFn(TAny, NewTFn(cb(v[0], TAny), TAny)) })
+	}
+	iterCb("iter.find", 0, func(_ []Type, cb mkCb) Type { return NewTFn(TAny, NewTFn(cb(TBool, TAny), optionOf(TAny))) })
+	iterCb("iter.each", 1, func(v []Type, cb mkCb) Type { return NewTFn(TAny, NewTFn(cb(v[0], TAny), TUnit)) })
+	iterCb("iter.fold", 1, func(v []Type, cb mkCb) Type { return NewTFn(TAny, NewTFn(v[0], NewTFn(cb(v[0], v[0], TAny), v[0]))) })
+	iterCb("iter.scan", 1, func(v []Type, cb mkCb) Type { return NewTFn(TAny, NewTFn(v[0], NewTFn(cb(v[0], v[0], TAny), TAny))) })
+	iterCb("iter.unfold", 2, func(v []Type, cb mkCb) Type {
+		return NewTFn(v[0], NewTFn(cb(optionOf(TTuple{Elements: []Type{v[1], v[0]}}), v[0]), TAny))
+	})
+	iterCb("iter.generate", 1, func(v []Type, cb mkCb) Type { return NewTFn(cb(optionOf(v[0]), TUnit), TAny) })
+	registerPolyBuiltin(env, "iter.of", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TAny) })
+	registerPolyBuiltin(env, "iter-of", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TAny) })
 	env.set("iter.range", NewTFn(TInt, NewTFn(TInt, TAny)))
-	env.set("iter.collect", NewTFn(TAny, TAny))
-	env.set("iter.map", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("iter.filter", NewTFn(TAny, NewTFn(TAny, TAny)))
+	env.set("iter-range", NewTFn(TInt, NewTFn(TInt, TAny)))
+	env.set("iter.collect", NewTFn(TAny, TList{Element: TAny}))
+	env.set("collect", NewTFn(TAny, TList{Element: TAny}))
 	env.set("iter.take", NewTFn(TAny, NewTFn(TInt, TAny)))
 	env.set("iter.drop", NewTFn(TAny, NewTFn(TInt, TAny)))
-	env.set("iter.fold", NewTFn(TAny, NewTFn(TAny, NewTFn(TAny, TAny))))
 	env.set("iter.count", NewTFn(TAny, TInt))
-	env.set("iter.sum", NewTFn(TAny, TInt))
-	env.set("iter.any", NewTFn(TAny, NewTFn(TAny, TBool)))
-	env.set("iter.all", NewTFn(TAny, NewTFn(TAny, TBool)))
-	env.set("iter.find", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("iter.each", NewTFn(TAny, NewTFn(TAny, TUnit)))
+	env.set("iter.sum", NewTFn(TAny, TAny)) // Int or Rat, by element
 	env.set("iter.drain", NewTFn(TAny, TUnit))
+	env.set("drain", NewTFn(TAny, TUnit))
 	env.set("iter.enumerate", NewTFn(TAny, TAny))
 	env.set("iter.chain", NewTFn(TAny, NewTFn(TAny, TAny)))
 	env.set("iter.zip", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("iter.take-while", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("iter.drop-while", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("iter.flatmap", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("iter.first", NewTFn(TAny, TAny))
-	env.set("iter.last", NewTFn(TAny, TAny))
+	env.set("iter.first", NewTFn(TAny, optionOf(TAny)))
+	env.set("iter.last", NewTFn(TAny, optionOf(TAny)))
 	env.set("iter.join", NewTFn(TAny, NewTFn(TStr, TStr)))
 	env.set("iter.repeat", NewTFn(TAny, TAny))
 	env.set("iter.once", NewTFn(TAny, TAny))
 	env.set("iter.empty", NewTFn(TUnit, TAny))
-	env.set("iter.unfold", NewTFn(TAny, NewTFn(TAny, TAny)))
-	env.set("iter.scan", NewTFn(TAny, NewTFn(TAny, NewTFn(TAny, TAny))))
 	env.set("iter.dedup", NewTFn(TAny, TAny))
 	env.set("iter.chunk", NewTFn(TAny, NewTFn(TInt, TAny)))
 	env.set("iter.window", NewTFn(TAny, NewTFn(TInt, TAny)))
 	env.set("iter.intersperse", NewTFn(TAny, NewTFn(TAny, TAny)))
 	env.set("iter.cycle", NewTFn(TAny, TAny))
-	env.set("iter.nth", NewTFn(TAny, NewTFn(TInt, TAny)))
-	env.set("iter.min", NewTFn(TAny, TAny))
-	env.set("iter.max", NewTFn(TAny, TAny))
-	env.set("iter.generate", NewTFn(TAny, TAny))
+	env.set("iter.nth", NewTFn(TAny, NewTFn(TInt, optionOf(TAny))))
+	env.set("iter.min", NewTFn(TAny, optionOf(TAny)))
+	env.set("iter.max", NewTFn(TAny, optionOf(TAny)))
+	// Low-level iterator protocol; pulling past the end raises.
+	env.set("iter-new", NewTFn(TAny, NewTFn(TAny, TAny)))
+	env.set("iter-next", NewTFn(TAny, TAny, ENamed{"exn"}))
+	env.set("next", NewTFn(TAny, TAny, ENamed{"exn"}))
+	env.set("iter-close", NewTFn(TAny, TUnit))
 
 	// Collections (std.col)
 	registerPolyBuiltin(env, "col.rev", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
 	registerPolyBuiltin(env, "col.sort", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
 	registerPolyBuiltin(env, "col.sortby", 1, func(v []Type) Type {
-		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], NewTFn(v[0], TInt)), TList{Element: v[0]}))
+		e := EVar{ID: FreshVar()}
+		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], NewTFn(v[0], TInt, e)), TList{Element: v[0]}, e))
 	})
 	registerPolyBuiltin(env, "col.uniq", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
 	registerPolyBuiltin(env, "col.zip", 2, func(v []Type) Type {
@@ -3813,16 +3982,21 @@ func registerBuiltins(env *typeEnv) {
 		return NewTFn(TList{Element: TTuple{Elements: []Type{v[0], v[1]}}}, TTuple{Elements: []Type{TList{Element: v[0]}, TList{Element: v[1]}}})
 	})
 	registerPolyBuiltin(env, "col.flat", 1, func(v []Type) Type { return NewTFn(TList{Element: TList{Element: v[0]}}, TList{Element: v[0]}) })
-	registerPolyBuiltin(env, "col.flatmap", 2, func(v []Type) Type {
-		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], TList{Element: v[1]}), TList{Element: v[1]}))
-	})
+	registerPolyBuiltin(env, "col.flatmap", 2, flatMapType)
 	registerPolyBuiltin(env, "col.take", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(TInt, TList{Element: v[0]})) })
 	registerPolyBuiltin(env, "col.drop", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(TInt, TList{Element: v[0]})) })
-	registerPolyBuiltin(env, "col.nth", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(TInt, v[0])) })
-	registerPolyBuiltin(env, "col.find", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], TBool), v[0])) })
-	registerPolyBuiltin(env, "col.any", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], TBool), TBool)) })
-	registerPolyBuiltin(env, "col.all", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], TBool), TBool)) })
-	registerPolyBuiltin(env, "col.count", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], TBool), TInt)) })
+	registerPolyBuiltin(env, "col.nth", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(TInt, optionOf(v[0]))) })
+	for name, result := range map[string]func(elem Type) Type{
+		"col.find":  optionOf,
+		"col.any":   func(Type) Type { return TBool },
+		"col.all":   func(Type) Type { return TBool },
+		"col.count": func(Type) Type { return TInt },
+	} {
+		registerPolyBuiltin(env, name, 1, func(v []Type) Type {
+			e := EVar{ID: FreshVar()}
+			return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], TBool, e), result(v[0]), e))
+		})
+	}
 	registerPolyBuiltin(env, "col.enum", 1, func(v []Type) Type {
 		return NewTFn(TList{Element: v[0]}, TList{Element: TTuple{Elements: []Type{TInt, v[0]}}})
 	})
@@ -3834,15 +4008,18 @@ func registerBuiltins(env *typeEnv) {
 	})
 	registerPolyBuiltin(env, "col.intersperse", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(v[0], TList{Element: v[0]})) })
 	registerPolyBuiltin(env, "col.rep", 1, func(v []Type) Type { return NewTFn(v[0], NewTFn(TInt, TList{Element: v[0]})) })
-	env.set("col.sum", NewTFn(TList{Element: TInt}, TInt))
-	env.set("col.prod", NewTFn(TList{Element: TInt}, TInt))
+	// Numeric elements only; see numericListBuiltins.
+	registerPolyBuiltin(env, "col.sum", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, v[0]) })
+	registerPolyBuiltin(env, "col.prod", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, v[0]) })
 	registerPolyBuiltin(env, "col.min", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, v[0]) })
 	registerPolyBuiltin(env, "col.max", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, v[0]) })
 	registerPolyBuiltin(env, "col.group", 2, func(v []Type) Type {
-		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], v[1]), TList{Element: TTuple{Elements: []Type{v[1], TList{Element: v[0]}}}}))
+		e := EVar{ID: FreshVar()}
+		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], v[1], e), TList{Element: TTuple{Elements: []Type{v[1], TList{Element: v[0]}}}}, e))
 	})
 	registerPolyBuiltin(env, "col.scan", 2, func(v []Type) Type {
-		return NewTFn(TList{Element: v[0]}, NewTFn(v[1], NewTFn(NewTFn(v[1], NewTFn(v[0], v[1])), TList{Element: v[1]})))
+		e := EVar{ID: FreshVar()}
+		return NewTFn(TList{Element: v[0]}, NewTFn(v[1], NewTFn(NewTFn(v[1], NewTFn(v[0], v[1], e)), TList{Element: v[1]}, e)))
 	})
 }
 
@@ -4037,6 +4214,17 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	cloneableTypes := make(map[string]bool)
 
 	registerBuiltins(env)
+	env.builtins = make(map[string]bool, len(env.bindings))
+	s.operators = newTypeEnv(nil)
+	for name, t := range env.bindings {
+		env.builtins[name] = true
+		s.operators.bindings[name] = t
+		if scheme, ok := env.schemes[name]; ok {
+			s.operators.schemes[name] = scheme
+		}
+	}
+	registry["Option"] = []string{"Some", "None"}
+	registry["Ordering"] = []string{"Lt", "Eq_", "Gt"}
 
 	// Built-in interfaces
 	// Built-in interface method signatures (used for method checking in impl blocks)
@@ -4537,6 +4725,12 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			if tr, ok := p.Type.(ast.TypeRefined); ok {
 				s.varRefinements[p.Name] = tr.Predicate
 			}
+		}
+
+		s.dynamicBranches = nil
+		if isAnyType(bodyResolve(def.Sig.ReturnType)) {
+			s.dynamicBranches = make(map[token.Loc]bool)
+			markTailBranches(def.Body, s.dynamicBranches)
 		}
 
 		s.pushEffectScope()

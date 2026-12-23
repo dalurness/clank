@@ -128,7 +128,7 @@ func Desugar(expr ast.Expr) ast.Expr {
 			fn = mapped
 		}
 		return ast.ExprApply{
-			Fn:   ast.ExprVar{Name: fn, Loc: e.Loc},
+			Fn:   ast.ExprVar{Name: fn, Loc: e.Loc, Builtin: true},
 			Args: []ast.Expr{Desugar(e.Left), Desugar(e.Right)},
 			Loc:  e.Loc,
 		}
@@ -139,7 +139,7 @@ func Desugar(expr ast.Expr) ast.Expr {
 			fn = mapped
 		}
 		return ast.ExprApply{
-			Fn:   ast.ExprVar{Name: fn, Loc: e.Loc},
+			Fn:   ast.ExprVar{Name: fn, Loc: e.Loc, Builtin: true},
 			Args: []ast.Expr{Desugar(e.Operand)},
 			Loc:  e.Loc,
 		}
@@ -153,13 +153,13 @@ func Desugar(expr ast.Expr) ast.Expr {
 	case ast.ExprRange:
 		start := Desugar(e.Start)
 		end := Desugar(e.End)
-		rangeFn := ast.ExprVar{Name: "range", Loc: e.Loc}
+		rangeFn := ast.ExprVar{Name: "range", Loc: e.Loc, Builtin: true}
 		var endArg ast.Expr
 		if e.Inclusive {
 			endArg = end
 		} else {
 			endArg = ast.ExprApply{
-				Fn:   ast.ExprVar{Name: "sub", Loc: e.Loc},
+				Fn:   ast.ExprVar{Name: "sub", Loc: e.Loc, Builtin: true},
 				Args: []ast.Expr{end, ast.ExprLiteral{Value: ast.LitInt{Value: 1}, Loc: e.Loc}},
 				Loc:  e.Loc,
 			}

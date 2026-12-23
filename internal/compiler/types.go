@@ -39,6 +39,10 @@ func (w *BytecodeWord) LocAt(pc int) token.Loc {
 
 // BytecodeModule is the in-memory representation of a compiled program.
 type BytecodeModule struct {
+	// Err is set when the program could not be compiled. The module then
+	// holds no code and the VM reports Err instead of running.
+	Err *CompileError
+
 	Words         []BytecodeWord
 	Strings       []string
 	Rationals     []float64
@@ -46,3 +50,13 @@ type BytecodeModule struct {
 	EntryWordID   *int                // nil if no main
 	DispatchTable map[string]map[string]int // method → typeTag → wordID
 }
+
+// CompileError is a fault that only shows up while generating code, such as a
+// program that exceeds a limit of the bytecode format.
+type CompileError struct {
+	Code    string
+	Message string
+	Loc     token.Loc
+}
+
+func (e *CompileError) Error() string { return e.Message }

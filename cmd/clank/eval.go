@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,7 +16,9 @@ import (
 	"github.com/dalurness/clank/internal/lexer"
 	"github.com/dalurness/clank/internal/loader"
 	"github.com/dalurness/clank/internal/parser"
+	"github.com/dalurness/clank/internal/pkg"
 	"github.com/dalurness/clank/internal/pretty"
+	"github.com/dalurness/clank/internal/token"
 	"github.com/dalurness/clank/internal/vm"
 )
 
@@ -41,8 +44,7 @@ type evalRequest struct {
 // evalData is the data section of eval's --json envelope. Value is the
 // result as native JSON when it has a clean JSON form (data values);
 // Display is always the clank rendering. Type/Effects come from the
-// checker and Type is null when hard type errors made inference
-// unreliable.
+// checker; Type is null when there is no main to infer.
 type evalData struct {
 	Value   json.RawMessage `json:"value"`
 	Display string          `json:"display"`
@@ -54,9 +56,12 @@ type evalTiming struct {
 	TotalMs int64 `json:"total_ms"`
 }
 
+// evalEnvelope is eval's --json output. ExitCode is set only when the code
+// called proc.exit, in which case there is no Data.
 type evalEnvelope struct {
 	OK          bool              `json:"ok"`
 	Data        *evalData         `json:"data,omitempty"`
+	ExitCode    *int              `json:"exit_code,omitempty"`
 	Error       *structuredError  `json:"error,omitempty"`
 	Stdout      []string          `json:"stdout"`
 	Diagnostics []structuredError `json:"diagnostics"`
@@ -103,7 +108,7 @@ func cmdEval(req evalRequest) int {
 			exprSrc = string(stripBOM(b))
 			evalName = filepath.ToSlash(req.file)
 		} else {
-			p, se := parseEvalScopeFile(req.file)
+			p, se := parseSourceFile(req.file)
 			if se != nil {
 				return reportError(req.jsonOut, *se)
 			}
@@ -121,12 +126,23 @@ func cmdEval(req evalRequest) int {
 	}
 
 	source := wrapExprSource(exprSrc)
+	bareExpr := source != exprSrc
 	if req.pretty {
 		source = pretty.Transform(source, pretty.Pretty).Source
 	}
 
+	// Errors in a bare expression should point into what the user typed, not
+	// into the `main` wrapped around it.
+	shift := 0
+	if bareExpr {
+		shift = len(exprWrapper)
+	}
 	tokens, lexErr := lexer.LexNamed(source, evalName)
+	for i := range tokens {
+		tokens[i].Loc = unwrapLoc(tokens[i].Loc, shift)
+	}
 	if lexErr != nil {
+		lexErr.Location = unwrapLoc(lexErr.Location, shift)
 		return reportError(req.jsonOut, structuredError{
 			Stage:   "lex",
 			Code:    lexErr.Code,
@@ -158,19 +174,32 @@ func cmdEval(req evalRequest) int {
 	if linked.Error != nil {
 		return reportError(req.jsonOut, structuredError{
 			Stage:   "link",
+			Code:    pkg.ErrorCode(linked.Error),
 			Message: withFloorHint(linked.Error.Error(), baseDir),
 		})
 	}
 
 	if req.typeMode {
-		return evalTypeMode(linked.Program, baseDir, req.jsonOut)
+		return evalTypeMode(linked.Program, baseDir, bareExpr, req.jsonOut)
 	}
-	return evalRunMode(linked.Program, baseDir, req.jsonOut, start)
+	return evalRunMode(linked.Program, baseDir, bareExpr, req.jsonOut, start)
 }
 
-// parseEvalScopeFile reads and parses the --file target whose definitions
-// are brought into the expression's scope.
-func parseEvalScopeFile(file string) (*ast.Program, *structuredError) {
+// unwrapLoc moves a location on the first line left by the width of the
+// wrapper put in front of a bare expression.
+func unwrapLoc(loc token.Loc, shift int) token.Loc {
+	if loc.Line == 1 && loc.Col > shift {
+		loc.Col -= shift
+	}
+	if loc.EndLine == 1 && loc.EndCol > shift {
+		loc.EndCol -= shift
+	}
+	return loc
+}
+
+// parseSourceFile reads and parses a source file, reporting failures with
+// their location.
+func parseSourceFile(file string) (*ast.Program, *structuredError) {
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return nil, &structuredError{Stage: "io", Message: err.Error()}
@@ -217,10 +246,24 @@ func mergeEvalPrograms(scope, expr *ast.Program) *ast.Program {
 	return out
 }
 
+// checkEval type-checks an eval program and infers main's type and effects.
+//
+// A bare expression has no signature to declare effects or a return type in,
+// so its effects are reported, never rejected. Everything that does have a
+// signature — the definitions brought in by --file, or a full program
+// including its main — is held to it, exactly as `clank check` would.
+func checkEval(program *ast.Program, baseDir string, bareExpr bool) (*checker.InferredInfo, []checker.TypeError) {
+	info, typeErrors := checker.InferDefinition(program, nil, makeEffectAliasResolver(baseDir), "main")
+	if !bareExpr {
+		typeErrors = checker.TypeCheckWithResolvers(program, nil, makeEffectAliasResolver(baseDir))
+	}
+	return info, typeErrors
+}
+
 // evalTypeMode asks the checker for main's inferred body type and
 // performed effects without executing anything.
-func evalTypeMode(program *ast.Program, baseDir string, jsonOut bool) int {
-	info, typeErrors := checker.InferDefinition(program, nil, makeEffectAliasResolver(baseDir), "main")
+func evalTypeMode(program *ast.Program, baseDir string, bareExpr, jsonOut bool) int {
+	info, typeErrors := checkEval(program, baseDir, bareExpr)
 	if hard := typeErrorsToStructured(typeErrors, false); len(hard) > 0 {
 		if jsonOut {
 			emitJSON(typeEnvelope{OK: false, Diagnostics: hard})
@@ -253,45 +296,29 @@ func evalTypeMode(program *ast.Program, baseDir string, jsonOut bool) int {
 	return 0
 }
 
-// evalRunMode compiles and runs the linked program. Text mode prints the
-// program's output then the result value, exactly as before. JSON mode
-// additionally runs the checker (best effort — eval stays permissive:
-// hard type errors become diagnostics but the program still runs) and
-// wraps everything in one envelope.
-func evalRunMode(program *ast.Program, baseDir string, jsonOut bool, start time.Time) int {
-	if !jsonOut {
-		mod := compiler.CompileProgram(program)
-		if mod.EntryWordID == nil {
-			fmt.Println("()")
-			return 0
+// evalRunMode type-checks, then compiles and runs the linked program. Hard
+// type errors stop it before anything executes. Text mode prints the
+// program's output then the result value; JSON mode wraps everything in one
+// envelope.
+func evalRunMode(program *ast.Program, baseDir string, bareExpr, jsonOut bool, start time.Time) int {
+	info, typeErrors := checkEval(program, baseDir, bareExpr)
+	if hard := typeErrorsToStructured(typeErrors, false); len(hard) > 0 {
+		if hint := floorHintForFile(baseDir); hint != "" {
+			hard = append(hard, structuredError{Stage: "note", Message: hint})
 		}
-		result, stdout, err := vm.Execute(mod)
-		for _, line := range stdout {
-			fmt.Println(line)
+		if jsonOut {
+			emitJSON(evalEnvelope{
+				Stdout:      []string{},
+				Diagnostics: hard,
+				Timing:      evalTiming{TotalMs: time.Since(start).Milliseconds()},
+			})
+		} else {
+			for _, se := range hard {
+				printStructuredError(se)
+			}
 		}
-		if err != nil {
-			return reportVMError(false, err)
-		}
-		if result != nil {
-			fmt.Println(vm.ValueToString(*result))
-		}
-		return 0
+		return 1
 	}
-
-	info, typeErrors := checker.InferDefinition(program, nil, makeEffectAliasResolver(baseDir), "main")
-	diags := typeErrorsToStructured(typeErrors, true)
-	if diags == nil {
-		diags = []structuredError{}
-	}
-	hardErrs := false
-	for _, d := range diags {
-		if !strings.HasPrefix(d.Code, "W") {
-			hardErrs = true
-			break
-		}
-	}
-
-	env := evalEnvelope{OK: true, Stdout: []string{}, Diagnostics: diags}
 
 	mod := compiler.CompileProgram(program)
 	var result *vm.Value
@@ -300,9 +327,43 @@ func evalRunMode(program *ast.Program, baseDir string, jsonOut bool, start time.
 	if mod.EntryWordID != nil {
 		result, stdout, err = vm.Execute(mod)
 	}
-	env.Timing = evalTiming{TotalMs: time.Since(start).Milliseconds()}
+	var exit *vm.ExitError
+	exited := errors.As(err, &exit)
+
+	if !jsonOut {
+		for _, line := range stdout {
+			fmt.Println(line)
+		}
+		switch {
+		case exited:
+			return exit.Code
+		case err != nil:
+			return reportVMError(false, err)
+		case result != nil:
+			fmt.Println(vm.ValueToString(*result))
+		case mod.EntryWordID == nil:
+			fmt.Println("()")
+		}
+		return 0
+	}
+
+	env := evalEnvelope{
+		OK:          true,
+		Stdout:      []string{},
+		Diagnostics: typeErrorsToStructured(typeErrors, true),
+		Timing:      evalTiming{TotalMs: time.Since(start).Milliseconds()},
+	}
+	if env.Diagnostics == nil {
+		env.Diagnostics = []structuredError{}
+	}
 	if stdout != nil {
 		env.Stdout = stdout
+	}
+	if exited {
+		env.OK = exit.Code == 0
+		env.ExitCode = &exit.Code
+		emitJSON(env)
+		return exit.Code
 	}
 	if err != nil {
 		se := vmErrorToStructured(err)
@@ -313,7 +374,7 @@ func evalRunMode(program *ast.Program, baseDir string, jsonOut bool, start time.
 	}
 
 	data := evalData{Display: "()", Effects: []string{}}
-	if info != nil && !hardErrs {
+	if info != nil {
 		t := info.Type
 		data.Type = &t
 		if len(info.Effects) > 0 {

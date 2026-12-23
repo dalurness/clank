@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -90,7 +91,8 @@ the program and are visible via cli.args() / cli.parse().
 
 Flags:
   --json    Emit one JSON envelope: {"ok", "stdout": [lines],
-            "diagnostics": [errors]}
+            "diagnostics": [errors]}, plus "exit_code" when the
+            program called proc.exit
 `,
 
 	"check": `clank check <file>
@@ -112,6 +114,11 @@ Run inline Clank code and print the result. A bare expression is
 wrapped in main automatically; a full program (top-level definitions)
 runs as-is. This is the one inline-execution command — run and check
 take files only.
+
+The code is type-checked first; on a type error nothing runs and
+the exit code is 1. A bare expression may perform any effect, since
+it has no signature to declare one in. Definitions, whether from
+--file or a full program, are held to their signatures.
 
 --stdin reads the code from stdin, which sidesteps shell quoting
 entirely (recommended for anything with quotes, e.g. under
@@ -145,6 +152,12 @@ Canonical source formatting. Modifies the file in place. Use
 --stdin to read from stdin instead. --check exits non-zero if the
 file would be changed (useful in CI).
 
+Only whitespace changes (and the order of names in an import list):
+2-space indentation, one blank line between definitions, operator
+and comma spacing, aligned match arms, one parameter per line in
+signatures over 80 characters. Your line breaks, comments and
+string literals stay as written.
+
 Flags:
   --json    Emit {"ok", "changed", ...} instead of text
 `,
@@ -159,11 +172,24 @@ Flags:
   --rule <name>   Enable a specific rule
 `,
 
-	"test": `clank test [files...] [--filter <substring>]
+	"test": `clank test [files or dirs...] [--filter <substring>]
 
-Run tests. With no arguments, discovers '*_test.clk' files under
-./test/. With --filter, only tests whose name contains the
-substring run.
+Run tests: every 'test "name" = expr' declaration and every
+'test_*' function. A test fails when its body is false, when an
+assertion fails, or when it stops with an error. A file that does
+not parse, link or type-check also fails the run.
+
+With no arguments, runs every .clk file under ./test/ plus any
+other .clk file in the project that declares tests (hidden
+directories and nested packages are skipped). With --filter, only
+tests whose name contains the substring run.
+
+  test "adds"  = assert-eq(add(1, 2), 3)   # actual, expected
+  test "holds" = add(1, 2) == 3
+
+Flags:
+  --json    Emit {"ok", "summary", "tests", "diagnostics"}; a failed
+            assert-eq has "expected" and "actual" in its "failure"
 `,
 
 	"doc": `clank doc [<target>]
@@ -629,7 +655,7 @@ func run() int {
 
 	switch command {
 	case "fmt":
-		return cmdFmt(program, string(source), file, jsonOut, checkMode, stdinMode)
+		return cmdFmt(string(source), file, jsonOut, checkMode, stdinMode)
 	case "lint":
 		return cmdLint(program, file, jsonOut, ruleFlags)
 	case "check":
@@ -750,9 +776,11 @@ func desugarProgram(program *ast.Program) *ast.Program {
 }
 
 // runEnvelope is run's --json output: program stdout wrapped in the
-// uniform envelope so the command emits exactly one JSON document.
+// uniform envelope so the command emits exactly one JSON document. ExitCode
+// is set only when the program called proc.exit.
 type runEnvelope struct {
 	OK          bool              `json:"ok"`
+	ExitCode    *int              `json:"exit_code,omitempty"`
 	Stdout      []string          `json:"stdout"`
 	Diagnostics []structuredError `json:"diagnostics,omitempty"`
 }
@@ -766,12 +794,17 @@ func cmdRun(program *ast.Program, programArgs []string, jsonOut bool) int {
 		}
 		return 0 // no main function
 	}
-	result, stdout, err := vm.ExecuteArgs(mod, programArgs)
-	_ = result
+	_, stdout, err := vm.ExecuteArgs(mod, programArgs)
 	if stdout == nil {
 		stdout = []string{}
 	}
+	var exit *vm.ExitError
+	exited := errors.As(err, &exit)
 	if jsonOut {
+		if exited {
+			emitJSON(runEnvelope{OK: exit.Code == 0, ExitCode: &exit.Code, Stdout: stdout})
+			return exit.Code
+		}
 		if err != nil {
 			emitJSON(runEnvelope{OK: false, Stdout: stdout, Diagnostics: []structuredError{vmErrorToStructured(err)}})
 			return 1
@@ -781,6 +814,9 @@ func cmdRun(program *ast.Program, programArgs []string, jsonOut bool) int {
 	}
 	for _, line := range stdout {
 		fmt.Println(line)
+	}
+	if exited {
+		return exit.Code
 	}
 	if err != nil {
 		return reportVMError(jsonOut, err)
@@ -853,6 +889,9 @@ func defLike(line string) bool {
 	return i < len(line) && line[i] == ':'
 }
 
+// exprWrapper turns a bare expression into a program when put in front of it.
+const exprWrapper = "main : () -> <> auto = "
+
 func wrapExprSource(source string) string {
 	trimmed := strings.TrimSpace(source)
 	for _, line := range strings.Split(trimmed, "\n") {
@@ -875,7 +914,7 @@ func wrapExprSource(source string) string {
 		break
 	}
 	// Wrap the expression as the body of main. cmdEval will print the result.
-	return fmt.Sprintf("main : () -> <> auto = %s", trimmed)
+	return exprWrapper + trimmed
 }
 
 // withFloorHint appends a floor-mismatch note to a message if one applies
@@ -1018,7 +1057,7 @@ func reportVMError(jsonOut bool, err error) int {
 
 // fmtEnvelope is fmt's --json output. In --check mode ok mirrors the
 // exit code (false when the file would change); otherwise ok is false
-// only on a write error.
+// only when formatting or writing failed.
 type fmtEnvelope struct {
 	OK      bool   `json:"ok"`
 	Changed bool   `json:"changed"`
@@ -1028,8 +1067,16 @@ type fmtEnvelope struct {
 }
 
 // cmdFmt formats source code.
-func cmdFmt(program *ast.Program, source string, file string, jsonOut bool, checkMode bool, stdinMode bool) int {
-	formatted := formatter.Format(program, source)
+func cmdFmt(source string, file string, jsonOut bool, checkMode bool, stdinMode bool) int {
+	formatted, err := formatter.Format(source)
+	if err != nil {
+		if jsonOut {
+			emitJSON(fmtEnvelope{OK: false, File: file, Error: err.Error()})
+		} else {
+			fmt.Fprintf(os.Stderr, "error: %s: %v\n", file, err)
+		}
+		return 1
+	}
 	changed := formatted != source
 
 	if checkMode {
@@ -1187,8 +1234,7 @@ func collectClkFiles(targets []string) ([]string, error) {
 			}
 			files = append(files, found...)
 		} else {
-			abs, _ := filepath.Abs(t)
-			files = append(files, abs)
+			files = append(files, t)
 		}
 	}
 	return files, nil
@@ -1437,172 +1483,192 @@ func docError(jsonOut bool, err error) int {
 
 // ── Test subcommand ──
 
+// testEnvelope is test's --json output. Diagnostics holds errors that kept a
+// whole file from running: they fail the run just as a failing test does.
+type testEnvelope struct {
+	OK          bool                    `json:"ok"`
+	Summary     testrunner.Summary      `json:"summary"`
+	Tests       []testrunner.TestResult `json:"tests"`
+	Diagnostics []structuredError       `json:"diagnostics"`
+	Error       string                  `json:"error,omitempty"`
+}
+
 // cmdTest implements: clank test [files...] [--filter <str>] [--json]
 func cmdTest(args []string, jsonOut bool, rawArgs []string) int {
 	filterFlag := getFlagValue(rawArgs, "--filter")
 
-	// Determine test targets
-	targets := args
-	if len(targets) == 0 {
-		targets = []string{"test/"}
-	}
-
-	files, err := collectClkFiles(targets)
-	if err != nil || len(files) == 0 {
-		msg := "no test files found"
-		if len(args) == 0 {
-			msg = "no test files found (looked in test/)"
-		}
+	fail := func(msg string) int {
 		if jsonOut {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			enc.Encode(map[string]interface{}{"ok": false, "error": msg})
+			emitJSON(testEnvelope{Tests: []testrunner.TestResult{}, Diagnostics: []structuredError{}, Error: msg})
 		} else {
 			fmt.Fprintf(os.Stderr, "error: %s\n", msg)
 		}
 		return 1
 	}
 
-	var allResults []testrunner.TestResult
-	typeFailedFiles := 0
+	var files []string
+	var err error
+	if len(args) == 0 {
+		files, err = testrunner.DiscoverProjectTestFiles(".")
+	} else {
+		files, err = collectClkFiles(args)
+	}
+	if err != nil {
+		return fail(err.Error())
+	}
+	if len(files) == 0 {
+		if len(args) == 0 {
+			return fail("no test files found (looked in test/ and for tests in the project's other .clk files)")
+		}
+		return fail("no test files found")
+	}
 
+	results := []testrunner.TestResult{}
+	diagnostics := []structuredError{}
 	for _, file := range files {
-		program, err := parseFile(file)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: %s: %v\n", file, err)
-			continue
-		}
-
-		moduleName := testrunner.ExtractModule(*program)
-		if moduleName == "" {
-			moduleName = file
-		}
-
-		tests := testrunner.DiscoverTests(*program, moduleName)
-		if len(tests) == 0 {
-			continue
-		}
-
-		tests = testrunner.FilterTests(tests, filterFlag)
-		if len(tests) == 0 {
-			continue
-		}
-
-		// Link imports for this test file
-		absFile, _ := filepath.Abs(file)
-		fileDir := filepath.Dir(absFile)
-		linked := loader.LinkWithPackages(program, fileDir, resolveTestPackages(fileDir))
-		if linked.Error != nil {
-			fmt.Fprintf(os.Stderr, "warning: %s: link error: %v\n", file, linked.Error)
-			continue
-		}
-
-		// Type-check before running — green tests on a file that doesn't
-		// compile would be a lie.
-		typeErrors := checker.TypeCheckWithResolvers(linked.Program, nil, makeEffectAliasResolver(fileDir))
-		hardErrors := false
-		for _, te := range typeErrors {
-			if !strings.HasPrefix(te.Code, "W") {
-				fmt.Fprintf(os.Stderr, "%s: %s\n", file, te.Error())
-				hardErrors = true
-			}
-		}
-		if hardErrors {
-			typeFailedFiles++
-			continue
-		}
-
-		// For each test, we compile and execute a program where the test body
-		// replaces main. All other top-levels (definitions, types, impls) are kept.
-		baseTops := linked.Program.TopLevels
-		// Linking binds references to external packages, so run the linked
-		// test bodies, not the ones parsed above.
-		tests = testrunner.FilterTests(testrunner.DiscoverTests(*linked.Program, moduleName), filterFlag)
-		evalFn := func(expr ast.Expr) error {
-			// Build a program with all definitions + a main that runs the test body
-			var testTops []ast.TopLevel
-			for _, tl := range baseTops {
-				switch tl.(type) {
-				case ast.TopTestDecl:
-					continue // skip all test declarations
-				case ast.TopDefinition:
-					d := tl.(ast.TopDefinition)
-					if d.Name == "main" {
-						continue // skip existing main
-					}
-					testTops = append(testTops, tl)
-				default:
-					testTops = append(testTops, tl)
-				}
-			}
-			// Add a synthetic main that executes the test expression
-			testTops = append(testTops, ast.TopDefinition{
-				Name: "main",
-				Sig:  ast.TypeSig{},
-				Body: expr,
-			})
-			testProgram := &ast.Program{TopLevels: testTops}
-			mod := compiler.CompileProgram(testProgram)
-			if mod.EntryWordID == nil {
-				return nil
-			}
-			_, _, err := vm.Execute(mod)
-			return err
-		}
-
-		result := testrunner.RunTests(tests, evalFn)
-		allResults = append(allResults, result.Tests...)
+		fileResults, fileDiags := runTestFile(file, filterFlag)
+		results = append(results, fileResults...)
+		diagnostics = append(diagnostics, fileDiags...)
 	}
 
-	totalPassed := 0
-	totalFailed := 0
-	for _, t := range allResults {
-		if t.Status == "pass" {
-			totalPassed++
-		} else {
-			totalFailed++
-		}
-	}
-
-	ok := totalFailed == 0 && typeFailedFiles == 0 && len(allResults) > 0
+	summary := testrunner.Summarize(results)
+	ok := summary.Failed == 0 && len(diagnostics) == 0 && summary.Total > 0
 
 	if jsonOut {
-		type summary struct {
-			Total  int `json:"total"`
-			Passed int `json:"passed"`
-			Failed int `json:"failed"`
+		env := testEnvelope{OK: ok, Summary: summary, Tests: results, Diagnostics: diagnostics}
+		if summary.Total == 0 && len(diagnostics) == 0 {
+			env.Error = "no tests matched"
 		}
-		type output struct {
-			OK      bool                    `json:"ok"`
-			Summary summary                 `json:"summary"`
-			Tests   []testrunner.TestResult `json:"tests"`
-		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if allResults == nil {
-			allResults = []testrunner.TestResult{}
-		}
-		enc.Encode(output{
-			OK:      ok,
-			Summary: summary{Total: len(allResults), Passed: totalPassed, Failed: totalFailed},
-			Tests:   allResults,
-		})
+		emitJSON(env)
 	} else {
-		for _, t := range allResults {
+		for _, t := range results {
 			if t.Status == "pass" {
 				fmt.Printf("  ok - %s > %s\n", t.Module, t.Name)
-			} else {
-				fmt.Printf("  FAIL - %s > %s\n", t.Module, t.Name)
-				if t.Failure != nil {
-					fmt.Printf("    %s\n", t.Failure.Message)
-				}
+				continue
+			}
+			fmt.Printf("  FAIL - %s > %s\n", t.Module, t.Name)
+			if t.Failure != nil {
+				fmt.Printf("    %s\n", t.Failure.Message)
 			}
 		}
-		fmt.Printf("\n%d tests: %d passed, %d failed\n", len(allResults), totalPassed, totalFailed)
+		for _, d := range diagnostics {
+			printStructuredError(d)
+		}
+		fmt.Printf("\n%d tests: %d passed, %d failed\n", summary.Total, summary.Passed, summary.Failed)
+		if len(diagnostics) > 0 {
+			fmt.Printf("some test files did not compile; their tests did not run\n")
+		}
 	}
 
 	if ok {
 		return 0
 	}
 	return 1
+}
+
+// runTestFile runs the tests in one file. Diagnostics are returned when the
+// file itself does not parse, link or type-check, in which case none of its
+// tests run. A type error inside one test body fails only that test.
+func runTestFile(file, filter string) ([]testrunner.TestResult, []structuredError) {
+	parsed, se := parseSourceFile(file)
+	if se != nil {
+		if se.File == "" {
+			se.File = filepath.ToSlash(file)
+		}
+		return nil, []structuredError{*se}
+	}
+	program := desugarProgram(parsed)
+
+	moduleName := testrunner.ExtractModule(*program)
+	if moduleName == "" {
+		moduleName = file
+	}
+	tests := testrunner.FilterTests(testrunner.DiscoverTests(*program, moduleName), filter)
+	if len(tests) == 0 {
+		return nil, nil
+	}
+
+	absFile, _ := filepath.Abs(file)
+	fileDir := filepath.Dir(absFile)
+	linked := loader.LinkWithPackages(program, fileDir, resolveTestPackages(fileDir))
+	if linked.Error != nil {
+		return nil, []structuredError{{
+			Stage:   "link",
+			Code:    pkg.ErrorCode(linked.Error),
+			Message: withFloorHint(linked.Error.Error(), fileDir),
+			File:    filepath.ToSlash(file),
+		}}
+	}
+
+	// Linking binds references to imported functions, so run the linked test
+	// bodies, not the ones parsed above.
+	tests = testrunner.FilterTests(testrunner.DiscoverTests(*linked.Program, moduleName), filter)
+
+	resolver := makeEffectAliasResolver(fileDir)
+	typeErrors := checker.TypeCheckWithResolvers(linked.Program, nil, resolver)
+	if hard := typeErrorsToStructured(typeErrors, false); len(hard) > 0 {
+		return nil, hard
+	}
+
+	// Each test runs as the main of a program holding every other
+	// declaration. Its body is checked there too: like a bare eval
+	// expression it has no signature, so any effect is allowed.
+	evalFn := func(expr ast.Expr) error {
+		var tops []ast.TopLevel
+		for _, tl := range linked.Program.TopLevels {
+			switch d := tl.(type) {
+			case ast.TopTestDecl:
+				continue
+			case ast.TopDefinition:
+				if d.Name == "main" {
+					continue
+				}
+			}
+			tops = append(tops, tl)
+		}
+		tops = append(tops, ast.TopDefinition{
+			Name: "main",
+			Sig:  ast.TypeSig{ReturnType: ast.TypeName{Name: "auto"}},
+			Body: expr,
+		})
+		testProgram := &ast.Program{TopLevels: tops}
+
+		_, bodyErrors := checker.InferDefinition(testProgram, nil, resolver, "main")
+		for _, te := range bodyErrors {
+			if !strings.HasPrefix(te.Code, "W") {
+				return &te
+			}
+		}
+
+		result, _, err := vm.Execute(compiler.CompileProgram(testProgram))
+		if err != nil {
+			return testFailure(err)
+		}
+		if result != nil && result.Tag == vm.TagBOOL && !result.BoolVal {
+			return errors.New("test body is false")
+		}
+		return nil
+	}
+	return testrunner.RunTests(tests, evalFn).Tests, nil
+}
+
+// testFailure turns a VM error into a test failure, keeping both sides of a
+// failed assert-eq.
+func testFailure(err error) error {
+	var trap *vm.VMTrap
+	if errors.As(err, &trap) {
+		f := &testrunner.Failure{Message: trap.Error(), Expected: trap.Expected, Actual: trap.Actual}
+		if trap.Loc.Line > 0 {
+			if trap.Word == "main" { // the synthetic main around the test body
+				f.Message = fmt.Sprintf("%s: %s (at %s)", trap.Code, trap.Message, trap.Loc)
+			}
+			f.Location = &testrunner.Location{File: trap.Loc.File, Line: trap.Loc.Line, Col: trap.Loc.Col}
+		}
+		return f
+	}
+	var exit *vm.ExitError
+	if errors.As(err, &exit) {
+		return fmt.Errorf("test called proc.exit(%d)", exit.Code)
+	}
+	return err
 }

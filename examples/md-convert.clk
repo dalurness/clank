@@ -14,7 +14,7 @@ render : (line: Line) -> <> Str =
     Plain(text) => text
   }
 
-main : () -> <io> () =
+main : () -> <io, exn> () =
   let content = fs.read("notes.md")
   let lines = split(content, "\n")
   let parsed = map(lines, fn(s) => parse(s))

@@ -88,6 +88,7 @@ type ContinuationData struct {
 	BaseDataDepth    int
 	BaseCallDepth    int
 	BaseHandlerDepth int
+	InBuiltin        bool // performed inside a builtin's callback; cannot be resumed
 }
 
 // Channel for inter-task communication, backed by a Go channel.
@@ -163,6 +164,7 @@ type IteratorState struct {
 	Buffer       []Value
 	Index        int
 	Source       []Value // nil if not list-backed
+	Owner *VM // whose callbacks NativeNext runs
 	NativeNext   func() *Value
 	NativeCleanup func()
 	cleanupMu    sync.Mutex
@@ -360,6 +362,9 @@ func heapToString(o *HeapObject) string {
 
 // ValuesEqual checks structural equality of two values.
 func ValuesEqual(a, b Value) bool {
+	if isNumber(a) && isNumber(b) && a.Tag != b.Tag {
+		return compareNumbers(a, b) == 0
+	}
 	if a.Tag != b.Tag {
 		return false
 	}
