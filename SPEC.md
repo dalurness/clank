@@ -113,7 +113,17 @@ that covers an operation discharges its effect from the row.
 
 `for` loops, `|>` pipelines, and every callback-taking builtin (`map`,
 `col.*`, `iter.*`, `ref-modify`, `spawn`, `select-wait`, ...) propagate the
-effects of the code they run. Three rules worth knowing:
+effects of the code they run. An uppercase name in a row (`<E>`) stands for
+the effects of whichever callback the caller passes:
+
+```
+each : (xs: [A], f: (A) -> <E> ()) -> <E> () = { for x in xs do f(x)  () }
+both : (f: () -> <E> (), g: () -> <F> ()) -> <E, F> () = { f()  g() }
+```
+
+The function's own row must name every such variable it runs, plus its own
+effects (`<io, E>`). Two callbacks may share one variable; it then stands for
+both. Rules worth knowing:
 
 - Lazy `iter.*` combinators are charged where the iterator is built, although
   the callback runs when it is pulled.
@@ -122,6 +132,9 @@ effects of the code they run. Three rules worth knowing:
   or a failed task, so `recv` and `await` do not add `exn`.
 - Registering a `srv.*` handler is pure; it runs under `srv.start`, and a
   raise inside it becomes a 500 response.
+- Not tracked: calling an unannotated lambda parameter
+  (`let ap = fn(f, x) => f(x)`) or a value of type `Any`. Annotate the
+  parameter to have its effects counted.
 
 Each effect operation takes exactly one parameter — for multiple values,
 declare a tuple type and perform with a tuple: `put : ((Str, Str)) -> ()`,
@@ -147,6 +160,12 @@ Structural key-value maps with row polymorphism:
 rec.name                        -- access
 {age: 31, ..rec}                -- spread (new record, override age)
 ```
+
+A library function's name always wins over a field: in `let str = {len: 3}`,
+`str.len` is still the string function. The checker reports the clash (E312)
+so you can rename the variable; a local such as `json` or `env` that is not a
+record with that field causes no trouble. Reading a field of a value that is
+not a record is error E301.
 
 ### 3.3 Interfaces & Deriving
 ```
@@ -245,7 +264,10 @@ which names an example (`missing None`, `missing Some(false)`, `missing
 [_, _]`). Nested patterns are checked too. Lists need a `[..rest]`-style arm
 for the lengths the fixed-length arms leave out; Int, Rat and Str literals
 always need a `_` or variable arm. The same applies to a refutable pattern in
-`let`. Over an `Any` subject whose arms have different shapes the checker
+`let` and `for`, except that a list pattern in `for`
+(`for [name, age] in csv.dec(text) do ...`) is accepted: only the data can say
+how long each list is, and a row of another length stops the program with
+E023. Over an `Any` subject whose arms have different shapes the checker
 cannot tell, so add a `_` arm.
 
 **Any.** Dynamic values (`json.dec`, iterators) have type `Any`, which fits

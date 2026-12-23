@@ -370,6 +370,7 @@ type Compiler struct {
 	words        []BytecodeWord
 	wordIDs      map[string]int
 	wordParams   map[string]int // top-level word name → declared param count
+	unionVariants map[string][]string // type name → its variant names
 	nextWordID   int
 	resumeVars   map[string]int
 	lambdaBodies []deferredLambda
@@ -389,6 +390,10 @@ func NewCompiler() *Compiler {
 		rationalIdx:          make(map[float64]int),
 		wordIDs:              make(map[string]int),
 		wordParams:           make(map[string]int),
+		unionVariants: map[string][]string{
+			"Option":   {"Some", "None"},
+			"Ordering": {"Lt", "Eq_", "Gt"},
+		},
 		nextWordID:           firstUserWordID,
 		resumeVars:           make(map[string]int),
 		variantInfos:         make(map[string]variantInfo),
@@ -470,8 +475,12 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 			code := make([]byte, len(ops)+1)
 			copy(code, ops)
 			code[len(ops)] = OpRET
+			numParams, known := builtinArity[name]
+			if !known {
+				numParams = -1
+			}
 			c.words = append(c.words, BytecodeWord{
-				Name: name, WordID: id, Code: code, NumParams: -1, IsPublic: false,
+				Name: name, WordID: id, Code: code, NumParams: numParams, IsPublic: false,
 			})
 		}
 	}
@@ -498,6 +507,16 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 
 	// Register built-in interface methods
 	c.registerBuiltinImpls()
+
+	for _, tl := range program.TopLevels {
+		if t, ok := tl.(ast.TopTypeDecl); ok {
+			variants := make([]string, len(t.Variants))
+			for i, v := range t.Variants {
+				variants[i] = v.Name
+			}
+			c.unionVariants[t.Name] = variants
+		}
+	}
 
 	// First pass: allocate word IDs, register variants, effect ops, etc.
 	for _, tl := range program.TopLevels {
@@ -574,21 +593,41 @@ func (c *Compiler) firstPass(tl ast.TopLevel) {
 			if t.Interface == "From" && m.Name == "from" && len(t.TypeArgs) > 0 {
 				dispatchTag = c.typeExprToTag(t.TypeArgs[0])
 			}
-			implWordName := m.Name + "$" + dispatchTag
+			implWordName := c.implWordName(m.Name, dispatchTag)
 			c.allocWordID(implWordName)
 			if _, ok := c.dispatchTable[m.Name]; !ok {
 				c.dispatchTable[m.Name] = make(map[string]int)
 			}
-			c.dispatchTable[m.Name][dispatchTag] = c.wordIDs[implWordName]
+			// Values of a union type are tagged with their variant, not the
+			// type, so its impl answers for each of them.
+			tags := []string{dispatchTag}
+			if variants, ok := c.unionVariants[dispatchTag]; ok {
+				tags = variants
+			}
+			for _, tag := range tags {
+				c.dispatchTable[m.Name][tag] = c.wordIDs[implWordName]
+			}
+			switch m.Name {
+			case "show", "eq", "clone":
+				// Plain programs use opcodes for these; an impl makes them
+				// dispatch.
+				c.interfaceMethods[m.Name] = true
+			}
 		}
 		if t.Interface == "From" && len(t.TypeArgs) > 0 {
 			sourceTag := c.typeExprToTag(t.TypeArgs[0])
-			fromWordName := "from$" + sourceTag
+			fromWordName := c.implWordName("from", sourceTag)
 			if fromWordID, ok := c.wordIDs[fromWordName]; ok {
 				if _, ok := c.dispatchTable["into"]; !ok {
 					c.dispatchTable["into"] = make(map[string]int)
 				}
-				c.dispatchTable["into"][sourceTag] = fromWordID
+				tags := []string{sourceTag}
+				if variants, ok := c.unionVariants[sourceTag]; ok {
+					tags = variants
+				}
+				for _, tag := range tags {
+					c.dispatchTable["into"][tag] = fromWordID
+				}
 			}
 		}
 	case ast.TopUseDecl:
@@ -660,7 +699,7 @@ func (c *Compiler) compileTopLevel(tl ast.TopLevel) {
 			if t.Interface == "From" && m.Name == "from" && len(t.TypeArgs) > 0 {
 				dispatchTag = c.typeExprToTag(t.TypeArgs[0])
 			}
-			implWordName := m.Name + "$" + dispatchTag
+			implWordName := c.implWordName(m.Name, dispatchTag)
 			wordID := c.wordIDs[implWordName]
 			e := &codeEmitter{}
 			scope := newLocalScope()
@@ -722,6 +761,8 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 		} else if vi, ok := c.variantInfos[x.Name]; ok && vi.arity == 0 {
 			e.emitU8(OpUNION_NEW, vi.tag)
 			e.code = append(e.code, 0) // arity = 0
+		} else if arity := c.operationArity(x); arity > 0 {
+			c.compileLambda(etaExpand(x, arity), e, scope)
 		} else if wordID, ok := c.wordIDs[x.Name]; ok {
 			e.emitU16(OpQUOTE, wordID)
 		} else {
@@ -792,7 +833,7 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 	case ast.ExprFieldAccess:
 		if varExpr, ok := x.Object.(ast.ExprVar); ok {
 			dottedName := varExpr.Name + "." + x.Field
-			if dottedWordID, ok := c.wordIDs[dottedName]; ok && !scope.has(varExpr.Name) {
+			if dottedWordID, ok := c.wordIDs[dottedName]; ok && (isBuiltinName(dottedName) || !scope.has(varExpr.Name)) {
 				e.emitU16(OpQUOTE, dottedWordID)
 				return
 			}
@@ -857,7 +898,7 @@ func (c *Compiler) compileLiteral(lit ast.Literal, e *codeEmitter) {
 
 func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *localScope, tail bool) {
 	// Check if calling a resume continuation
-	if varExpr, ok := expr.Fn.(ast.ExprVar); ok {
+	if varExpr, ok := expr.Fn.(ast.ExprVar); ok && !varExpr.Builtin {
 		if kSlot, isResume := c.resumeVars[varExpr.Name]; isResume {
 			if len(expr.Args) > 0 {
 				c.compileExpr(expr.Args[0], e, scope, false)
@@ -883,7 +924,7 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		}
 
 		// Effect operation
-		if _, isEffect := c.effectOps[name]; isEffect && !isWord {
+		if _, isEffect := c.effectOps[name]; isEffect && !isWord && !varExpr.Builtin {
 			if !isLocal {
 				effectID := c.internString(name)
 				for _, arg := range expr.Args {
@@ -897,7 +938,7 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		}
 
 		// Variant constructor
-		if vi, ok := c.variantInfos[name]; ok && vi.arity > 0 {
+		if vi, ok := c.variantInfos[name]; ok && vi.arity > 0 && len(expr.Args) >= vi.arity {
 			for _, arg := range expr.Args {
 				c.compileExpr(arg, e, scope, false)
 			}
@@ -906,8 +947,18 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 			return
 		}
 
+		// a != b is the negation of an Eq impl.
+		if name == "neq" && !isWord && !isLocal && c.interfaceMethods["eq"] && len(expr.Args) == 2 {
+			eq := ast.ExprVar{Name: "eq", Loc: varExpr.Loc, Builtin: true}
+			c.compileApply(ast.ExprApply{Fn: eq, Args: expr.Args, Loc: expr.Loc}, e, scope, false)
+			e.emit(OpNOT)
+			return
+		}
+
 		// Interface method dispatch
-		if c.interfaceMethods[name] && !isWord {
+		dispatches := c.interfaceMethods[name] && !isWord &&
+			(!varExpr.Builtin || operatorMethods[name])
+		if dispatches && (len(expr.Args) == 0 || len(expr.Args) >= c.interfaceMethodParam[name]) {
 			if !isLocal {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
@@ -923,9 +974,9 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		// Builtins and top-level words — but locals shadow both, so a
 		// parameter named e.g. 'next' or 'map' called as a function goes
 		// through the dynamic-call path below instead.
-		if !isLocal {
+		if !isLocal && !dispatches {
 			// Builtin direct opcode
-			if ops, ok := builtinOps[name]; ok && !isWord {
+			if ops, ok := builtinOps[name]; ok && !isWord && takesExactly(name, len(expr.Args)) {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
 				}
@@ -937,7 +988,7 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 			// and over-application go through the dynamic path below, where
 			// the VM adapts the call (functions are curried).
 			if isKnownWord {
-				if want := c.wordParams[name]; !isWord || want == len(expr.Args) {
+				if want := c.wordParams[name]; want == len(expr.Args) || !isWord && takesExactly(name, len(expr.Args)) {
 					for _, arg := range expr.Args {
 						c.compileExpr(arg, e, scope, false)
 					}
@@ -954,8 +1005,15 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 
 	// Dotted builtin calls (str.cat, http.get, etc.)
 	if fa, ok := expr.Fn.(ast.ExprFieldAccess); ok {
-		if varExpr, ok := fa.Object.(ast.ExprVar); ok && !scope.has(varExpr.Name) {
-			dottedName := varExpr.Name + "." + fa.Field
+		// A builtin's dotted name means the builtin even where a local has the
+		// module's name: `let json = json.dec(s)` is common.
+		var dottedName string
+		varExpr, ok := fa.Object.(ast.ExprVar)
+		if ok {
+			dottedName = varExpr.Name + "." + fa.Field
+			ok = takesExactly(dottedName, len(expr.Args)) && (isBuiltinName(dottedName) || !scope.has(varExpr.Name))
+		}
+		if ok {
 			if ops, ok := builtinOps[dottedName]; ok {
 				for _, arg := range expr.Args {
 					c.compileExpr(arg, e, scope, false)
@@ -988,6 +1046,42 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 		e.emit(OpCALL_DYN)
 	}
 	e.u8("number of call arguments", len(expr.Args))
+}
+
+// operatorMethods are the interface methods that syntax calls: == through
+// Eq, and string interpolation through Show. No other operator dispatches.
+var operatorMethods = map[string]bool{"eq": true, "show": true}
+
+// operationArity returns the parameter count of an effect operation,
+// interface method or constructor used as a value, and 0 for other names.
+// These have no word of their own to refer to.
+func (c *Compiler) operationArity(v ast.ExprVar) int {
+	if _, isWord := c.wordParams[v.Name]; isWord || v.Builtin {
+		return 0
+	}
+	if n, ok := c.effectOps[v.Name]; ok {
+		return n
+	}
+	if vi, ok := c.variantInfos[v.Name]; ok {
+		return vi.arity
+	}
+	if c.interfaceMethods[v.Name] {
+		return c.interfaceMethodParam[v.Name]
+	}
+	return 0
+}
+
+// etaExpand turns the name of an operation into fn(p0, ...) => op(p0, ...).
+func etaExpand(op ast.ExprVar, arity int) ast.ExprLambda {
+	lam := ast.ExprLambda{Loc: op.Loc}
+	call := ast.ExprApply{Fn: op, Loc: op.Loc}
+	for i := 0; i < arity; i++ {
+		name := fmt.Sprintf("__arg%d", i)
+		lam.Params = append(lam.Params, ast.Param{Name: name})
+		call.Args = append(call.Args, ast.ExprVar{Name: name, Loc: op.Loc})
+	}
+	lam.Body = call
+	return lam
 }
 
 func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *localScope, tail bool) {
@@ -1525,6 +1619,16 @@ func (c *Compiler) compileListParts(p ast.PatList, subjectSlot int, e *codeEmitt
 		e.emitLocalSet(slot)
 	}
 	return patches
+}
+
+// implWordName names the word of a written impl. A union type's differs from
+// the per-variant words that deriving creates, since a type and a variant
+// (of itself or another type) may share a name.
+func (c *Compiler) implWordName(method, typeTag string) string {
+	if _, ok := c.unionVariants[typeTag]; ok {
+		return method + "$type$" + typeTag
+	}
+	return method + "$" + typeTag
 }
 
 func (c *Compiler) typeExprToTag(te ast.TypeExpr) string {

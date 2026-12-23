@@ -1749,7 +1749,7 @@ func (p *parser) parseStringInterp(accumulated ast.Expr) ast.Expr {
 
 		// Wrap in show() for auto-string conversion
 		showExpr := ast.ExprApply{
-			Fn:   ast.ExprVar{Name: "show", Loc: loc},
+			Fn:   ast.ExprVar{Name: "show", Loc: loc, Builtin: true},
 			Args: []ast.Expr{expr},
 			Loc:  loc,
 		}

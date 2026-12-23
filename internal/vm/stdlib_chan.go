@@ -76,7 +76,7 @@ func (vm *VM) builtinRecvOpt() error {
 func (vm *VM) receiverToIter(rx Value) Value {
 	ch := rx.Heap.Channel
 	done := false
-	return vm.newIter(func() *Value {
+	return vm.newIter(func(vm *VM) *Value {
 		if done {
 			return nil
 		}

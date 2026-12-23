@@ -71,6 +71,7 @@ type HeapObject struct {
 	Server     *HttpServerState  // server
 	NativeFn    NativeFunc        // native-fn
 	NativeArity int               // native-fn
+	Partial     *PartialApp       // native-fn: a function still missing arguments
 }
 
 // NativeFunc is a Go function callable from Clank code like a closure.
@@ -85,6 +86,7 @@ type ContinuationData struct {
 	IP               int
 	WordID           int
 	Locals           []Value
+	HandlerLocals    []Value // of the frame that installed the handler
 	BaseDataDepth    int
 	BaseCallDepth    int
 	BaseHandlerDepth int
@@ -164,8 +166,9 @@ type IteratorState struct {
 	Buffer       []Value
 	Index        int
 	Source       []Value // nil if not list-backed
-	Owner *VM // whose callbacks NativeNext runs
-	NativeNext   func() *Value
+	// NativeNext produces the next value on the VM that asks for it, which
+	// need not be the one that created the iterator.
+	NativeNext    func(vm *VM) *Value
 	NativeCleanup func()
 	cleanupMu    sync.Mutex
 }
@@ -255,6 +258,19 @@ func ValRef(ref *RefCell) Value {
 
 func ValServer(srv *HttpServerState) Value {
 	return Value{Tag: TagHEAP, Heap: &HeapObject{Kind: KindServer, Server: srv}}
+}
+
+// PartialApp is a function applied to its first few arguments.
+type PartialApp struct {
+	Callee Value
+	Args   []Value
+}
+
+// ValPartial builds a partial application that still needs missing arguments.
+func ValPartial(callee Value, args []Value, missing int) Value {
+	return Value{Tag: TagHEAP, Heap: &HeapObject{
+		Kind: KindNative, NativeArity: missing, Partial: &PartialApp{Callee: callee, Args: args},
+	}}
 }
 
 // ValNative wraps a Go function as a Clank-callable value taking arity args.

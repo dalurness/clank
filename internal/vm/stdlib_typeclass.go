@@ -3,6 +3,8 @@ package vm
 import (
 	"sort"
 	"strings"
+
+	"github.com/dalurness/clank/internal/ast"
 )
 
 // ── Typeclass builtins (show, eq, clone, cmp for compound types) ──
@@ -33,6 +35,65 @@ func (vm *VM) builtinCmp() error {
 	}
 	vm.push(ValUnion(tag, nil))
 	return nil
+}
+
+// defaultMethod gives show, eq and clone for a value whose type has no impl of
+// its own: what they do in a program without impls, except that the parts of
+// a variant still use theirs. ok is false for every other method.
+func (vm *VM) defaultMethod(name string, args []Value) (result Value, ok bool, err error) {
+	args = append([]Value(nil), args...)
+	fields := func(v Value) []Value {
+		if v.Tag == TagHEAP && v.Heap.Kind == KindUnion {
+			return v.Heap.UFields
+		}
+		return nil
+	}
+	switch name {
+	case "show":
+		parts := make([]string, len(fields(args[0])))
+		if len(parts) == 0 {
+			return ValStr(ValueToString(args[0])), true, nil
+		}
+		for i, f := range fields(args[0]) {
+			shown, err := vm.dispatchMethodSync("show", []Value{f})
+			if err != nil {
+				return Value{}, true, err
+			}
+			parts[i] = ValueToString(shown)
+		}
+		return ValStr(ast.SourceName(vm.runtimeTypeTag(args[0])) + "(" + strings.Join(parts, ", ") + ")"), true, nil
+	case "eq":
+		if len(args) != 2 {
+			return Value{}, false, nil
+		}
+		a, b := fields(args[0]), fields(args[1])
+		if len(a) == 0 || len(a) != len(b) || args[0].Heap.VariantTag != args[1].Heap.VariantTag {
+			return ValBool(ValuesEqual(args[0], args[1])), true, nil
+		}
+		for i := range a {
+			same, err := vm.dispatchMethodSync("eq", []Value{a[i], b[i]})
+			if err != nil {
+				return Value{}, true, err
+			}
+			if same.Tag != TagBOOL || !same.BoolVal {
+				return ValBool(false), true, nil
+			}
+		}
+		return ValBool(true), true, nil
+	case "clone":
+		src := fields(args[0])
+		if len(src) == 0 {
+			return args[0], true, nil
+		}
+		cloned := make([]Value, len(src))
+		for i, f := range src {
+			if cloned[i], err = vm.dispatchMethodSync("clone", []Value{f}); err != nil {
+				return Value{}, true, err
+			}
+		}
+		return ValUnion(args[0].Heap.VariantTag, cloned), true, nil
+	}
+	return Value{}, false, nil
 }
 
 func (vm *VM) builtinShowRecord() error {

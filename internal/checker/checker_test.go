@@ -818,6 +818,7 @@ func TestEffectRowUnification(t *testing.T) {
 		rowSubst:       make(map[int]*rowSubstEntry),
 		typeSubst:      make(map[int]Type),
 		knownTypes:     make(map[string]bool),
+		slackEffects:   make(map[int]bool),
 	}
 
 	// Row a: <E, io> where E is var 100
@@ -825,10 +826,8 @@ func TestEffectRowUnification(t *testing.T) {
 	// Row b: <io, exn> (closed)
 	rowB := []Effect{ENamed{Name: "io"}, ENamed{Name: "exn"}}
 
-	var errs []TypeError
-	ok := s.unifyEffectRows(rowA, rowB, &errs, token.Loc{})
-	if !ok {
-		t.Fatalf("unifyEffectRows should succeed, got errors: %v", errs)
+	if !s.unifyEffectRows(rowA, rowB) {
+		t.Fatal("unifyEffectRows should succeed")
 	}
 
 	// E (var 100) should now be bound to contain exn

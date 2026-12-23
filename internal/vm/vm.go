@@ -195,6 +195,7 @@ func New(mod *compiler.BytecodeModule) *VM {
 		w := &mod.Words[i]
 		vm.wordMap[w.WordID] = w
 	}
+	vm.wordMap[applyWordID] = applyWord
 	// Set package-level variant names so ValueToString can resolve them
 	activeVariantNames = make([]string, len(mod.VariantNames))
 	for i, name := range mod.VariantNames {
@@ -1037,6 +1038,14 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		// Push resume value
 		vm.dataStack = append(vm.dataStack, resumeValue)
 
+		// Restore the locals of the handled computation's own frame, which is
+		// the current one: the handler arm ran in it.
+		if len(cont.CallStack) == 0 {
+			vm.currentFrame().Locals = copyLocals(cont.Locals)
+		} else {
+			vm.currentFrame().Locals = copyLocals(cont.HandlerLocals)
+		}
+
 		// Restore call stack frames
 		for _, f := range cont.CallStack {
 			vm.callStack = append(vm.callStack, CallFrame{
@@ -1068,11 +1077,6 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		vm.currentWord = resumeWord
 		vm.ip = cont.IP
 
-		// Restore locals at the perform site
-		if len(cont.CallStack) == 0 {
-			vm.currentFrame().Locals = copyLocals(cont.Locals)
-		}
-
 	// ── Interface Dispatch ──
 	case compiler.OpDISPATCH:
 		methodIdx := int(vm.readU16(code))
@@ -1083,12 +1087,15 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		dispatchArg := vm.dataStack[firstArgPos]
 		typeTag := vm.runtimeTypeTag(dispatchArg)
 
-		methodImpls, ok := vm.dispatchTbl[methodName]
+		wordID, ok := vm.dispatchTbl[methodName][typeTag]
 		if !ok {
-			return vm.trap("E212", fmt.Sprintf("no impls registered for method '%s'", methodName))
-		}
-		wordID, ok := methodImpls[typeTag]
-		if !ok {
+			if result, ok, err := vm.defaultMethod(methodName, vm.dataStack[firstArgPos:]); ok {
+				if err != nil {
+					return err
+				}
+				vm.dataStack = append(vm.dataStack[:firstArgPos], result)
+				return nil
+			}
 			return vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", ast.SourceName(methodName), ast.SourceName(typeTag)))
 		}
 		return vm.doCall(wordID)
@@ -1392,20 +1399,16 @@ func (vm *VM) doTailCall(wordID int) error {
 	target, ok := vm.wordMap[wordID]
 	if !ok {
 		if wordID < 450 {
-			gen := vm.transferGen
+			gen, depth := vm.transferGen, len(vm.callStack)
 			if err := vm.dispatchBuiltin(wordID); err != nil {
 				return err
 			}
-			if vm.transferGen != gen {
+			if vm.transferredOut(gen, depth) {
 				// The builtin raised into an effect handler; control has
 				// already moved there — skip tail-return bookkeeping.
 				return nil
 			}
-			if len(vm.callStack) == 0 {
-				vm.halted = true
-				return nil
-			}
-			vm.doReturn()
+			vm.finishTailCall()
 			return nil
 		}
 		return vm.trap("E010", fmt.Sprintf("TAIL_CALL: word ID %d not found", wordID))
@@ -1429,6 +1432,7 @@ func (vm *VM) calleeArity(callee Value) (int, bool) {
 		if w := root.wordMap[callee.WordID]; w != nil && w.NumParams >= 0 {
 			return w.NumParams, true
 		}
+		return compiler.BuiltinArity(callee.WordID)
 	case TagHEAP:
 		switch callee.Heap.Kind {
 		case KindClosure:
@@ -1442,78 +1446,81 @@ func (vm *VM) calleeArity(callee Value) (int, bool) {
 	return 0, false
 }
 
+// applyWordID is a word that calls the function on top of the stack with the
+// argument in its only local.
+const applyWordID = -1
+
+var applyWord = &compiler.BytecodeWord{
+	Name: "(function application)", WordID: applyWordID, LocalCount: 1, NumParams: -1,
+	Code: []byte{compiler.OpLOCAL_GET, 0, compiler.OpSWAP, compiler.OpCALL_DYN, 1, compiler.OpRET},
+}
+
 // adaptArity reconciles the number of pushed args with the callee's arity.
-// Returns (handled, result, err): when handled, result is the value to push
-// (partial application or over-application chain outcome).
 //
 // Functions are curried: f(x) on a two-param function builds a partial
-// application, and f(x, y) on a one-param function applies the returned
-// function to the next argument.
-func (vm *VM) adaptArity(callee Value, argc, arity int) (bool, Value, error) {
+// application, which is returned with done set. f(x, y) on a one-param
+// function applies the returned function to the next argument: the extra
+// arguments come off the stack and are returned for applyWord to feed in.
+func (vm *VM) adaptArity(callee Value, argc, arity int) (partial Value, done bool, extras []Value, err error) {
+	n := argc
+	if argc > arity {
+		n = argc - arity
+	}
 	if argc == arity {
-		return false, Value{}, nil
+		return Value{}, false, nil, nil
 	}
+	if len(vm.dataStack) < n {
+		return Value{}, false, nil, vm.trap("E001", "stack underflow")
+	}
+	at := len(vm.dataStack) - n
+	args := append([]Value(nil), vm.dataStack[at:]...)
+	vm.dataStack = vm.dataStack[:at]
 	if argc < arity {
-		saved := make([]Value, argc)
-		for i := argc - 1; i >= 0; i-- {
-			v, err := vm.pop()
-			if err != nil {
-				return true, Value{}, err
-			}
-			saved[i] = v
-		}
-		partial := ValNative(arity-argc, func(nvm *VM, rest []Value) (Value, error) {
-			all := make([]Value, 0, len(saved)+len(rest))
-			all = append(all, saved...)
-			all = append(all, rest...)
-			return nvm.callBuiltinFn(callee, all)
-		})
-		return true, partial, nil
+		return ValPartial(callee, args, arity-argc), true, nil, nil
 	}
-	// argc > arity: unit-call of a zero-param word discards the unit arg;
-	// otherwise apply the first arity args, then feed the extras one at a
-	// time into each returned function.
-	extras := make([]Value, argc-arity)
+	if arity == 0 && argc == 1 && args[0].Tag == TagUNIT {
+		// f(()) on a function without parameters is just f().
+		return Value{}, false, nil, nil
+	}
+	return Value{}, false, args, nil
+}
+
+// pushApplications makes the results of the next call be applied to extras,
+// first one first.
+func (vm *VM) pushApplications(extras []Value) error {
 	for i := len(extras) - 1; i >= 0; i-- {
-		v, err := vm.pop()
-		if err != nil {
-			return true, Value{}, err
+		if err := vm.doCall(applyWordID); err != nil {
+			return err
 		}
-		extras[i] = v
+		vm.currentFrame().Locals[0] = extras[i]
 	}
-	if arity == 0 && argc == 1 && extras[0].Tag == TagUNIT {
-		return false, Value{}, nil
+	return nil
+}
+
+// loadPartial puts a partial application's arguments under the ones on the
+// stack, so that its callee can be called instead.
+func (vm *VM) loadPartial(partial *HeapObject) (Value, int, error) {
+	at := len(vm.dataStack) - partial.NativeArity
+	if at < 0 {
+		return Value{}, 0, vm.trap("E001", "stack underflow")
 	}
-	first := make([]Value, arity)
-	for i := arity - 1; i >= 0; i-- {
-		v, err := vm.pop()
-		if err != nil {
-			return true, Value{}, err
-		}
-		first[i] = v
-	}
-	result, err := vm.callBuiltinFn(callee, first)
-	if err != nil {
-		return true, Value{}, err
-	}
-	for _, extra := range extras {
-		result, err = vm.callBuiltinFn(result, []Value{extra})
-		if err != nil {
-			return true, Value{}, err
-		}
-	}
-	return true, result, nil
+	saved := partial.Partial.Args
+	vm.dataStack = slices.Insert(vm.dataStack, at, saved...)
+	return partial.Partial.Callee, len(saved) + partial.NativeArity, nil
 }
 
 func (vm *VM) doCallDynN(callee Value, argc int) error {
 	if arity, known := vm.calleeArity(callee); known {
-		handled, result, err := vm.adaptArity(callee, argc, arity)
+		partial, done, extras, err := vm.adaptArity(callee, argc, arity)
 		if err != nil {
 			return err
 		}
-		if handled {
-			vm.push(result)
+		if done {
+			vm.push(partial)
 			return nil
+		}
+		if err := vm.pushApplications(extras); err != nil {
+			return err
 		}
 	}
 	return vm.doCallDyn(callee)
@@ -1521,25 +1528,45 @@ func (vm *VM) doCallDynN(callee Value, argc int) error {
 
 func (vm *VM) doTailCallDynN(callee Value, argc int) error {
 	if arity, known := vm.calleeArity(callee); known {
-		gen := vm.transferGen
-		handled, result, err := vm.adaptArity(callee, argc, arity)
+		partial, done, extras, err := vm.adaptArity(callee, argc, arity)
 		if err != nil {
 			return err
 		}
-		if handled {
-			if vm.transferGen != gen {
-				return nil
-			}
-			vm.push(result)
-			if len(vm.callStack) == 0 {
-				vm.halted = true
-				return nil
-			}
-			vm.doReturn()
+		if done {
+			vm.push(partial)
+			vm.finishTailCall()
 			return nil
+		}
+		if len(extras) > 0 {
+			// The last application takes over this frame.
+			last := len(extras) - 1
+			if err := vm.doTailCall(applyWordID); err != nil {
+				return err
+			}
+			vm.currentFrame().Locals[0] = extras[last]
+			if err := vm.pushApplications(extras[:last]); err != nil {
+				return err
+			}
+			return vm.doCallDyn(callee)
 		}
 	}
 	return vm.doTailCallDyn(callee)
+}
+
+// finishTailCall returns from the current frame after a tail call that
+// completed on the spot.
+func (vm *VM) finishTailCall() {
+	if len(vm.callStack) == 0 {
+		vm.halted = true
+		return
+	}
+	vm.doReturn()
+}
+
+// transferredOut reports whether control went to a handler at or below a
+// call depth since gen was read. Transfers further up have already ended.
+func (vm *VM) transferredOut(gen, depth int) bool {
+	return vm.transferGen != gen && vm.transferDepth <= depth
 }
 
 func (vm *VM) doCallDyn(callee Value) error {
@@ -1554,6 +1581,13 @@ func (vm *VM) doCallDyn(callee Value) error {
 			return vm.doCall(callee.Heap.WordID)
 		}
 		if callee.Heap.Kind == KindNative {
+			if callee.Heap.Partial != nil {
+				fn, argc, err := vm.loadPartial(callee.Heap)
+				if err != nil {
+					return err
+				}
+				return vm.doCallDynN(fn, argc)
+			}
 			return vm.callNative(callee)
 		}
 	}
@@ -1592,19 +1626,22 @@ func (vm *VM) doTailCallDyn(callee Value) error {
 			return vm.doTailCall(callee.Heap.WordID)
 		}
 		if callee.Heap.Kind == KindNative {
-			gen := vm.transferGen
+			if callee.Heap.Partial != nil {
+				fn, argc, err := vm.loadPartial(callee.Heap)
+				if err != nil {
+					return err
+				}
+				return vm.doTailCallDynN(fn, argc)
+			}
+			gen, depth := vm.transferGen, len(vm.callStack)
 			if err := vm.callNative(callee); err != nil {
 				return err
 			}
-			if vm.transferGen != gen {
+			if vm.transferredOut(gen, depth) {
 				return nil
 			}
 			// A tail call to a native completes immediately; return to caller.
-			if len(vm.callStack) == 0 {
-				vm.halted = true
-				return nil
-			}
-			vm.doReturn()
+			vm.finishTailCall()
 			return nil
 		}
 	}
@@ -1635,7 +1672,7 @@ func (vm *VM) runCallback(start func() error) (Value, error) {
 		if err != nil && err != errTransfer {
 			return err
 		}
-		if vm.transferGen != gen && vm.transferDepth <= depth {
+		if vm.transferredOut(gen, depth) {
 			return errTransfer
 		}
 		if err == errTransfer {
@@ -1675,12 +1712,11 @@ func (vm *VM) landTransfer() {
 // dispatchMethodSync calls an interface method synchronously.
 func (vm *VM) dispatchMethodSync(methodName string, args []Value) (Value, error) {
 	typeTag := vm.runtimeTypeTag(args[0])
-	methodImpls, ok := vm.dispatchTbl[methodName]
+	wordID, ok := vm.dispatchTbl[methodName][typeTag]
 	if !ok {
-		return ValUnit(), vm.trap("E212", fmt.Sprintf("no impls registered for method '%s'", methodName))
-	}
-	wordID, ok := methodImpls[typeTag]
-	if !ok {
+		if result, ok, err := vm.defaultMethod(methodName, args); ok {
+			return result, err
+		}
 		return ValUnit(), vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", ast.SourceName(methodName), ast.SourceName(typeTag)))
 	}
 	for _, arg := range args {
@@ -1737,6 +1773,7 @@ func (vm *VM) doEffectPerform(effectID int, args []Value) bool {
 	})
 
 	handlerWord := vm.wordMap[handler.WordID]
+	continuation.Heap.Cont.HandlerLocals = copyLocals(vm.currentFrame().Locals)
 	vm.currentWord = handlerWord
 	vm.ip = handler.HandlerOffset
 	vm.currentFrame().Locals = copyLocals(handler.Locals)
@@ -1780,8 +1817,8 @@ func (vm *VM) raiseOrTrap(code, message string) error {
 
 func (vm *VM) dispatchBuiltin(wordID int) error {
 	err := vm.callBuiltin(wordID)
-	if err == nil {
-		err = vm.takeIterErr()
+	if iterErr := vm.takeIterErr(); err == nil {
+		err = iterErr
 	}
 	return err
 }
@@ -2898,6 +2935,21 @@ func (vm *VM) builtinAtomically() error {
 	return nil
 }
 
+// markStacks returns a function that abandons everything called since: a
+// builtin that recovers from a callback's error must drop the frames and
+// handlers the callback left behind.
+func (vm *VM) markStacks() func() {
+	data, calls, handlers, groups := len(vm.dataStack), len(vm.callStack), len(vm.handlerStack), len(vm.activeGroups)
+	word, ip := vm.currentWord, vm.ip
+	return func() {
+		vm.dataStack = vm.dataStack[:data]
+		vm.callStack = vm.callStack[:calls]
+		vm.handlerStack = vm.handlerStack[:handlers]
+		vm.activeGroups = vm.activeGroups[:groups]
+		vm.currentWord, vm.ip = word, ip
+	}
+}
+
 func (vm *VM) builtinOrElse() error {
 	altFn, _ := vm.pop()
 	bodyFn, _ := vm.pop()
@@ -2905,17 +2957,20 @@ func (vm *VM) builtinOrElse() error {
 	prevLog := vm.txnWriteLog
 	vm.inTxn = true
 	vm.txnWriteLog = nil
+	undo := vm.markStacks()
 	result, err := vm.callBuiltinFn(bodyFn, nil)
 	if err != nil {
 		// First branch failed — restore TVars and try alternative, unless a
 		// handler outside or-else has already taken over.
 		restoreTVars(vm.txnWriteLog)
 		vm.txnWriteLog = nil
-		if err == errTransfer {
+		var exit *ExitError
+		if err == errTransfer || errors.As(err, &exit) {
 			vm.inTxn = prevInTxn
 			vm.txnWriteLog = prevLog
 			return err
 		}
+		undo()
 		result, err = vm.callBuiltinFn(altFn, nil)
 		if err != nil {
 			restoreTVars(vm.txnWriteLog)
@@ -2942,12 +2997,11 @@ func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
 	}
 	// Native next function (lazy iterators)
 	if iter.NativeNext != nil {
-		v := iter.NativeNext()
+		v := iter.NativeNext(vm)
+		if vm.iterErr != nil {
+			v = nil // a partial result, such as a short chunk
+		}
 		if v == nil {
-			if iter.Owner != vm && iter.Owner != nil {
-				// Created in another task: its callbacks run there.
-				vm.iterErr = iter.Owner.takeIterErr()
-			}
 			iter.Done = true
 			iter.ReleaseResources()
 		}
@@ -3024,7 +3078,7 @@ func (vm *VM) builtinIterRange() error {
 	root.mu.Lock()
 	iter := &IteratorState{
 		ID: root.nextIterID, GeneratorFn: ValUnit(), CleanupFn: ValUnit(),
-		NativeNext: func() *Value {
+		NativeNext: func(vm *VM) *Value {
 			// Inclusive of end, matching the list builtin range(a, b).
 			if current > end {
 				return nil

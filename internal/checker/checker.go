@@ -37,9 +37,16 @@ type checkerState struct {
 	effectRowSubst  map[int]*effectRowSubstEntry
 	namedRowVars    map[string]int
 	namedEffectVars map[string]int
-	typeSubst       map[int]Type
-	knownTypes      map[string]bool
-	fnTypeParamVs   map[string]map[string]Type
+	// rigidEffects are the row variables of the signature being checked: they
+	// stand for effects only the caller knows, so nothing may bind them.
+	rigidEffects map[int]string
+	// slackEffects are variables left at the end of a solved row only so that
+	// a second callback can widen it. They stand for no effect.
+	slackEffects  map[int]bool
+	effectAliases map[string]*effectAliasEntry
+	typeSubst     map[int]Type
+	knownTypes    map[string]bool
+	fnTypeParamVs map[string]map[string]Type
 
 	// Registries
 	implRegistry map[string][]implEntry
@@ -69,24 +76,23 @@ type checkerState struct {
 
 // effectScope accumulates the effects performed by one function or lambda
 // body during inference. `named` holds concrete effect labels (io, exn,
-// async, or user effect names); `tail` carries an unresolved open row
-// variable if a called function's effect row is still polymorphic (-1 if
-// none).
+// async, or user effect names); `tails` holds the unsolved row variables of
+// polymorphic functions it called.
 type effectScope struct {
 	named map[string]bool
-	tail  int
+	tails map[int]bool
 }
 
 // pushEffectScope begins accumulating effects for a new body.
 func (s *checkerState) pushEffectScope() {
-	s.effectScopes = append(s.effectScopes, &effectScope{named: make(map[string]bool), tail: -1})
+	s.effectScopes = append(s.effectScopes, &effectScope{named: make(map[string]bool), tails: make(map[int]bool)})
 }
 
 // popEffectScope ends the current body's accumulation and returns it.
 func (s *checkerState) popEffectScope() *effectScope {
 	n := len(s.effectScopes)
 	if n == 0 {
-		return &effectScope{named: make(map[string]bool), tail: -1}
+		return &effectScope{named: make(map[string]bool), tails: make(map[int]bool)}
 	}
 	sc := s.effectScopes[n-1]
 	s.effectScopes = s.effectScopes[:n-1]
@@ -102,8 +108,8 @@ func (s *checkerState) addEffectName(name string) {
 }
 
 // effectScopeToRow renders an accumulated scope as an effect row: its
-// concrete effects (sorted for determinism) plus an open tail variable if
-// one was propagated from a polymorphic callee.
+// concrete effects (sorted for determinism) plus the row variables of the
+// polymorphic functions it called.
 func effectScopeToRow(sc *effectScope) []Effect {
 	names := make([]string, 0, len(sc.named))
 	for n := range sc.named {
@@ -114,35 +120,34 @@ func effectScopeToRow(sc *effectScope) []Effect {
 	for _, n := range names {
 		row = append(row, ENamed{Name: n})
 	}
-	if sc.tail >= 0 {
-		row = append(row, EVar{ID: sc.tail})
+	tails := make([]int, 0, len(sc.tails))
+	for id := range sc.tails {
+		tails = append(tails, id)
+	}
+	sort.Ints(tails)
+	for _, id := range tails {
+		row = append(row, EVar{ID: id})
 	}
 	return row
 }
 
-// addEffectRow records a resolved effect row (concrete effects plus an
-// optional open tail) in the current scope. No-op when not inside a
-// tracked body.
+// addEffectRow records a resolved effect row (concrete effects plus row
+// variables) in the current scope. No-op when not inside a tracked body.
 func (s *checkerState) addEffectRow(effects []Effect) {
 	n := len(s.effectScopes)
 	if n == 0 {
 		return
 	}
-	resolved, tail := s.applyEffectRowSubst(effects)
 	sc := s.effectScopes[n-1]
-	for _, e := range resolved {
-		if en, ok := e.(ENamed); ok {
-			sc.named[en.Name] = true
+	for _, e := range s.resolveEffectRow(effects) {
+		switch e := e.(type) {
+		case ENamed:
+			sc.named[e.Name] = true
+		case EVar:
+			if !s.slackEffects[e.ID] {
+				sc.tails[e.ID] = true
+			}
 		}
-	}
-	if tail >= 0 {
-		// A scope tracks one tail. A second open row (two callbacks called
-		// in one body) is linked to the first so neither is forgotten.
-		if _, cur := s.applyEffectRowSubst([]Effect{EVar{ID: sc.tail}}); sc.tail >= 0 && cur >= 0 && cur != tail {
-			s.effectRowSubst[tail] = &effectRowSubstEntry{tail: cur}
-			return
-		}
-		sc.tail = tail
 	}
 }
 
@@ -201,8 +206,7 @@ type rowSubstEntry struct {
 }
 
 type effectRowSubstEntry struct {
-	effects []Effect // concrete named effects
-	tail    int      // -1 if none
+	effects []Effect
 }
 
 type implEntry struct {
@@ -615,12 +619,13 @@ func (s *checkerState) unifyTypes(a, b Type) bool {
 		return false
 	case TFn:
 		if rb, ok := rb.(TFn); ok {
-			if !s.unifyTypes(ra.Param, rb.Param) || !s.unifyTypes(ra.Result, rb.Result) {
+			// Parameters run the other way: rb's callers supply them.
+			if !s.unifyTypes(rb.Param, ra.Param) || !s.unifyTypes(ra.Result, rb.Result) {
 				return false
 			}
 			// Unify effect rows if either side has effects
 			if len(ra.Effects) > 0 || len(rb.Effects) > 0 {
-				return s.unifyEffectRows(ra.Effects, rb.Effects, &[]TypeError{}, token.Loc{})
+				return s.unifyEffectRows(ra.Effects, rb.Effects)
 			}
 			return true
 		}
@@ -802,11 +807,7 @@ func (s *checkerState) applyRowSubst(t Type) Type {
 		}
 		return TRecord{Fields: resolvedFields, RowVar: -1}
 	case TFn:
-		resolvedEffects, tail := s.applyEffectRowSubst(t.Effects)
-		if tail >= 0 {
-			resolvedEffects = append(resolvedEffects, EVar{ID: tail})
-		}
-		return TFn{Param: s.applyRowSubst(t.Param), Result: s.applyRowSubst(t.Result), Effects: resolvedEffects}
+		return TFn{Param: s.applyRowSubst(t.Param), Result: s.applyRowSubst(t.Result), Effects: s.applyEffectRowSubst(t.Effects)}
 	case TList:
 		return TList{Element: s.applyRowSubst(t.Element)}
 	case TTuple:
@@ -872,7 +873,7 @@ func (s *checkerState) freshenRowVars(t Type, mapping map[int]int) Type {
 	case TFn:
 		var freshEffects []Effect
 		for _, e := range t.Effects {
-			if ev, ok := e.(EVar); ok {
+			if ev, ok := e.(EVar); ok && s.rigidEffects[ev.ID] == "" {
 				freshEffects = append(freshEffects, EVar{ID: freshenID(ev.ID)})
 			} else {
 				freshEffects = append(freshEffects, e)
@@ -915,6 +916,15 @@ func (s *checkerState) unifyRecords(
 				*errors = append(*errors, TypeError{
 					Code:     "E302",
 					Message:  fmt.Sprintf(`field type mismatch for "%s": expected %s, got %s`, name, showType(at), showType(bt)),
+					Location: loc,
+				})
+				return false
+			}
+			if !s.admitEffects(bt, at) {
+				want, got := s.showT2(at, bt)
+				*errors = append(*errors, TypeError{
+					Code:     "E302",
+					Message:  fmt.Sprintf(`field "%s" performs undeclared effects: expected %s, got %s`, name, want, got),
 					Location: loc,
 				})
 				return false
@@ -998,158 +1008,176 @@ func (s *checkerState) unifyRecords(
 
 // ── Effect row unification ──
 
-// splitEffectRow separates an effect list into concrete named effects and
-// an optional row variable tail (returns -1 if closed).
-func splitEffectRow(effects []Effect) (named []ENamed, rowVar int) {
-	rowVar = -1
-	for _, e := range effects {
-		switch e := e.(type) {
-		case ENamed:
-			named = append(named, e)
-		case EVar:
-			rowVar = e.ID
+// resolveEffectRow expands substituted row variables. The result holds each
+// concrete effect and each unsolved variable once.
+func (s *checkerState) resolveEffectRow(effects []Effect) []Effect {
+	var out []Effect
+	names := make(map[string]bool)
+	vars := make(map[int]bool)
+	var walk func([]Effect)
+	walk = func(row []Effect) {
+		for _, e := range row {
+			switch e := e.(type) {
+			case ENamed:
+				if !names[e.Name] {
+					names[e.Name] = true
+					out = append(out, e)
+				}
+			case EVar:
+				if e.ID < 0 || vars[e.ID] {
+					continue
+				}
+				vars[e.ID] = true
+				if sub, ok := s.effectRowSubst[e.ID]; ok {
+					walk(sub.effects)
+				} else {
+					out = append(out, e)
+				}
+			}
 		}
 	}
-	return
+	walk(effects)
+	return out
 }
 
-// applyEffectRowSubst resolves effect row variable substitutions, returning
-// the fully expanded list of effects.
-func (s *checkerState) applyEffectRowSubst(effects []Effect) ([]Effect, int) {
-	named, rowVar := splitEffectRow(effects)
-	var result []Effect
-	seen := make(map[string]bool)
-	for _, n := range named {
-		if !seen[n.Name] {
-			seen[n.Name] = true
-			result = append(result, n)
+// applyEffectRowSubst resolves a row for use in a type, leaving out slack.
+func (s *checkerState) applyEffectRowSubst(effects []Effect) []Effect {
+	var out []Effect
+	for _, e := range s.resolveEffectRow(effects) {
+		if v, ok := e.(EVar); ok && s.slackEffects[v.ID] {
+			continue
 		}
+		out = append(out, e)
 	}
-	tail := rowVar
-	for tail >= 0 {
-		sub, ok := s.effectRowSubst[tail]
-		if !ok {
-			break
-		}
-		for _, e := range sub.effects {
-			if n, ok := e.(ENamed); ok && !seen[n.Name] {
-				seen[n.Name] = true
-				result = append(result, n)
-			}
-		}
-		tail = sub.tail
-	}
-	return result, tail
+	return out
 }
 
-// unifyEffectRows unifies two effect rows. Supports row variables and
-// subtyping: a closed row with fewer effects unifies with an open row.
-func (s *checkerState) unifyEffectRows(
-	a, b []Effect, errors *[]TypeError, loc token.Loc,
-) bool {
-	aEffects, aTail := s.applyEffectRowSubst(a)
-	bEffects, bTail := s.applyEffectRowSubst(b)
-
-	aSet := make(map[string]bool, len(aEffects))
-	for _, e := range aEffects {
-		if n, ok := e.(ENamed); ok {
-			aSet[n.Name] = true
-		}
+// effectsMissing returns what row a has and row b lacks.
+func effectsMissing(a, b []Effect) (names, vars []Effect) {
+	has := make(map[Effect]bool, len(b))
+	for _, e := range b {
+		has[e] = true
 	}
-	bSet := make(map[string]bool, len(bEffects))
-	for _, e := range bEffects {
-		if n, ok := e.(ENamed); ok {
-			bSet[n.Name] = true
+	for _, e := range a {
+		if has[e] {
+			continue
 		}
-	}
-
-	// Effects only in b but not in a
-	var onlyInB []Effect
-	for name := range bSet {
-		if !aSet[name] {
-			onlyInB = append(onlyInB, ENamed{Name: name})
-		}
-	}
-	// Effects only in a but not in b
-	var onlyInA []Effect
-	for name := range aSet {
-		if !bSet[name] {
-			onlyInA = append(onlyInA, ENamed{Name: name})
-		}
-	}
-
-	// If b has effects not in a, a needs a row var to absorb them
-	if len(onlyInB) > 0 {
-		if aTail >= 0 {
-			newTail := -1
-			if bTail >= 0 {
-				newTail = bTail
-			}
-			s.effectRowSubst[aTail] = &effectRowSubstEntry{effects: onlyInB, tail: newTail}
+		if _, ok := e.(EVar); ok {
+			vars = append(vars, e)
 		} else {
-			// Closed row a doesn't contain all effects in b — subtyping:
-			// a ⊆ b is OK (fewer effects is fine), b ⊆ a is not.
-			// This is handled below in the subtyping direction check.
+			names = append(names, e)
 		}
 	}
+	return names, vars
+}
 
-	// If a has effects not in b, b needs a row var to absorb them
-	if len(onlyInA) > 0 {
-		if bTail >= 0 {
-			newTail := -1
-			if aTail >= 0 {
-				newTail = aTail
-			}
-			s.effectRowSubst[bTail] = &effectRowSubstEntry{effects: onlyInA, tail: newTail}
-		} else {
-			// b is closed and a performs effects b does not allow. An open
-			// tail on a cannot excuse them: it only ever adds effects.
+// bindableEffect returns the last variable of row that may be solved, or -1.
+func (s *checkerState) bindableEffect(row []Effect) int {
+	id := -1
+	for _, e := range row {
+		if v, ok := e.(EVar); ok && s.rigidEffects[v.ID] == "" {
+			id = v.ID
+		}
+	}
+	return id
+}
+
+func (s *checkerState) bindEffect(id int, names, vars []Effect) {
+	effects := append([]Effect{}, names...)
+	for _, v := range vars {
+		if v.(EVar).ID != id {
+			effects = append(effects, v)
+		}
+	}
+	slack := FreshVar()
+	s.slackEffects[slack] = true
+	s.effectRowSubst[id] = &effectRowSubstEntry{effects: append(effects, EVar{ID: slack})}
+}
+
+// unifyEffectRows makes a function performing row got acceptable where row
+// want is allowed: want's variables absorb what got has over it, and got's
+// variables learn what want allows. It fails when want is closed and got
+// performs something it does not name.
+func (s *checkerState) unifyEffectRows(got, want []Effect) bool {
+	a, b := s.resolveEffectRow(got), s.resolveEffectRow(want)
+	names, vars := effectsMissing(a, b)
+	if id := s.bindableEffect(b); id >= 0 {
+		if len(names) > 0 || len(vars) > 0 {
+			s.bindEffect(id, names, vars)
+		}
+	} else if _, open := effectsMissing(b, nil); len(open) == 0 {
+		if len(names) > 0 {
 			return false
 		}
-	}
-
-	// Both empty extras: link row vars if both open
-	if len(onlyInA) == 0 && len(onlyInB) == 0 {
-		if aTail >= 0 && bTail >= 0 && aTail != bTail {
-			s.effectRowSubst[aTail] = &effectRowSubstEntry{tail: bTail}
+		for _, v := range vars {
+			if s.rigidEffects[v.(EVar).ID] != "" {
+				return false // a callback whose effects only the caller knows
+			}
 		}
 	}
 
+	// Slack in got is only room to grow: learning want's effects there would
+	// charge later callers for effects got never performs.
+	a, b = s.applyEffectRowSubst(got), s.applyEffectRowSubst(want)
+	names, vars = effectsMissing(b, a)
+	if id := s.bindableEffect(a); id >= 0 && len(names) > 0 {
+		s.bindEffect(id, names, vars)
+	}
+	return true
+}
+
+// admitEffects checks the effects of every function inside got against want,
+// for places that compare types without unifying them. The types themselves
+// are assumed to match already.
+func (s *checkerState) admitEffects(got, want Type) bool {
+	got = s.applyTypeSubst(s.applyRowSubst(got))
+	want = s.applyTypeSubst(want)
+	switch w := want.(type) {
+	case TFn:
+		g, ok := got.(TFn)
+		return !ok || s.admitEffects(w.Param, g.Param) && s.admitEffects(g.Result, w.Result) && s.unifyEffectRows(g.Effects, w.Effects)
+	case TList:
+		if g, ok := got.(TList); ok {
+			return s.admitEffects(g.Element, w.Element)
+		}
+	case TTuple:
+		if g, ok := got.(TTuple); ok && len(g.Elements) == len(w.Elements) {
+			for i := range w.Elements {
+				if !s.admitEffects(g.Elements[i], w.Elements[i]) {
+					return false
+				}
+			}
+		}
+	case TRecord:
+		if g, ok := got.(TRecord); ok {
+			for _, wf := range w.Fields {
+				for _, gf := range g.Fields {
+					if gf.Name == wf.Name && !s.admitEffects(gf.Type, wf.Type) {
+						return false
+					}
+				}
+			}
+		}
+	case TGeneric:
+		if g, ok := got.(TGeneric); ok && g.Name == w.Name && len(g.Args) == len(w.Args) {
+			for i := range w.Args {
+				if !s.admitEffects(g.Args[i], w.Args[i]) {
+					return false
+				}
+			}
+		}
+	}
 	return true
 }
 
 // effectRowIsSubset checks if 'sub' effect row is a subset of 'sup' — i.e.
 // every concrete effect in sub appears in sup. Used for subtyping at call sites.
 func (s *checkerState) effectRowIsSubset(sub, sup []Effect) bool {
-	_, subTail := s.applyEffectRowSubst(sub)
-	supEffects, _ := s.applyEffectRowSubst(sup)
-
-	supSet := make(map[string]bool, len(supEffects))
-	for _, e := range supEffects {
-		if n, ok := e.(ENamed); ok {
-			supSet[n.Name] = true
-		}
-	}
-
-	subEffects, _ := s.applyEffectRowSubst(sub)
-	for _, e := range subEffects {
-		if n, ok := e.(ENamed); ok {
-			if !supSet[n.Name] {
-				return false
-			}
-		}
-	}
-
-	// If sub has a row variable, it could contain anything — not a guaranteed subset
-	// unless the sup also has a row variable
-	if subTail >= 0 {
-		_, supTail := s.applyEffectRowSubst(sup)
-		if supTail < 0 {
-			return false
-		}
-	}
-
-	return true
+	subRow, supRow := s.resolveEffectRow(sub), s.resolveEffectRow(sup)
+	names, _ := effectsMissing(subRow, supRow)
+	_, subVars := effectsMissing(subRow, nil)
+	_, supVars := effectsMissing(supRow, nil)
+	return len(names) == 0 && (len(subVars) == 0 || len(supVars) > 0)
 }
 
 // ── Type environment ──
@@ -1413,23 +1441,10 @@ func resolveType(te ast.TypeExpr, s *checkerState) Type {
 		}
 		return TTuple{Elements: elems}
 	case ast.TypeFn:
-		var effects []Effect
-		for _, e := range t.Effects {
-			if s.isEffectRowVar(e.Name) {
-				id, ok := s.namedEffectVars[e.Name]
-				if !ok {
-					id = FreshVar()
-					s.namedEffectVars[e.Name] = id
-				}
-				effects = append(effects, EVar{ID: id})
-			} else {
-				effects = append(effects, ENamed{Name: e.Name})
-			}
-		}
 		return TFn{
 			Param:   resolveType(t.Param, s),
 			Result:  resolveType(t.Result, s),
-			Effects: effects,
+			Effects: s.declaredEffectRow(t.Effects, t.Subtracted, s.effectAliases),
 		}
 	case ast.TypeGeneric:
 		args := make([]Type, len(t.Args))
@@ -1540,23 +1555,10 @@ func resolveTypeWithVars(te ast.TypeExpr, varMapping map[string]Type, s *checker
 		}
 		return TTuple{Elements: elems}
 	case ast.TypeFn:
-		var effects []Effect
-		for _, e := range t.Effects {
-			if s.isEffectRowVar(e.Name) {
-				id, ok := s.namedEffectVars[e.Name]
-				if !ok {
-					id = FreshVar()
-					s.namedEffectVars[e.Name] = id
-				}
-				effects = append(effects, EVar{ID: id})
-			} else {
-				effects = append(effects, ENamed{Name: e.Name})
-			}
-		}
 		return TFn{
 			Param:   resolveTypeWithVars(t.Param, varMapping, s),
 			Result:  resolveTypeWithVars(t.Result, varMapping, s),
-			Effects: effects,
+			Effects: s.declaredEffectRow(t.Effects, t.Subtracted, s.effectAliases),
 		}
 	case ast.TypeGeneric:
 		if mapped, ok := varMapping[t.Name]; ok && len(t.Args) == 0 {
@@ -1618,12 +1620,7 @@ func showTypeWith(t Type, varNames map[int]string) string {
 					if varNames == nil {
 						names[i] = fmt.Sprintf("e%d", e.ID)
 					} else {
-						name, ok := varNames[e.ID]
-						if !ok {
-							name = string(rune('a' + len(varNames)%26))
-							varNames[e.ID] = name
-						}
-						names[i] = name
+						names[i] = nameVar(varNames, e.ID, "e", "e2", "e3", "e4", "e5", "e6")
 					}
 				default:
 					names[i] = "?"
@@ -1669,12 +1666,7 @@ func showTypeWith(t Type, varNames map[int]string) string {
 		if varNames == nil {
 			return fmt.Sprintf("t%d", t.ID)
 		}
-		name, ok := varNames[t.ID]
-		if !ok {
-			name = string(rune('a' + len(varNames)%26))
-			varNames[t.ID] = name
-		}
-		return name
+		return nameVar(varNames, t.ID, typeVarNames...)
 	case TGeneric:
 		if len(t.Args) > 0 {
 			argStrs := make([]string, len(t.Args))
@@ -1683,9 +1675,35 @@ func showTypeWith(t Type, varNames map[int]string) string {
 			}
 			return fmt.Sprintf("%s<%s>", t.Name, strings.Join(argStrs, ", "))
 		}
+		if t.Name == "?" {
+			return "Any"
+		}
 		return t.Name
 	}
 	return "?"
+}
+
+// Type variables are shown as single letters; e is kept for effects.
+var typeVarNames = strings.Split("abcdfghijklmnopqrstuvwxyz", "")
+
+// nameVar returns the name given to a variable, picking the first unused one
+// of choices on first sight.
+func nameVar(names map[int]string, id int, choices ...string) string {
+	if name, ok := names[id]; ok {
+		return name
+	}
+	used := make(map[string]bool, len(names))
+	for _, n := range names {
+		used[n] = true
+	}
+	for _, c := range choices {
+		if !used[c] {
+			names[id] = c
+			return c
+		}
+	}
+	names[id] = fmt.Sprintf("%s%d", choices[0], id)
+	return names[id]
 }
 
 // showT2 renders a pair of types for a mismatch message: the current
@@ -2523,7 +2541,11 @@ func (s *checkerState) inferExpr(
 			if aff.isAffineVar(e.Name) {
 				aff.consume(e.Name, e.Loc, errors)
 			}
-			return s.instantiateScheme(scheme)
+			t := s.instantiateScheme(scheme)
+			if env.isLocal(e.Name) {
+				return t
+			}
+			return s.freshenRowVars(t, nil)
 		}
 		t, ok := env.get(e.Name)
 		if !ok {
@@ -2533,7 +2555,10 @@ func (s *checkerState) inferExpr(
 		if aff.isAffineVar(e.Name) {
 			aff.consume(e.Name, e.Loc, errors)
 		}
-		return t
+		if env.isLocal(e.Name) {
+			return t
+		}
+		return s.freshenRowVars(t, nil)
 
 	case ast.ExprLet:
 		valType := s.inferExpr(e.Value, env, errors, registry, aff)
@@ -2616,6 +2641,9 @@ func (s *checkerState) inferExpr(
 		if s.dynamicBranches[e.Loc] {
 			return TAny
 		}
+		if discardedLoop(e.Then, thenType, e.Else, elseType) {
+			return TAny
+		}
 		if !typeEqual(thenType, elseType) && !numCompatible(thenType, elseType) {
 			*errors = append(*errors, TypeError{
 				Code: "E302",
@@ -2690,6 +2718,18 @@ func (s *checkerState) inferExpr(
 	case ast.ExprApply:
 		rawFnType := s.inferExpr(e.Fn, env, errors, registry, aff)
 		fnType := s.freshenRowVars(rawFnType, nil)
+		switch t := s.applyTypeSubst(fnType).(type) {
+		case TPrimitive, TList, TTuple, TRecord:
+			for _, arg := range e.Args {
+				s.inferExpr(arg, env, errors, registry, aff)
+			}
+			*errors = append(*errors, TypeError{
+				Code:     "E303",
+				Message:  fmt.Sprintf("cannot call a value of type %s", showType(t)),
+				Location: e.Loc,
+			})
+			return TAny
+		}
 		if fn, ok := fnType.(TFn); ok {
 			// 0-arg call on Unit -> T: the single arrow is consumed, so its
 			// effects fire.
@@ -2881,6 +2921,9 @@ func (s *checkerState) inferExpr(
 						}
 					}
 				}
+				if _, partial := resolved.(TFn); partial {
+					return resolved
+				}
 				if refined := refineCompositeReturn(builtin, argTypes); refined != nil {
 					return refined
 				}
@@ -2900,6 +2943,8 @@ func (s *checkerState) inferExpr(
 		preBranch := aff.snapshot()
 		preMatchBindings := aff.affineBindingNames()
 		preRef := s.saveRefinementState()
+		var resultArm ast.Expr // the arm resultType came from
+		loopDiscarded := false
 		var branchConsumed []map[string]bool
 		subjectPredStr, _ := exprToPredString(e.Subject)
 		preMatchAffineBindings := aff.snapshotBindings()
@@ -2937,7 +2982,9 @@ func (s *checkerState) inferExpr(
 			branchConsumed = append(branchConsumed, scopedConsumed)
 			armTypes = append(armTypes, armType)
 			if resultType == nil {
-				resultType = armType
+				resultType, resultArm = armType, arm.Body
+			} else if discardedLoop(resultArm, resultType, arm.Body, armType) {
+				resultType, loopDiscarded = TUnit, true
 			} else if s.dynamicBranches[e.Loc] {
 				resultType = TAny
 			} else if !typeEqual(resultType, armType) && !numCompatible(resultType, armType) {
@@ -2958,6 +3005,9 @@ func (s *checkerState) inferExpr(
 		}
 		checkMatchExhaustiveness(e, s.applyTypeSubst(subjectType), registry, errors)
 		if resultType == nil {
+			return TAny
+		}
+		if loopDiscarded {
 			return TAny
 		}
 		return s.mergeFnEffects(resultType, armTypes...)
@@ -3013,8 +3063,8 @@ func (s *checkerState) inferExpr(
 				s.addEffectName(name)
 			}
 		}
-		if inner.tail >= 0 {
-			s.addEffectRow([]Effect{EVar{ID: inner.tail}})
+		for id := range inner.tails {
+			s.addEffectRow([]Effect{EVar{ID: id}})
 		}
 		resultType := TAny
 		for _, arm := range e.Arms {
@@ -3150,14 +3200,16 @@ func (s *checkerState) inferExpr(
 		return TRecord{Fields: fields, RowVar: -1}
 
 	case ast.ExprFieldAccess:
-		// Dotted builtin check; a local named like a module is a value.
-		if v, ok := e.Object.(ast.ExprVar); ok && !env.isLocal(v.Name) {
+		// A dotted name bound as a whole (a library function, a qualified
+		// import) means that, even where a local has the module's name.
+		if v, ok := e.Object.(ast.ExprVar); ok {
 			dottedName := v.Name + "." + e.Field
-			if scheme, ok := env.getScheme(dottedName); ok && len(scheme.TypeVars) > 0 {
-				return s.instantiateScheme(scheme)
-			}
 			if bt, ok := env.get(dottedName); ok {
-				return bt
+				s.checkHiddenField(v, e, env, errors)
+				if scheme, ok := env.getScheme(dottedName); ok && len(scheme.TypeVars) > 0 {
+					bt = s.instantiateScheme(scheme)
+				}
+				return s.freshenRowVars(bt, nil)
 			}
 		}
 		if v, ok := e.Object.(ast.ExprVar); ok {
@@ -3190,6 +3242,7 @@ func (s *checkerState) inferExpr(
 			})
 			return TAny
 		}
+		s.checkHasFields(e, s.applyTypeSubst(objType), registry, errors)
 		return TAny
 
 	case ast.ExprRecordUpdate:
@@ -3243,6 +3296,13 @@ func (s *checkerState) inferExpr(
 				*errors = append(*errors, TypeError{
 					Code:     "E304",
 					Message:  fmt.Sprintf("pipeline argument: expected %s, got %s", want, got),
+					Location: e.Loc,
+				})
+			} else if !s.admitEffects(leftType, fn.Param) {
+				want, got := s.showT2(fn.Param, leftType)
+				*errors = append(*errors, TypeError{
+					Code:     "E304",
+					Message:  fmt.Sprintf("pipeline argument performs undeclared effects: expected %s, got %s", want, got),
 					Location: e.Loc,
 				})
 			}
@@ -3971,9 +4031,10 @@ func registerBuiltins(env *typeEnv) {
 	// Collections (std.col)
 	registerPolyBuiltin(env, "col.rev", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
 	registerPolyBuiltin(env, "col.sort", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
-	registerPolyBuiltin(env, "col.sortby", 1, func(v []Type) Type {
+	// The comparator returns a number or an Ordering: see checkBuiltinOperands.
+	registerPolyBuiltin(env, "col.sortby", 2, func(v []Type) Type {
 		e := EVar{ID: FreshVar()}
-		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], NewTFn(v[0], TInt, e)), TList{Element: v[0]}, e))
+		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], NewTFn(v[0], v[1], e)), TList{Element: v[0]}, e))
 	})
 	registerPolyBuiltin(env, "col.uniq", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
 	registerPolyBuiltin(env, "col.zip", 2, func(v []Type) Type {
@@ -4190,6 +4251,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		effectRowSubst:            make(map[int]*effectRowSubstEntry),
 		namedRowVars:              make(map[string]int),
 		namedEffectVars:           make(map[string]int),
+		slackEffects:              make(map[int]bool),
 		typeSubst:                 make(map[int]Type),
 		knownTypes:                make(map[string]bool),
 		fnTypeParamVs:             make(map[string]map[string]Type),
@@ -4210,6 +4272,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	// of user effect ops below is visible here too.
 	s.opMap = opMap
 	effectAliases := make(map[string]*effectAliasEntry)
+	s.effectAliases = effectAliases
 	interfaces := make(map[string]*interfaceEntry)
 	affineTypes := make(map[string]bool)
 	cloneableTypes := make(map[string]bool)
@@ -4589,6 +4652,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			}
 		case ast.TopDefinition:
 			s.namedRowVars = make(map[string]int)
+			s.namedEffectVars = make(map[string]int)
 			// Collect type params
 			sigTypeParams := make(map[string]bool)
 			for _, p := range d.Sig.Params {
@@ -4707,6 +4771,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 
 		s.varRefinements = make(map[string]string)
 		s.pathConditions = nil
+		s.namedEffectVars = make(map[string]int)
 
 		bodyVarMapping := s.fnTypeParamVs[def.Name]
 		bodyResolve := func(te ast.TypeExpr) Type {
@@ -4726,6 +4791,11 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			if tr, ok := p.Type.(ast.TypeRefined); ok {
 				s.varRefinements[p.Name] = tr.Predicate
 			}
+		}
+
+		s.rigidEffects = make(map[int]string, len(s.namedEffectVars))
+		for name, id := range s.namedEffectVars {
+			s.rigidEffects[id] = name
 		}
 
 		s.dynamicBranches = nil
@@ -4794,6 +4864,13 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 					}(),
 					Location: def.Loc,
 				})
+			} else if !s.admitEffects(bodyType, expectedRet) {
+				got, want := s.showT2(bodyType, expectedRet)
+				errors = append(errors, TypeError{
+					Code:     "E307",
+					Message:  fmt.Sprintf("function '%s' returns a function with undeclared effects: got %s, expected %s", def.Name, got, want),
+					Location: def.Loc,
+				})
 			}
 		}
 	afterReturnCheck:
@@ -4808,12 +4885,13 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		expandedSubtracted := expandEffects(def.Sig.Subtracted, effectAliases, &errors, def.Loc)
 		resolvedEffects := resolveEffectSubtraction(expandedEffects, expandedSubtracted, &errors, def.Loc)
 
-		// Check if the declared effect row has a row variable (open tail).
-		// If so, body effects are unrestricted — the row var absorbs extras.
-		hasEffectRowVar := false
+		// A declared row variable stands for the effects of the parameters
+		// that name it. One no parameter names says nothing about where the
+		// effects come from, so it leaves the body unrestricted.
+		openRow := false
 		for _, r := range resolvedEffects {
-			if s.isEffectRowVar(r.Name) {
-				hasEffectRowVar = true
+			if s.isEffectRowVar(r.Name) && s.rigidEffects[s.namedEffectVars[r.Name]] != r.Name {
+				openRow = true
 				break
 			}
 		}
@@ -4824,8 +4902,8 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		//
 		// Subsumption: declaring more effects than the body performs is fine
 		// (`<> ⊆ <io>`); only performing an effect the signature omits is an
-		// error. An open row-var tail in the declared row absorbs any extras.
-		if !hasEffectRowVar && !captureThisDef {
+		// error.
+		if !openRow && !captureThisDef {
 			declaredEffects := make(map[string]bool, len(resolvedEffects))
 			for _, r := range resolvedEffects {
 				declaredEffects[r.Name] = true
@@ -4835,6 +4913,20 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 				if !declaredEffects[eff] {
 					undeclared = append(undeclared, eff)
 				}
+			}
+			var fromCallbacks []string
+			for id := range bodyScope.tails {
+				if name := s.rigidEffects[id]; name != "" && !declaredEffects[name] {
+					fromCallbacks = append(fromCallbacks, name)
+				}
+			}
+			sort.Strings(fromCallbacks)
+			for _, name := range fromCallbacks {
+				errors = append(errors, TypeError{
+					Code:     "E401",
+					Message:  fmt.Sprintf("function '%s' runs a callback with effects '%s' not declared in its signature — add <%s> to its effect row", def.Name, name, name),
+					Location: def.Loc,
+				})
 			}
 			sort.Strings(undeclared)
 			for _, eff := range undeclared {
