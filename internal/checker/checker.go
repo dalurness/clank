@@ -4745,7 +4745,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			capture.bodyType = bodyType
 			capture.effects = make(map[string]bool, len(bodyScope.named))
 			for name := range bodyScope.named {
-				capture.effects[name] = true
+				capture.effects[ast.SourceName(name)] = true
 			}
 		}
 
@@ -4851,18 +4851,18 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	// all substitutions are final.
 	if capture != nil && capture.found {
 		resolved := s.applyTypeSubst(s.applyRowSubst(capture.bodyType))
-		capture.typeStr = showTypeWith(resolved, make(map[int]string))
+		capture.typeStr = linkedPrefix.ReplaceAllString(showTypeWith(resolved, make(map[int]string)), "")
 	}
 
 	for i := range errors {
-		errors[i].Message = linkedNamePattern.ReplaceAllString(errors[i].Message, "'$1'")
+		errors[i].Message = linkedPrefix.ReplaceAllString(errors[i].Message, "")
 	}
 	return errors
 }
 
-// linkedNamePattern matches a quoted name that linking gave an origin (see
+// linkedPrefix matches the origin that linking gave a name (see
 // ast.SourceName); messages show the name as written.
-var linkedNamePattern = regexp.MustCompile(`'[^'\n]*::([^'\n:]+)'`)
+var linkedPrefix = regexp.MustCompile("[^\\s'\"`<>()\\[\\]{},|&]*::")
 
 // duplicateDefinitions reports names a file defines more than once. The
 // later definition would silently replace the earlier one. Identical types

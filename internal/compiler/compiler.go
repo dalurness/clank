@@ -1758,9 +1758,9 @@ func (c *Compiler) compileDerivedShow(v ast.Variant) {
 	e.emitLocalSet(selfSlot)
 
 	if len(v.Fields) == 0 {
-		e.emitStr(c.internString(v.Name))
+		e.emitStr(c.internString(ast.SourceName(v.Name)))
 	} else {
-		e.emitStr(c.internString(v.Name+"("))
+		e.emitStr(c.internString(ast.SourceName(v.Name)+"("))
 		for i := 0; i < len(v.Fields); i++ {
 			if i > 0 {
 				e.emitStr(c.internString(", "))

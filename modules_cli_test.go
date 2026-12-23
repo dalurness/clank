@@ -103,23 +103,167 @@ func TestModuleErrorsShowSourceNames(t *testing.T) {
 	}
 }
 
-func TestModulesCannotDefineTheSameTypeDifferently(t *testing.T) {
-	files := map[string]string{
-		"a.clk":    "type Shape = Dot | Line(Int)\npub f : () -> <> Str = show(Line(1))\n",
-		"b.clk":    "type Shape = Line(Int) | Dot | Box\npub g : () -> <> Str = show(Dot)\n",
-		"main.clk": "use a (f)\nuse b (g)\nmain : () -> <io> () = print(f() ++ g())\n",
+// runOK checks and runs a project's main.clk.
+func runOK(t *testing.T, files map[string]string, want string) {
+	t.Helper()
+	entry := filepath.Join(writeProject(t, files), "main.clk")
+	if out, errOut, code := runClank(t, "check", entry); code != 0 {
+		t.Fatalf("check: %s%s", out, errOut)
 	}
-	dir := writeProject(t, files)
-	_, errOut, code := runClank(t, "run", filepath.Join(dir, "main.clk"))
-	if code == 0 || !strings.Contains(errOut, "'Shape' is defined by both module 'a.clk' and module 'b.clk'") {
+	if out, errOut, _ := runClank(t, "run", entry); strings.TrimSpace(out) != want {
+		t.Errorf("got:\n%s%s\nwant:\n%s", out, errOut, want)
+	}
+}
+
+// checkFails expects check to refuse main.clk with every part, and never to
+// mention a linked name.
+func checkFails(t *testing.T, files map[string]string, parts ...string) {
+	t.Helper()
+	_, errOut, code := runClank(t, "check", filepath.Join(writeProject(t, files), "main.clk"))
+	if code == 0 || strings.Contains(errOut, "::") {
 		t.Errorf("exit %d: %s", code, errOut)
 	}
-
-	files["b.clk"] = strings.Replace(files["b.clk"], "Line(Int) | Dot | Box", "Dot | Line(Int)", 1)
-	dir = writeProject(t, files)
-	if out, errOut, _ := runClank(t, "run", filepath.Join(dir, "main.clk")); out != "Line(1)Dot\n" {
-		t.Errorf("identical types: %s%s", out, errOut)
+	for _, part := range parts {
+		if !strings.Contains(errOut, part) {
+			t.Errorf("should mention %q: %s", part, errOut)
+		}
 	}
+}
+
+// A name means the builtin wherever the file itself doesn't say otherwise.
+func TestBuiltinsMeanTheSameInEveryFile(t *testing.T) {
+	runOK(t, map[string]string{
+		"lib.clk": `
+effect store { head : Int -> Int }
+trim : (s: Str) -> <> Str = "LIB:" ++ s
+pub get : (x: Int) -> <> Int = x
+pub len : (xs: [Int]) -> <> Int = 999
+pub clean : (s: Str) -> <> Str = trim(s)
+`,
+		"other.clk": `
+pub neat : (s: Str) -> <> Str = trim(s)
+pub size : (xs: [Int]) -> <> Int = len(xs)
+pub first : (xs: [[Int]]) -> <> [Int] = map(xs, head)
+pub add-all : (xs: [Int]) -> <> Int = fold(xs, 0, fn(a, x) => a + x)
+`,
+		"main.clk": `
+use lib
+use other (neat, size, first, add-all)
+rev : (xs: [Int]) -> <> [Int] = xs
+fold : (a: Int) -> <> Int = a
+len : (xs: [Int]) -> <> Int = 500
+main : () -> <io> () = {
+  print(trim("  x ") ++ "|" ++ neat(" y ") ++ "|" ++ lib.clean("z"))
+  print(show([get([7], 0), lib.get(8), lib.len([1]), len([1]), size([1, 2]), fold(3), add-all([1, 2])]))
+  print(show(first([[1], [2]])) ++ show(rev([1, 2])) ++ show(map([[1, 2]], len)))
+}
+`,
+	}, "x|y|LIB:z\n[7, 8, 999, 500, 2, 3, 3]\n[1, 2][1, 2][500]")
+}
+
+// Files may each have their own type, effect or interface of one name.
+func TestModulesKeepTheirOwnTypes(t *testing.T) {
+	files := map[string]string{
+		"a.clk": `
+pub type State = On | Off deriving (Show, Eq, Ord)
+type Card = Card(Int) deriving (Show)
+type A = Aa deriving (Show)
+interface Area { area : (Self) -> <> Int }
+impl Area for Card { area = fn(p) => match p { Card(n) => n } }
+pub effect store { get : Int -> Int }
+pub flip : (s: State) -> <> State = match s { On => Off, Off => On }
+pub priv : () -> <> Str = "${Card(3)} ${area(Card(4))} ${Aa}"
+pub fetch : (n: Int) -> <store> Int = {
+  let r = perform get(n)
+  r + len([1, 2])
+}
+`,
+		"b.clk": `
+type State = On | Off | Unk deriving (Show)
+type Card = Card(Str)
+interface Area { area : (Self) -> <> Str }
+impl Area for Card { area = fn(p) => match p { Card(n) => n } }
+pub bee : () -> <> Str = "${[On, Unk]} ${area(Card("q"))}"
+pub idlist : (xs: [A]) -> <> [A] = xs
+`,
+		"main.clk": `
+use a (State, flip, priv, fetch, get as grab)
+use b (bee, idlist)
+type Card = Card(Bool)
+interface Area { area : (Self) -> <> Bool }
+impl Area for Card { area = fn(p) => match p { Card(x) => !x } }
+main : () -> <io> () = {
+  print(match flip(On) { On => "on", Off => "off" })
+  print("${flip(On)} ${flip(Off) == On} ${On < Off}")
+  print(priv())
+  print(bee())
+  print(show(area(Card(false))) ++ show(idlist([1, 2])))
+  print(show(handle fetch(1) { return v -> v, grab n resume k -> k(n + 40) }))
+}
+`,
+	}
+	runOK(t, files, "off\nOff true true\nCard(3) 4 Aa\n[On, Unk] q\ntrue[1, 2]\n43")
+
+	// Imported whole, bare constructors still work in patterns.
+	files["main.clk"] = `
+use a
+use b
+main : () -> <io> () = {
+  print((match a.flip(On) { On => "on", Off => "off" }) ++ show(a.On) ++ show(get([7], 0)))
+  print(show(handle a.fetch(1) { return v -> v, get n resume k -> k(n + 40) }))
+}
+`
+	runOK(t, files, "offOn7\n43")
+
+	// Messages and eval use the written names, whichever file they are from.
+	files["main.clk"] = "use a (flip)\nuse b (bee)\ntype State = Mine\nmain : () -> <io> () = print(flip(Mine))\n"
+	checkFails(t, files, "State")
+	out, errOut, _ := runClank(t, "eval", "--json", "--file", filepath.Join(writeProject(t, map[string]string{
+		"a.clk": files["a.clk"], "s.clk": "use a (State, flip)\ntype Card = Red\n",
+	}), "s.clk"), "flip(On)")
+	if !strings.Contains(out, `"type": "State"`) || !strings.Contains(out, `"value": "Off"`) {
+		t.Errorf("eval: %s%s", out, errOut)
+	}
+}
+
+func TestTwoPublicTypesOfOneName(t *testing.T) {
+	files := map[string]string{
+		"a.clk":    "pub type State = On | Off\npub flip : (s: State) -> <> State = match s { On => Off, Off => On }\n",
+		"b.clk":    "pub type State = On(Int) | Broken\npub bee : () -> <> State = On(3)\n",
+		"main.clk": "use a (State)\nuse b (State)\nmain : () -> <io> () = print(\"x\")\n",
+	}
+	checkFails(t, files, "'State' is imported from both module 'a' and module 'b'", "`State as Other`")
+
+	files["main.clk"] = "use a\nuse b\nmain : () -> <io> () = print(match a.flip(a.On) { On => \"on\", _ => \"no\" })\n"
+	checkFails(t, files, "'On' could come from", "module 'a'", "module 'b'")
+
+	files["main.clk"] = `
+use a (On, Off, flip)
+use b (bee, State as Bee, On as BOn, Broken)
+name : (s: Bee) -> <> Str = match s { BOn(n) => show(n), Broken => "broken" }
+main : () -> <io> () = print(name(bee()) ++ (match flip(On) { On => "on", Off => "off" }))
+`
+	runOK(t, files, "3off")
+}
+
+// The same text can mean different types in two files.
+func TestSharedTypesMustMeanTheSame(t *testing.T) {
+	runOK(t, map[string]string{
+		"a.clk":    "type Color = Red | Blue\ntype Box = Box(Color)\npub f : () -> <> Str = match Box(Blue) { Box(Red) => \"r\", Box(Blue) => \"b\" }\n",
+		"b.clk":    "type Color = Red(Int)\ntype Box = Box(Color)\npub g : () -> <> Int = match Box(Red(5)) { Box(Red(n)) => n }\n",
+		"main.clk": "use a (f)\nuse b (g)\nmain : () -> <io> () = print(f() ++ show(g()))\n",
+	}, "b5")
+	// Identical declarations are one type.
+	runOK(t, map[string]string{
+		"a.clk":    "pub type Shape = Dot | Line(Int)\npub f : () -> <> Shape = Line(1)\n",
+		"b.clk":    "pub type Shape = Dot | Line(Int)\npub g : (s: Shape) -> <> Int = match s { Dot => 0, Line(n) => n }\n",
+		"main.clk": "use a (f)\nuse b (g)\nmain : () -> <io> () = print(show(g(f())))\n",
+	}, "1")
+	// Option belongs to the language, so there is only one.
+	checkFails(t, map[string]string{
+		"a.clk":    "type Option<t> = Nothing | Some(t)\npub f : () -> <> Int = 1\n",
+		"main.clk": "use a (f)\ntype Option<t> = None | Some(t)\nmain : () -> <io> () = print(show(f()))\n",
+	}, "'Option' is defined by both module 'a.clk' and your program")
 }
 
 func TestDuplicateDefinitions(t *testing.T) {

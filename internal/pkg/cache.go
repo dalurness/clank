@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // The cache holds one directory per downloaded commit:
@@ -120,7 +121,8 @@ func ensureCached(id, slug, commit, wantHash string, offline bool) (dir, hash st
 	if err := os.MkdirAll(parent, 0755); err != nil {
 		return "", "", fmt.Errorf("creating the package cache: %w", err)
 	}
-	tmp, err := os.MkdirTemp(parent, ".download-*")
+	removeAbandonedDownloads(parent)
+	tmp, err := os.MkdirTemp(parent, downloadPrefix+"*")
 	if err != nil {
 		return "", "", fmt.Errorf("creating the package cache: %w", err)
 	}
@@ -153,6 +155,22 @@ func ensureCached(id, slug, commit, wantHash string, offline bool) (dir, hash st
 		return "", "", fmt.Errorf("saving %s to the package cache: %w", id, err)
 	}
 	return dir, hash, nil
+}
+
+const downloadPrefix = ".download-"
+
+// removeAbandonedDownloads clears what killed processes left behind. A
+// download lasts minutes at most, so an hour-old folder is nobody's.
+func removeAbandonedDownloads(parent string) {
+	entries, _ := os.ReadDir(parent)
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), downloadPrefix) {
+			continue
+		}
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+			os.RemoveAll(filepath.Join(parent, e.Name()))
+		}
+	}
 }
 
 func offlineError(id, commit string) error {

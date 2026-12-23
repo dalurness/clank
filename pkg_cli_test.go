@@ -154,13 +154,23 @@ main : () -> <io> () = {
 	p.fails([]string{"check", "typo.clk"}, "has no export 'whoo'", "available: other, who")
 }
 
-func TestPkgClashingTypesAreReported(t *testing.T) {
+// Packages and the program may each have their own type of one name; two
+// files of one package too.
+func TestPkgTypesOfOneName(t *testing.T) {
 	p := newPkgProject(t)
 	p.write("lib/clank.pkg", manifestOf("lib", "0.1.0", ""))
-	p.write("lib/src/lib.clk", "type Shape = Dot\npub dot : () -> <> Int = 1\n")
+	p.write("lib/src/lib.clk", "type Shape = Dot(Int) deriving (Show)\npub dot : () -> <> Str = show(Dot(1)) ++ box()\n")
+	p.write("lib/src/more.clk", "type Shape = Dot | Box deriving (Show)\npub box : () -> <> Str = \"${[Dot, Box]}\"\npub type Kind = K1 | K2\npub kind : () -> <> Kind = K2\n")
 	p.ok("pkg", "add", "./lib")
-	p.write("main.clk", "use &lib\ntype Shape = Box\nmain : () -> <io> () = print(show(lib.dot()))\n")
-	p.fails([]string{"run", "main.clk"}, "'Shape' is defined by both package 'lib' and your program")
+	p.write("main.clk", `use &lib (dot, kind, Kind as LibKind, K1 as First, K2 as Second)
+type Shape = Box deriving (Show)
+type Kind = K2(Int)
+main : () -> <io> () = print(dot() ++ show(Box) ++ match kind() { First => "1", Second => "2" })
+`)
+	p.ok("check", "main.clk")
+	if out := p.ok("run", "main.clk"); out != "Dot(1)[Dot, Box]Box2\n" {
+		t.Errorf("printed %q", out)
+	}
 }
 
 // Packages that each declare their own Option, as many do, work together.

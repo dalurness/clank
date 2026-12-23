@@ -71,7 +71,9 @@ func LinkWithPackages(program *ast.Program, baseDir string, packages PackageSour
 		packageSource: packages,
 		packages:      make(map[string]*loadedPackage),
 		labels:        make(map[string]bool),
-		typeOwners:    make(map[string]typeOwner),
+		typeNames:     make(map[string]map[string]string),
+		claims:        make(map[string]claim),
+		entryFuncs:    make(map[string]bool),
 	}
 
 	result, err := l.link(program, baseDir)
@@ -90,15 +92,41 @@ type linker struct {
 	typeMap       map[string]map[string][]string // absolute path → type → ctors (per local file)
 	funcMap       map[string]map[string]string   // absolute path → exported function → linked name (per local file)
 	packageSource PackageSource
-	resolution    *pkg.PackageResolution    // result of packageSource, once called
-	packages      map[string]*loadedPackage // package ID → loaded external package
-	labels        map[string]bool           // prefixes given to packages' private names
-	typeOwners    map[string]typeOwner      // type, constructor, effect and interface names → where they're defined
-	collected     []ast.TopLevel            // top-levels collected from all modules
+	resolution    *pkg.PackageResolution       // result of packageSource, once called
+	packages      map[string]*loadedPackage    // package ID → loaded external package
+	labels        map[string]bool              // prefixes given to packages' private names
+	typeNames     map[string]map[string]string // absolute path → type-like name it declares → linked name
+	claims        map[string]claim             // type-like names used as written in the linked program
+	entryFuncs    map[string]bool              // functions of the entry file
+	collected     []ast.TopLevel               // top-levels collected from all modules
 }
 
 func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, error) {
-	// First, recursively load all imported modules
+	entry := &sourceFile{dir: currentDir, label: "main", owner: "your program", names: map[string]string{}, tops: program.TopLevels}
+	imports := false
+	for _, tl := range program.TopLevels {
+		switch d := tl.(type) {
+		case ast.TopUseDecl:
+			imports = true
+		case ast.TopDefinition:
+			if isBuiltin(d.Name) {
+				// Other files still mean the builtin.
+				entry.names[d.Name] = entry.label + "::" + d.Name
+			} else {
+				l.entryFuncs[d.Name] = true
+				entry.names[d.Name] = d.Name
+			}
+		}
+	}
+	if !imports {
+		return program, nil
+	}
+	// The entry file comes first, so that its types keep their names.
+	if err := l.declareTypes([]*sourceFile{entry}, nil); err != nil {
+		return nil, err
+	}
+
+	// Recursively load all imported modules
 	for _, tl := range program.TopLevels {
 		useDecl, ok := tl.(ast.TopUseDecl)
 		if !ok {
@@ -120,10 +148,17 @@ func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, er
 	if err != nil {
 		return nil, err
 	}
-	if expanded, err = l.bindImports(expanded, currentDir, nil, nil); err != nil {
+	entry.tops = expanded
+	if err := l.resolveUses(entry); err != nil {
 		return nil, err
 	}
-	if err := l.claimTypes(expanded, ""); err != nil {
+	if err := entry.checkImports(); err != nil {
+		return nil, err
+	}
+	if expanded, err = l.bindImports(entry); err != nil {
+		return nil, err
+	}
+	if err := l.checkEntryTypes(expanded); err != nil {
 		return nil, err
 	}
 
@@ -289,7 +324,7 @@ func (l *linker) loadModule(modPath []string, currentDir string) error {
 	names, exported := map[string]string{}, map[string]string{}
 	for _, tl := range program.TopLevels {
 		if d, ok := tl.(ast.TopDefinition); ok {
-			names[d.Name] = displayPath(absPath, l.baseDir) + "::" + d.Name
+			names[d.Name] = linkLabel(displayPath(absPath, l.baseDir)) + "::" + d.Name
 			if d.Pub {
 				exported[d.Name] = names[d.Name]
 			}
@@ -321,10 +356,18 @@ func (l *linker) loadModule(modPath []string, currentDir string) error {
 	if err != nil {
 		return err
 	}
-	if expandedTLs, err = l.bindImports(expandedTLs, modDir, nil, &sourceFile{absPath, names}); err != nil {
+	display := displayPath(absPath, l.baseDir)
+	file := &sourceFile{
+		path: absPath, dir: modDir, label: linkLabel(display), owner: "module '" + display + "'",
+		names: names, tops: expandedTLs,
+	}
+	if err := l.resolveUses(file); err != nil {
 		return err
 	}
-	if err := l.claimTypes(expandedTLs, "file:"+displayPath(absPath, l.baseDir)); err != nil {
+	if err := l.declareTypes([]*sourceFile{file}, nil); err != nil {
+		return err
+	}
+	if expandedTLs, err = l.bindImports(file); err != nil {
 		return err
 	}
 

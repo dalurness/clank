@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dalurness/clank/internal/pkg/fakegithub"
 )
@@ -800,5 +801,71 @@ func TestExtractRefusesHugeFiles(t *testing.T) {
 	gz.Close()
 	if err := extractTarGz(&buf, t.TempDir()); err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Errorf("got %v", err)
+	}
+}
+
+func TestExtractCountsSkippedEntries(t *testing.T) {
+	headers := make([]tar.Header, maxPackageFiles+1)
+	for i := range headers {
+		headers[i] = tar.Header{Name: "top/link", Typeflag: tar.TypeSymlink, Linkname: "x"}
+	}
+	if err := extractTarGz(bytes.NewReader(tarball(t, headers...)), t.TempDir()); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("got %v", err)
+	}
+}
+
+// The tar inside ends before the gzip checksum, so a damaged end is only
+// noticed by reading on.
+func TestExtractVerifiesTheChecksum(t *testing.T) {
+	data := tarball(t, tar.Header{Name: "top/a", Typeflag: tar.TypeReg, Size: 3})
+	data[len(data)-8] ^= 1
+	if err := extractTarGz(bytes.NewReader(data), t.TempDir()); err == nil {
+		t.Error("a damaged archive was accepted")
+	}
+}
+
+func TestAbandonedDownloadsAreRemoved(t *testing.T) {
+	hub, dir := setup(t, `[deps]`, `a = { github = "o/a" }`)
+	hub.Commit("o/a", lib("a", "0.1.0"))
+	parent := filepath.Join(globalCacheDirOverride, "github.com", "o")
+	old, fresh := filepath.Join(parent, ".download-1"), filepath.Join(parent, ".download-2")
+	write(t, filepath.Join(old, "f"), "x")
+	write(t, filepath.Join(fresh, "f"), "x")
+	past := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	install(t, dir)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Error("the abandoned download is still there")
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Error("removed another install's download")
+	}
+}
+
+func TestConcurrentInstalls(t *testing.T) {
+	hub, first := setup(t, `[deps]`, `a = { github = "o/a" }`)
+	hub.Commit("o/a", lib("a", "0.1.0"))
+	dirs := []string{first}
+	for len(dirs) < 8 {
+		dir := t.TempDir()
+		write(t, filepath.Join(dir, "clank.pkg"), read(t, filepath.Join(first, "clank.pkg")))
+		dirs = append(dirs, dir)
+	}
+	errs := make(chan error, len(dirs))
+	for _, dir := range dirs {
+		go func() {
+			_, err := PkgInstall(PkgInstallOptions{Dir: dir})
+			errs <- err
+		}()
+	}
+	for range dirs {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	for _, dir := range dirs {
+		expect(t, read(t, filepath.Join(dir, "clank.lock")), read(t, filepath.Join(first, "clank.lock")))
 	}
 }

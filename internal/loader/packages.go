@@ -22,19 +22,22 @@ import (
 // function outside the entry file is linked under a name no source file can
 // spell, such as `strx::pad` for a package or `utils.clk::pad` for a local
 // module, and references are rewritten to match while each file's own
-// imports and local variables are still known. ast.SourceName recovers the
-// written name for messages. Types, constructors, effects and interfaces
-// keep their names, because programs print them; claimTypes reports it when
-// two files or packages define the same one.
+// imports and local variables are still known. Types, constructors, effects
+// and interfaces get such a name only when theirs is taken; see
+// declareTypes. ast.SourceName recovers the written name for output.
 
 // loadedPackage is an external package whose files have been read.
 type loadedPackage struct {
-	dep       *pkg.ResolvedDep
-	label     string
-	pubs      map[string]bool              // everything the package exports
-	types     map[string][]string          // exported type → constructors
-	funcs     map[string]string            // exported function → linked name
-	fileFuncs map[string]map[string]string // file → its exported functions → linked names
+	dep        *pkg.ResolvedDep
+	label      string
+	pubs       map[string]bool              // everything the package exports
+	types      map[string][]string          // exported type → constructors
+	funcs      map[string]string            // exported function → linked name
+	fileFuncs  map[string]map[string]string // file → its exported functions → linked names
+	typeNames  map[string]string            // exported type, constructor, effect... → linked name
+	shared     map[string]string            // type-like names its files see → linked names
+	exportedBy map[string]string            // export → the file that defines it
+	imported   bool                         // another file already relies on typeNames
 }
 
 // importPackage loads the package that from (nil for the project itself)
@@ -134,7 +137,7 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 	p := &loadedPackage{
 		dep: dep, label: l.newLabel(dep),
 		pubs: map[string]bool{}, types: map[string][]string{},
-		funcs: map[string]string{}, fileFuncs: map[string]map[string]string{},
+		funcs: map[string]string{}, fileFuncs: map[string]map[string]string{}, typeNames: map[string]string{},
 	}
 	l.packages[dep.ID] = p // before recursing, so mutual imports terminate
 
@@ -144,7 +147,8 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 		names   map[string]string // functions this file can see → linked names
 	}
 	var parsed []*parsedFile
-	pubOrigin := map[string]string{}   // export → the file that defines it
+	pubOrigin := map[string]string{} // export → the file that defines it
+	p.exportedBy = pubOrigin
 	definedIn := map[string][]string{} // function → files that define it
 
 	// ── Pass 1: parse, desugar, and register every file's symbols ──
@@ -220,6 +224,7 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 	}
 
 	// ── Pass 2: resolve each file's own imports, then collect ──
+	var files []*sourceFile
 	for _, pf := range parsed {
 		fileDir := filepath.Dir(pf.path)
 		srcRoot := packageSrcRoot(pf.path)
@@ -244,10 +249,26 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 		if err != nil {
 			return nil, err
 		}
-		if tops, err = l.bindImports(tops, fileDir, p, &sourceFile{pf.path, pf.names}); err != nil {
+		rel, err := filepath.Rel(dep.Path, pf.path)
+		if err != nil {
+			rel = pf.path
+		}
+		files = append(files, &sourceFile{
+			path: pf.path, dir: fileDir, own: p, names: pf.names, tops: tops,
+			label: linkLabel(p.label + ":" + filepath.ToSlash(rel)), owner: "package '" + p.label + "'",
+		})
+	}
+	for _, f := range files {
+		if err := l.resolveUses(f); err != nil {
 			return nil, err
 		}
-		if err := l.claimTypes(tops, dep.ID); err != nil {
+	}
+	if err := l.declareTypes(files, p); err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		tops, err := l.bindImports(f)
+		if err != nil {
 			return nil, err
 		}
 		for _, tl := range tops {
@@ -325,9 +346,13 @@ func exportsOf(program *ast.Program) (pubs map[string]bool, types map[string][]s
 			}
 		case ast.TopInterfaceDecl:
 			if d.Pub {
+				pubs[d.Name] = true
+				var methods []string
 				for _, m := range d.Methods {
 					pubs[m.Name] = true
+					methods = append(methods, m.Name)
 				}
+				types[d.Name] = methods
 			}
 		}
 	}
@@ -358,123 +383,126 @@ func (p *loadedPackage) moduleFile(modPath []string, fromFile string) string {
 	return ""
 }
 
+// sourceFile is one file on its way into the linked program.
 type sourceFile struct {
-	path  string
+	path  string            // empty for the entry file
+	dir   string            // where its local imports are resolved from
+	label string            // prefix of its private linked names
+	owner string            // who it belongs to, for messages
+	own   *loadedPackage    // the package it is part of, nil for the project
 	names map[string]string // its own (or its package's) functions → linked names
+	tops  []ast.TopLevel
+	uses  []boundUse
+	types map[string]string // every type-like name it declares → linked name
 }
 
-// bindImports connects one file's references to what it imports. Imported
-// functions are bound directly to their linked names and leave the use
-// declaration; what remains in it (types, constructors, effects) is handled
-// by the checker and compiler. The file's own functions are renamed too,
-// unless it is the entry file (file == nil), whose names stay as written.
-// own is the package the file belongs to, nil for the project; dir is where
-// the file's local imports are resolved from.
-func (l *linker) bindImports(tops []ast.TopLevel, dir string, own *loadedPackage, file *sourceFile) ([]ast.TopLevel, error) {
-	b := &binder{names: map[string]string{}, qualifiers: map[string]qualifier{}}
-	if file != nil {
-		for name, linked := range file.names {
-			b.names[name] = linked
-		}
-	}
-	bound := file != nil
-	var out []ast.TopLevel
-	for _, tl := range tops {
+// boundUse is a use declaration connected to the file or package it names.
+type boundUse struct {
+	use    ast.TopUseDecl
+	origin string
+	pubs   map[string]bool
+	funcs  map[string]string // exported functions → linked names
+	types  map[string]string // exported type-like names → linked names
+}
+
+// resolveUses connects a file's use declarations to their targets and lists
+// everything they import.
+func (l *linker) resolveUses(f *sourceFile) error {
+	f.uses = nil
+	for _, tl := range f.tops {
 		use, ok := tl.(ast.TopUseDecl)
 		if !ok {
-			out = append(out, tl)
 			continue
 		}
-		var pubs map[string]bool
-		var funcs map[string]string
-		origin := ""
+		u := boundUse{use: use, origin: "module '" + strings.Join(use.Path, ".") + "'"}
 		switch {
 		case use.External:
-			target, err := l.importPackage(use.Path[0], own)
+			target, err := l.importPackage(use.Path[0], f.own)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			origin = "package '" + use.Path[0] + "'"
-			pubs, funcs = target.pubs, target.funcs
-			if use, err = expandPackageUse(use, target, origin); err != nil {
-				return nil, err
+			u.origin = "package '" + use.Path[0] + "'"
+			u.pubs, u.funcs, u.types = target.pubs, target.funcs, target.typeNames
+			target.imported = true
+			if u.use, err = expandPackageUse(use, target, u.origin); err != nil {
+				return err
 			}
-		case own != nil:
-			path := own.moduleFile(use.Path, file.path)
-			origin = "module '" + strings.Join(use.Path, ".") + "'"
-			pubs, funcs = l.pubMap[path], own.fileFuncs[path]
+		case f.own != nil:
+			path := f.own.moduleFile(use.Path, f.path)
+			u.pubs, u.funcs, u.types = l.pubMap[path], f.own.fileFuncs[path], l.typeNames[path]
 		default:
-			path, err := l.localModule(use.Path, dir)
+			path, err := l.localModule(use.Path, f.dir)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			origin = "module '" + strings.Join(use.Path, ".") + "'"
-			pubs, funcs = l.pubMap[path], l.funcMap[path]
+			u.pubs, u.funcs, u.types = l.pubMap[path], l.funcMap[path], l.typeNames[path]
 		}
-		bound = true
-		if use.Qualified {
-			name := use.Qualifier
-			if name == "" {
-				name = use.Path[len(use.Path)-1]
-			}
-			b.qualifiers[name] = qualifier{origin, pubs, funcs}
-		}
-		var rest []ast.ImportItem
-		for _, imp := range use.Imports {
-			linked, isFunc := funcs[imp.Name]
-			if !isFunc {
-				rest = append(rest, imp)
-				continue
-			}
-			if !use.Qualified {
-				local := imp.Alias
-				if local == "" {
-					local = imp.Name
-				}
-				b.names[local] = linked
+		f.uses = append(f.uses, u)
+	}
+	return nil
+}
+
+// bindImports connects one file's references to what they mean: its own
+// definitions, then its imports, then builtins. Imported functions and
+// renamed types are bound directly to their linked names and leave the use
+// declaration; what remains in it is handled by the checker and compiler.
+func (l *linker) bindImports(f *sourceFile) ([]ast.TopLevel, error) {
+	b := &binder{names: map[string]string{}, qualifiers: map[string]qualifier{}, scope: f.scope()}
+	for _, u := range f.uses {
+		for _, imp := range u.use.Imports {
+			if linked, isFunc := u.funcs[imp.Name]; isFunc && !u.use.Qualified {
+				b.names[localName(imp)] = linked
 			}
 		}
-		if use.Imports = rest; len(rest) > 0 {
-			out = append(out, use)
+		if u.use.Qualified {
+			b.qualifiers[qualifierName(u.use)] = qualifier{u.origin, u.pubs, u.funcs, u.types}
 		}
 	}
-	if !bound {
-		return tops, nil
+	// The file's own definitions win over imported names.
+	for name, linked := range f.names {
+		b.names[name] = linked
+	}
+	if f.path != "" {
+		// The entry file's functions keep their names, so a reference to
+		// one from another file has to be made to miss.
+		b.hidden, b.hiddenLabel = l.entryFuncs, f.label
 	}
 
-	if file == nil {
-		// The project's own definitions win over imported names.
-		for _, tl := range out {
-			if d, ok := tl.(ast.TopDefinition); ok {
-				delete(b.names, d.Name)
+	var out []ast.TopLevel
+	next := 0
+	for _, tl := range f.tops {
+		if _, ok := tl.(ast.TopUseDecl); !ok {
+			out = append(out, b.topLevel(tl))
+			continue
+		}
+		u := f.uses[next]
+		next++
+		var rest []ast.ImportItem
+		for _, imp := range u.use.Imports {
+			_, isFunc := u.funcs[imp.Name]
+			if linked := u.types[imp.Name]; !isFunc && (linked == "" || linked == imp.Name) {
+				rest = append(rest, imp)
 			}
 		}
-	}
-	for i, tl := range out {
-		switch d := tl.(type) {
-		case ast.TopDefinition:
-			var params []string
-			for _, p := range d.Sig.Params {
-				params = append(params, p.Name)
-			}
-			d.Body = b.expr(d.Body, (*locals)(nil).bind(params...))
-			if file != nil {
-				d.Name = file.names[d.Name]
-			}
-			out[i] = d
-		case ast.TopTestDecl:
-			d.Body = b.expr(d.Body, nil)
-			out[i] = d
-		case ast.TopImplBlock:
-			methods := make([]ast.ImplMethod, len(d.Methods))
-			for j, m := range d.Methods {
-				methods[j] = ast.ImplMethod{Name: m.Name, Body: b.expr(m.Body, nil)}
-			}
-			d.Methods = methods
-			out[i] = d
+		if u.use.Imports = rest; len(rest) > 0 {
+			out = append(out, u.use)
 		}
 	}
 	return out, b.err
+}
+
+func localName(imp ast.ImportItem) string {
+	if imp.Alias != "" {
+		return imp.Alias
+	}
+	return imp.Name
+}
+
+func qualifierName(use ast.TopUseDecl) string {
+	if use.Qualifier != "" {
+		return use.Qualifier
+	}
+	return use.Path[len(use.Path)-1]
 }
 
 // expandPackageUse checks a use declaration's names against a package's
@@ -511,69 +539,6 @@ func expandPackageUse(use ast.TopUseDecl, target *loadedPackage, origin string) 
 
 func noExportError(origin, name string, pubs map[string]bool) error {
 	return fmt.Errorf("%s has no export '%s'\navailable: %s", origin, name, strings.Join(sortedNames(pubs), ", "))
-}
-
-// claimTypes records who defines each name that stays global in the linked
-// program, and reports a name with two owners. owner is a package ID,
-// "file:<path>" for a local module, or "" for the entry file, whose
-// functions stay global as well.
-//
-// Two identical declarations are not a clash: packages commonly declare the
-// same `type Option<a> = None | Some(a)`, and those are interchangeable.
-func (l *linker) claimTypes(tops []ast.TopLevel, owner string) error {
-	claim := func(name string, decl ast.TopLevel) error {
-		prev, taken := l.typeOwners[name]
-		if !taken {
-			l.typeOwners[name] = typeOwner{owner, decl}
-			return nil
-		}
-		if prev.pkg == owner || sameDeclaration(prev.decl, decl) {
-			return nil
-		}
-		a, b := l.ownerName(prev.pkg), l.ownerName(owner)
-		if a > b {
-			a, b = b, a
-		}
-		return fmt.Errorf("'%s' is defined by both %s and %s\nTypes, constructors, effects and interface methods share one namespace across a program, so one of them has to be renamed", name, a, b)
-	}
-	for _, tl := range tops {
-		var names []string
-		switch d := tl.(type) {
-		case ast.TopDefinition:
-			if owner == "" {
-				names = append(names, d.Name)
-			}
-		case ast.TopTypeDecl:
-			names = append(names, d.Name)
-			for _, v := range d.Variants {
-				names = append(names, v.Name)
-			}
-		case ast.TopEffectDecl:
-			names = append(names, d.Name)
-			for _, op := range d.Ops {
-				names = append(names, op.Name)
-			}
-		case ast.TopEffectAlias:
-			names = append(names, d.Name)
-		case ast.TopInterfaceDecl:
-			names = append(names, d.Name)
-			for _, m := range d.Methods {
-				names = append(names, m.Name)
-			}
-		}
-		for _, name := range names {
-			if err := claim(name, tl); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// typeOwner is who first declared a global name.
-type typeOwner struct {
-	pkg  string // as claimTypes' owner
-	decl ast.TopLevel
 }
 
 // sameDeclaration reports whether two type or effect declarations mean the
@@ -634,22 +599,13 @@ func sameSyntax(a, b reflect.Value, paramsA, paramsB []string) bool {
 	return a.Equal(b)
 }
 
-func (l *linker) ownerName(owner string) string {
-	if owner == "" {
-		return "your program"
-	}
-	if path, ok := strings.CutPrefix(owner, "file:"); ok {
-		return "module '" + path + "'"
-	}
-	return "package '" + l.packages[owner].label + "'"
-}
-
 // ── Reference rewriting ──
 
 type qualifier struct {
 	origin string
 	pubs   map[string]bool
 	funcs  map[string]string
+	types  map[string]string
 }
 
 // binder rewrites references to imported functions. Local variables shadow
@@ -657,7 +613,11 @@ type qualifier struct {
 type binder struct {
 	names      map[string]string    // bare name → linked name
 	qualifiers map[string]qualifier // `name.` prefix → what it refers to
+	scope      *typeScope           // type-like names in this file
 	err        error                // first problem found
+
+	hidden      map[string]bool // functions that exist but can't be used here
+	hiddenLabel string
 }
 
 // locals is an immutable chain of locally bound names.
@@ -741,14 +701,24 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 	case nil:
 		return nil
 	case ast.ExprVar:
-		if linked, ok := b.names[e.Name]; ok && !e.Builtin && !s.has(e.Name) {
+		if e.Builtin || s.has(e.Name) {
+			return e
+		}
+		if linked, ok := b.names[e.Name]; ok {
 			e.Name = linked
+		} else if linked, ok := b.value(e.Name); ok {
+			e.Name = linked
+		} else if b.hidden[e.Name] && !b.scope.declares(e.Name) {
+			e.Name = b.hiddenLabel + "::" + e.Name
 		}
 		return e
 	case ast.ExprFieldAccess:
 		if v, ok := e.Object.(ast.ExprVar); ok && !s.has(v.Name) {
 			if q, ok := b.qualifiers[v.Name]; ok {
 				if linked, ok := q.funcs[e.Field]; ok {
+					return ast.ExprVar{Name: linked, Loc: e.Loc}
+				}
+				if linked := q.types[e.Field]; linked != "" && !s.has(linked) {
 					return ast.ExprVar{Name: linked, Loc: e.Loc}
 				}
 				if !q.pubs[e.Field] && b.err == nil {
@@ -765,6 +735,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 		return e
 	case ast.ExprLetPattern:
 		e.Value = b.expr(e.Value, s)
+		e.Pattern = b.pattern(e.Pattern)
 		e.Body = b.expr(e.Body, s.bind(patternNames(e.Pattern)...))
 		return e
 	case ast.ExprIf:
@@ -774,11 +745,12 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 		e.Subject = b.expr(e.Subject, s)
 		arms := make([]ast.MatchArm, len(e.Arms))
 		for i, a := range e.Arms {
-			arms[i] = ast.MatchArm{Pattern: a.Pattern, Body: b.expr(a.Body, s.bind(patternNames(a.Pattern)...))}
+			arms[i] = ast.MatchArm{Pattern: b.pattern(a.Pattern), Body: b.expr(a.Body, s.bind(patternNames(a.Pattern)...))}
 		}
 		e.Arms = arms
 		return e
 	case ast.ExprLambda:
+		e.Params = b.params(e.Params)
 		e.Body = b.expr(e.Body, s.bind(paramNames(e.Params)...))
 		return e
 	case ast.ExprApply:
@@ -819,6 +791,10 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 			if a.ResumeName != "" {
 				bound = append(bound, a.ResumeName)
 			}
+			if a.Name != "return" {
+				a.Name = b.typeName(a.Name)
+			}
+			a.Params = b.params(a.Params)
 			a.Body = b.expr(a.Body, s.bind(bound...))
 			arms[i] = a
 		}
@@ -853,6 +829,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 		return e
 	case ast.ExprFor:
 		e.Collection = b.expr(e.Collection, s)
+		e.Bind = b.pattern(e.Bind)
 		inner := s.bind(patternNames(e.Bind)...)
 		e.Guard = b.expr(e.Guard, inner)
 		if e.Fold != nil {

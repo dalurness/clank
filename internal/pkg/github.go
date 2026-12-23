@@ -309,15 +309,27 @@ func extractTarGz(r io.Reader, destDir string) error {
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
+	// Bounds what is decompressed in all, skipped entries included.
+	content := &io.LimitedReader{R: gz, N: maxPackageSize + maxPackageFiles*2048}
+	tr := tar.NewReader(content)
 	files, total := 0, int64(0)
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
+			// Reading to the end verifies the archive's checksum.
+			if _, err := io.Copy(io.Discard, content); err != nil {
+				return err
+			}
+			if content.N == 0 {
+				return fmt.Errorf("package is too large (limit: %d MB)", maxPackageSize>>20)
+			}
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if files++; files > maxPackageFiles {
+			return fmt.Errorf("package is too large (limit: %d files)", maxPackageFiles)
 		}
 		if header.Typeflag != tar.TypeDir && header.Typeflag != tar.TypeReg {
 			continue
@@ -346,11 +358,10 @@ func extractTarGz(r io.Reader, destDir string) error {
 			continue
 		}
 
-		files++
 		total += header.Size
-		if header.Size > maxPackageFileSize || total > maxPackageSize || files > maxPackageFiles {
-			return fmt.Errorf("package is too large at %q (limits: %d MB a file, %d MB and %d files in all)",
-				rel, maxPackageFileSize>>20, maxPackageSize>>20, maxPackageFiles)
+		if header.Size > maxPackageFileSize || total > maxPackageSize {
+			return fmt.Errorf("package is too large at %q (limits: %d MB a file, %d MB in all)",
+				rel, maxPackageFileSize>>20, maxPackageSize>>20)
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 			return err

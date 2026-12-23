@@ -196,7 +196,10 @@ func New(mod *compiler.BytecodeModule) *VM {
 		vm.wordMap[w.WordID] = w
 	}
 	// Set package-level variant names so ValueToString can resolve them
-	activeVariantNames = mod.VariantNames
+	activeVariantNames = make([]string, len(mod.VariantNames))
+	for i, name := range mod.VariantNames {
+		activeVariantNames[i] = ast.SourceName(name)
+	}
 	return vm
 }
 
@@ -1005,7 +1008,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			if name == "raise" && len(args) > 0 {
 				return vm.trap("E011", "uncaught raise: "+ValueToString(args[0]))
 			}
-			return vm.trap("E011", fmt.Sprintf("unhandled effect: %s", name))
+			return vm.trap("E011", fmt.Sprintf("unhandled effect: %s", ast.SourceName(name)))
 		}
 
 	case compiler.OpRESUME:
@@ -1086,7 +1089,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		}
 		wordID, ok := methodImpls[typeTag]
 		if !ok {
-			return vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", methodName, typeTag))
+			return vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", ast.SourceName(methodName), ast.SourceName(typeTag)))
 		}
 		return vm.doCall(wordID)
 
@@ -1678,7 +1681,7 @@ func (vm *VM) dispatchMethodSync(methodName string, args []Value) (Value, error)
 	}
 	wordID, ok := methodImpls[typeTag]
 	if !ok {
-		return ValUnit(), vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", methodName, typeTag))
+		return ValUnit(), vm.trap("E212", fmt.Sprintf("no impl of '%s' for type '%s'", ast.SourceName(methodName), ast.SourceName(typeTag)))
 	}
 	for _, arg := range args {
 		vm.push(arg)

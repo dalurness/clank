@@ -436,11 +436,13 @@ Only packages declared in the importing project's (or package's) own
 `clank.pkg` can be imported. A package that is present because another one
 needs it is an error until it is added.
 
-Functions of different packages, or of different files in a project, never
-clash, private ones included. Types,
-constructors, effects and interface methods do share one namespace across a
-program: two packages may each declare an identical type, such as
-`type Option<a> = None | Some(a)`, and anything else is reported when linking.
+Names of different packages, or of different files in a project, never clash,
+private ones included. That holds for functions, types, constructors, effects
+and interfaces. Declarations that are written the same, such as two packages
+each declaring `type Pair = Pair(Int, Int)`, are one type; declarations that
+differ are different types, even under one name. Only the language's own
+`Option`, `Ordering`, their constructors and `raise` cannot be redefined with
+another meaning. Importing one name unqualified from two places is an error.
 
 If two files in the same package declare the same `pub` name (function,
 type, variant, effect, or op), the `duplicate-pub-name` linter (rule
