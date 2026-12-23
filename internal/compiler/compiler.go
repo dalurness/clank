@@ -355,6 +355,7 @@ type variantInfo struct {
 }
 
 type deferredLambda struct {
+	owner    string
 	name     string
 	params   []ast.Param
 	body     ast.Expr
@@ -372,8 +373,8 @@ type Compiler struct {
 	wordParams   map[string]int // top-level word name → declared param count
 	unionVariants map[string][]string // type name → its variant names
 	nextWordID   int
-	resumeVars   map[string]int
 	lambdaBodies []deferredLambda
+	owner        string // definition being compiled
 	variantInfos map[string]variantInfo
 	variantNames []string
 	nextVarTag   int
@@ -395,7 +396,6 @@ func NewCompiler() *Compiler {
 			"Ordering": {"Lt", "Eq_", "Gt"},
 		},
 		nextWordID:           firstUserWordID,
-		resumeVars:           make(map[string]int),
 		variantInfos:         make(map[string]variantInfo),
 		effectOps:            make(map[string]int),
 		interfaceMethods:     make(map[string]bool),
@@ -666,6 +666,7 @@ func (c *Compiler) firstPass(tl ast.TopLevel) {
 func (c *Compiler) compileTopLevel(tl ast.TopLevel) {
 	switch t := tl.(type) {
 	case ast.TopDefinition:
+		c.owner = t.Name
 		wordID := c.wordIDs[t.Name]
 		e := &codeEmitter{}
 		scope := newLocalScope()
@@ -897,20 +898,6 @@ func (c *Compiler) compileLiteral(lit ast.Literal, e *codeEmitter) {
 }
 
 func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *localScope, tail bool) {
-	// Check if calling a resume continuation
-	if varExpr, ok := expr.Fn.(ast.ExprVar); ok && !varExpr.Builtin {
-		if kSlot, isResume := c.resumeVars[varExpr.Name]; isResume {
-			if len(expr.Args) > 0 {
-				c.compileExpr(expr.Args[0], e, scope, false)
-			} else {
-				e.emit(OpPUSH_UNIT)
-			}
-			e.emitLocalGet(kSlot)
-			e.emit(OpRESUME)
-			return
-		}
-	}
-
 	if varExpr, ok := expr.Fn.(ast.ExprVar); ok {
 		name := varExpr.Name
 		// Nothing the program defines hides the builtin behind an operator;
@@ -1087,114 +1074,67 @@ func etaExpand(op ast.ExprVar, arity int) ast.ExprLambda {
 	return lam
 }
 
+// compileHandle turns the arms and the handled expression into functions,
+// which HANDLE takes from the stack.
 func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *localScope, tail bool) {
 	var returnArm *ast.HandlerArm
-	var opArms []ast.HandlerArm
-	for i := range expr.Arms {
-		if expr.Arms[i].Name == "return" {
-			arm := expr.Arms[i]
-			returnArm = &arm
+	var ops []ast.HandlerArm
+	for i, arm := range expr.Arms {
+		if arm.Name == "return" {
+			returnArm = &expr.Arms[i]
 		} else {
-			opArms = append(opArms, expr.Arms[i])
+			ops = append(ops, arm)
 		}
 	}
-
-	handlerPatches := make([]int, 0, len(opArms))
-	frameCount := len(opArms)
-	if frameCount == 0 && returnArm != nil {
-		frameCount = 1
+	for _, arm := range ops {
+		resume := arm.ResumeName
+		if resume == "" {
+			resume = "_"
+		}
+		params := append(append([]ast.Param{}, arm.Params...), ast.Param{Name: resume})
+		c.compileLambda(ast.ExprLambda{Params: params, Body: arm.Body, Loc: arm.Body.ExprLoc()}, e, scope)
 	}
-
-	for gi, arm := range opArms {
-		armEffectID := c.internString(arm.Name)
-		e.emit(OpHANDLE_PUSH)
-		e.u16("number of distinct strings and names", armEffectID)
-		patch := len(e.code)
-		e.code = append(e.code, 0, 0, 0, 0) // handler_offset placeholder
-		e.u8("number of handler arms", gi)
-		handlerPatches = append(handlerPatches, patch)
-	}
-	if len(opArms) == 0 && returnArm != nil {
-		e.emit(OpHANDLE_PUSH)
-		e.code = append(e.code, 0xFF, 0xFF) // sentinel
-		e.code = append(e.code, 0, 0, 0, 0) // handler_offset unused
-		e.code = append(e.code, 0)           // groupIdx
-	}
-
-	c.compileExpr(expr.Expr, e, scope, false)
-
-	for gi := 0; gi < frameCount; gi++ {
-		e.emit(OpHANDLE_POP)
-	}
-
 	if returnArm != nil {
-		returnScope := scope.child()
-		if len(returnArm.Params) > 0 {
-			slot := returnScope.allocate(returnArm.Params[0].Name)
-			e.emitLocalSet(slot)
+		params := returnArm.Params
+		if len(params) == 0 {
+			params = []ast.Param{{Name: "_"}}
 		}
-		c.compileExpr(returnArm.Body, e, returnScope, tail)
+		c.compileLambda(ast.ExprLambda{Params: params, Body: returnArm.Body, Loc: returnArm.Body.ExprLoc()}, e, scope)
+	} else {
+		e.emit(OpPUSH_UNIT)
 	}
+	c.compileLambda(ast.ExprLambda{Body: expr.Expr, Loc: expr.Loc}, e, scope)
 
-	endPatches := []int{e.emitJumpPlaceholder(OpJMP)}
-
-	for gi, arm := range opArms {
-		e.patchU32(handlerPatches[gi], len(e.code))
-
-		armScope := scope.child()
-
-		if arm.ResumeName != "" {
-			kSlot := armScope.allocate(arm.ResumeName)
-			e.emitLocalSet(kSlot)
-			c.resumeVars[arm.ResumeName] = kSlot
-		} else {
-			e.emit(OpDROP)
-		}
-
-		opArity := len(arm.Params)
-		if a, ok := c.effectOps[arm.Name]; ok {
-			opArity = a
-		}
-
-		for i := len(arm.Params) - 1; i >= 0; i-- {
-			slot := armScope.allocate(arm.Params[i].Name)
-			if i >= opArity {
-				e.emit(OpPUSH_UNIT)
-			}
-			e.emitLocalSet(slot)
-		}
-
-		c.compileExpr(arm.Body, e, armScope, false)
-		endPatches = append(endPatches, e.emitJumpPlaceholder(OpJMP))
-
-		if arm.ResumeName != "" {
-			delete(c.resumeVars, arm.ResumeName)
-		}
+	e.emit(OpHANDLE)
+	if tail {
+		e.u8("tail position", 1)
+	} else {
+		e.u8("tail position", 0)
 	}
-
-	for _, p := range endPatches {
-		e.patchJump(p)
+	e.u8("number of handler arms", len(ops))
+	for _, arm := range ops {
+		e.u16("number of distinct strings and names", c.internString(arm.Name))
+		e.u8("number of handler parameters", len(arm.Params))
 	}
 }
 
 func (c *Compiler) compilePerform(expr ast.ExprPerform, e *codeEmitter, scope *localScope) {
-	if apply, ok := expr.Expr.(ast.ExprApply); ok {
-		if varExpr, ok := apply.Fn.(ast.ExprVar); ok {
-			opName := varExpr.Name
-			effectID := c.internString(opName)
-			for _, arg := range apply.Args {
-				c.compileExpr(arg, e, scope, false)
-			}
-			e.emit(OpEFFECT_PERFORM)
-			e.u16("number of distinct strings and names", effectID)
-			e.u8("number of call arguments", len(apply.Args))
-			return
-		}
+	op, args := expr.Expr, []ast.Expr(nil)
+	if apply, ok := op.(ast.ExprApply); ok {
+		op, args = apply.Fn, apply.Args
 	}
-	c.compileExpr(expr.Expr, e, scope, false)
+	name, ok := op.(ast.ExprVar)
+	if !ok {
+		// The checker reports this; there is nothing to perform.
+		c.compileExpr(expr.Expr, e, scope, false)
+		return
+	}
+	for _, arg := range args {
+		c.compileExpr(arg, e, scope, false)
+	}
 	e.emit(OpEFFECT_PERFORM)
-	e.code = append(e.code, 0, 0)
-	e.code = append(e.code, 0)
+	e.u16("number of distinct strings and names", c.internString(name.Name))
+	e.u8("number of call arguments", len(args))
 }
 
 func (c *Compiler) compileLambda(expr ast.ExprLambda, e *codeEmitter, scope *localScope) {
@@ -1209,7 +1149,7 @@ func (c *Compiler) compileLambda(expr ast.ExprLambda, e *codeEmitter, scope *loc
 	lambdaWordID := c.allocWordID(lambdaName)
 
 	c.lambdaBodies = append(c.lambdaBodies, deferredLambda{
-		name: lambdaName, params: expr.Params,
+		owner: c.owner, name: lambdaName, params: expr.Params,
 		body: expr.Body, captures: freeVars,
 	})
 
@@ -1357,6 +1297,7 @@ func (c *Compiler) flushLambdaBodies() {
 
 		for _, lam := range pending {
 			wordID := c.wordIDs[lam.name]
+			c.owner = lam.owner
 			e := &codeEmitter{}
 			bodyScope := newLocalScope()
 
@@ -1381,7 +1322,7 @@ func (c *Compiler) flushLambdaBodies() {
 			e.emit(OpRET)
 
 			c.words = append(c.words, BytecodeWord{
-				Name: lam.name, WordID: wordID, Code: e.code,
+				Name: lam.name, Owner: lam.owner, WordID: wordID, Code: e.code,
 				LocalCount: bodyScope.count(), NumParams: len(lam.params), IsPublic: false,
 				Lines: e.lines,
 			})

@@ -386,41 +386,8 @@ dispatch mechanism.
 for x in expr { body }
 ```
 
-compiles to:
-
-```
-<eval expr>               # push Iterator
-loop_top:
-  DUP                     # keep Iterator for next iteration
-  ITER_NEXT               # (Iter -- Iter value) or trap E016
-  LOCAL_SET x_idx         # bind value to x
-  <body bytecode>
-  JMP loop_top
-iter_done_handler:        # E016 handler (installed via HANDLE_PUSH for exn[IterDone])
-  DROP                    # discard Iterator copy from DUP
-  ITER_CLOSE              # close the iterator
-```
-
-The `for` expression installs an E016 handler before the loop. When
-`ITER_NEXT` traps E016, control transfers to `iter_done_handler`, which
-closes the iterator and continues execution after the `for`.
-
-More precisely, compilation wraps the loop in a handler frame:
-
-```
-<eval expr>                     # push Iterator
-HANDLE_PUSH exn_id, iter_done   # install IterDone handler
-loop_top:
-  ITER_NEXT                     # (Iter -- Iter value)
-  LOCAL_SET x_idx
-  <body>
-  JMP loop_top
-iter_done:                      # handler clause for IterDone
-  DROP                          # discard exception value
-  DROP                          # discard continuation
-  HANDLE_POP
-  ITER_CLOSE                    # cleanup
-```
+compiles to a call of the VM's loop word with the body as a closure; see
+§4.20 of vm-instruction-set.md. The loop closes the iterator when it ends.
 
 ---
 

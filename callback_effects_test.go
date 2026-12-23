@@ -71,7 +71,7 @@ func TestResumeIntoCallbackIsRefused(t *testing.T) {
 	_, stderr, code := checkAndRun(t, `
 effect ask { ask : Int -> Int }
 main : () -> <io> () =
-  print(show(handle map([1, 2], fn(x) => ask(x)) { return v -> v, ask x resume k -> k(x) }))
+  print(show(handle col.sortby([2, 1], fn(a, b) => ask(a - b)) { return v -> v, ask x resume k -> k(x) }))
 `)
 	if code != 1 || !strings.Contains(stderr, "E026") {
 		t.Fatalf("exit %d, stderr %q", code, stderr)

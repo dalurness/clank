@@ -578,12 +578,14 @@ func TestRecordUpdateNoTrap(t *testing.T) {
 	}
 }
 
-func TestHandleEmitsHandlePushAndPop(t *testing.T) {
+// The handled expression and the arms become functions of their own, which
+// HANDLE installs.
+func TestHandleCompilesToFunctions(t *testing.T) {
 	body := handleExpr(
 		apply(varRef("f"), []ast.Expr{varRef("x")}),
 		[]ast.HandlerArm{
-			handlerArm("return", []string{"r"}, "", varRef("r")),
-			handlerArm("raise", []string{"e"}, "", litInt(0)),
+			handlerArm("return", []string{"r"}, "", apply(varRef("add"), []ast.Expr{varRef("r"), litInt(1)})),
+			handlerArm("raise", []string{"e"}, "k", apply(varRef("k"), []ast.Expr{litInt(0)})),
 		},
 	)
 	mod := CompileProgram(program(
@@ -591,104 +593,20 @@ func TestHandleEmitsHandlePushAndPop(t *testing.T) {
 		ast.TopDefinition{Name: "g", Sig: sig([]string{"x"}), Body: body, Pub: true, Loc: loc},
 	))
 	w := findWord(mod, "g")
-	if !hasOpcode(w.Code, OpHANDLE_PUSH) {
-		t.Fatal("should emit HANDLE_PUSH")
+	at := indexOf(w.Code, OpHANDLE)
+	if at < 0 || w.Code[at+1] != 1 || w.Code[at+2] != 1 || mod.Strings[int(w.Code[at+3])<<8|int(w.Code[at+4])] != "raise" || w.Code[at+5] != 1 {
+		t.Fatalf("should install, in tail position, one arm for raise with one parameter: % x", w.Code)
 	}
-	if !hasOpcode(w.Code, OpHANDLE_POP) {
-		t.Fatal("should emit HANDLE_POP")
-	}
-	if hasOpcode(w.Code, OpTRAP) {
-		t.Fatal("should NOT emit TRAP")
-	}
-}
-
-func TestHandleNoTrap(t *testing.T) {
-	body := handleExpr(litInt(1), []ast.HandlerArm{
-		handlerArm("return", []string{"r"}, "", varRef("r")),
-	})
-	mod := CompileProgram(program(
-		ast.TopDefinition{Name: "f", Sig: sig(nil), Body: body, Pub: true, Loc: loc},
-	))
-	w := findWord(mod, "f")
-	if hasOpcode(w.Code, OpTRAP) {
-		t.Fatal("handle should not emit TRAP")
-	}
-}
-
-func TestHandleReturnBindsResult(t *testing.T) {
-	body := handleExpr(litInt(42), []ast.HandlerArm{
-		handlerArm("return", []string{"x"}, "",
-			apply(varRef("add"), []ast.Expr{varRef("x"), litInt(1)})),
-	})
-	mod := CompileProgram(program(
-		ast.TopDefinition{Name: "f", Sig: sig(nil), Body: body, Pub: true, Loc: loc},
-	))
-	w := findWord(mod, "f")
-	if !hasOpcode(w.Code, OpHANDLE_PUSH) {
-		t.Fatal("should emit HANDLE_PUSH")
-	}
-	if !hasOpcode(w.Code, OpHANDLE_POP) {
-		t.Fatal("should emit HANDLE_POP")
-	}
-	if !hasOpcode(w.Code, OpADD) {
-		t.Fatal("return clause should compile x + 1")
-	}
-}
-
-func TestHandleOpWithoutResumeDropsContinuation(t *testing.T) {
-	body := handleExpr(litInt(1), []ast.HandlerArm{
-		handlerArm("raise", []string{"e"}, "", litInt(0)),
-	})
-	mod := CompileProgram(program(
-		ast.TopDefinition{Name: "f", Sig: sig(nil), Body: body, Pub: true, Loc: loc},
-	))
-	w := findWord(mod, "f")
-	if !hasOpcode(w.Code, OpDROP) {
-		t.Fatal("should DROP continuation when no resumeName")
-	}
-}
-
-func TestHandleOpWithResumeBindsContinuation(t *testing.T) {
-	body := handleExpr(litInt(1), []ast.HandlerArm{
-		handlerArm("raise", []string{"e"}, "k",
-			apply(varRef("k"), []ast.Expr{litInt(0)})),
-	})
-	mod := CompileProgram(program(
-		ast.TopDefinition{Name: "f", Sig: sig(nil), Body: body, Pub: true, Loc: loc},
-	))
-	w := findWord(mod, "f")
-	if !hasOpcode(w.Code, OpRESUME) {
-		t.Fatal("should emit RESUME for k(0)")
-	}
-	if hasOpcode(w.Code, OpDROP) {
-		t.Fatal("should NOT drop continuation when resume is used")
-	}
-}
-
-func TestHandleBytecodeStructure(t *testing.T) {
-	body := handleExpr(litInt(42), []ast.HandlerArm{
-		handlerArm("return", []string{"r"}, "", varRef("r")),
-		handlerArm("raise", []string{"e"}, "", litInt(0)),
-	})
-	mod := CompileProgram(program(
-		ast.TopDefinition{Name: "f", Sig: sig(nil), Body: body, Pub: true, Loc: loc},
-	))
-	w := findWord(mod, "f")
-	pushIdx := indexOf(w.Code, OpHANDLE_PUSH)
-	popIdx := indexOf(w.Code, OpHANDLE_POP)
-	if pushIdx >= popIdx {
-		t.Fatal("HANDLE_PUSH should come before HANDLE_POP")
-	}
-	// HANDLE_POP should come before JMP
-	jmpIdx := -1
-	for i := popIdx; i < len(w.Code); i++ {
-		if w.Code[i] == OpJMP {
-			jmpIdx = i
-			break
+	params := map[int]int{}
+	for _, lam := range mod.Words {
+		if lam.Owner == "g" {
+			params[lam.NumParams]++
 		}
 	}
-	if popIdx >= jmpIdx {
-		t.Fatal("HANDLE_POP should come before JMP to end")
+	// The body takes nothing, the return arm its value, and the raise arm
+	// the message and the continuation.
+	if len(params) != 3 || params[0] != 1 || params[1] != 1 || params[2] != 1 {
+		t.Fatalf("parameters of the functions: %v", params)
 	}
 }
 
@@ -753,74 +671,6 @@ func TestPerformInternsOperationName(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("string table should contain operation name 'raise'")
-	}
-}
-
-func TestResumeEmitsResumeOpcode(t *testing.T) {
-	body := handleExpr(litInt(1), []ast.HandlerArm{
-		handlerArm("ask", nil, "k",
-			apply(varRef("k"), []ast.Expr{litInt(42)})),
-	})
-	mod := CompileProgram(program(
-		ast.TopDefinition{Name: "f", Sig: sig(nil), Body: body, Pub: true, Loc: loc},
-	))
-	w := findWord(mod, "f")
-	if !hasOpcode(w.Code, OpRESUME) {
-		t.Fatal("should emit RESUME")
-	}
-	resumeIdx := indexOf(w.Code, OpRESUME)
-	pushIdx := lastIndexOf(w.Code, OpPUSH_INT, resumeIdx)
-	if pushIdx >= resumeIdx {
-		t.Fatal("resume value should be pushed before RESUME")
-	}
-}
-
-func TestHandlerWithoutResumeNoResume(t *testing.T) {
-	body := handleExpr(litInt(1), []ast.HandlerArm{
-		handlerArm("raise", []string{"e"}, "", litInt(0)),
-	})
-	mod := CompileProgram(program(
-		ast.TopDefinition{Name: "f", Sig: sig(nil), Body: body, Pub: true, Loc: loc},
-	))
-	w := findWord(mod, "f")
-	if hasOpcode(w.Code, OpRESUME) {
-		t.Fatal("should NOT emit RESUME when no resumeName")
-	}
-}
-
-func TestSafeDivIntegration(t *testing.T) {
-	body := handleExpr(
-		apply(varRef("compute"), []ast.Expr{varRef("a"), varRef("b")}),
-		[]ast.HandlerArm{
-			handlerArm("return", []string{"x"}, "", varRef("x")),
-			handlerArm("raise", []string{"_err"}, "", litInt(0)),
-		},
-	)
-	mod := CompileProgram(program(
-		def("compute", []string{"a", "b"}, varRef("a"), true),
-		ast.TopDefinition{Name: "safe_div", Sig: sig([]string{"a", "b"}), Body: body, Pub: true, Loc: loc},
-	))
-	w := findWord(mod, "safe_div")
-	if w == nil {
-		t.Fatal("safe_div should exist")
-	}
-	if !hasOpcode(w.Code, OpHANDLE_PUSH) {
-		t.Fatal("should have HANDLE_PUSH")
-	}
-	if !hasOpcode(w.Code, OpCALL) {
-		t.Fatal("should CALL compute")
-	}
-	if !hasOpcode(w.Code, OpHANDLE_POP) {
-		t.Fatal("should have HANDLE_POP")
-	}
-	if !hasOpcode(w.Code, OpDROP) {
-		t.Fatal("should DROP continuation (no resume)")
-	}
-	if !hasOpcode(w.Code, OpRET) {
-		t.Fatal("should have RET")
-	}
-	if hasOpcode(w.Code, OpTRAP) {
-		t.Fatal("should have no TRAP")
 	}
 }
 

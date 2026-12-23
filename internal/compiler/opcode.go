@@ -111,11 +111,9 @@ const (
 	OpLIST_NEW32 byte = 0x6B
 
 	// Effect handling
-	OpHANDLE_PUSH    byte = 0x70
-	OpHANDLE_POP     byte = 0x71
+	OpHANDLE         byte = 0x70
+	OpHANDLE_END     byte = 0x71
 	OpEFFECT_PERFORM byte = 0x72
-	OpRESUME         byte = 0x73
-	OpRESUME_DISCARD byte = 0x74
 
 	// I/O
 	OpIO_PRINT byte = 0x90

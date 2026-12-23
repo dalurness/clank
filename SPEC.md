@@ -109,7 +109,9 @@ through calls, or through a callback. Higher-order functions are
 effect-polymorphic: `map : ([a], (a -> <e> b)) -> <e> [b]` propagates the
 callback's effect. Declaring more effects than you perform is allowed
 (`<> ⊆ <io>`); performing an undeclared effect is error **E401**. A `handle`
-that covers an operation discharges its effect from the row.
+with an arm for every operation of an effect discharges that effect from the
+row; if an arm is missing, the effect stays. Nothing runs `main` that could
+handle a user-defined effect, so `main` may not declare one (**E403**).
 
 `for` loops, `|>` pipelines, and every callback-taking builtin (`map`,
 `col.*`, `iter.*`, `ref-modify`, `spawn`, `select-wait`, ...) propagate the
@@ -135,15 +137,16 @@ both. Rules worth knowing:
   or a failed task, so `recv` and `await` do not add `exn`.
 - Registering a `srv.*` handler is pure; it runs under `srv.start`, and a
   raise inside it becomes a 500 response.
-- Not tracked: calling an unannotated lambda parameter
-  (`let ap = fn(f, x) => f(x)`) or a value of type `Any`. Annotate the
-  parameter to have its effects counted.
+- Not tracked: a function that has become an `Any` value, for example one read
+  out of an `Option` by an unannotated lambda.
+- A name in a row must be a built-in effect, a declared or imported one, or an
+  uppercase variable; anything else is error **E402**.
 
 Each effect operation takes exactly one parameter — for multiple values,
 declare a tuple type and perform with a tuple: `put : ((Str, Str)) -> ()`,
 `perform put(("k", "v"))`.
 
-Handlers interpret effects. The `return` clause transforms the final value. Operation clauses bind the operation's arguments, then the `resume` keyword, then a continuation identifier `k`. Use `k(value)` to resume the computation, or omit it to abort:
+Handlers interpret effects. The `return` arm transforms the final value; without it the value passes through. An operation arm binds the operation's argument, then `resume` and a name for the continuation. The arm's value is the value of the whole `handle`, so it must have the same type as the `return` arm:
 ```
 handle computation {
   return x -> result-expr,
@@ -152,9 +155,38 @@ handle computation {
 }
 ```
 
-An effect performed inside a callback of a library function (`map`, `iter.map`, `col.sortby`, …) or in the body of a `for` loop ends that function or loop as soon as a handler outside it takes over. Aborting works as usual; calling `k` there stops the program with E026.
+`k(value)` runs the rest of the computation, with `value` as the result of the `perform`, and returns what the `handle` would: the result of the `return` arm. `k` is an ordinary function, so an arm can do work after it, call it many times, pass it on, or return it. The handler stays in force while the rest runs:
 
-Note: `k(value)` transfers control back into the handled computation — it does not return a value to the handler arm. The result of the entire `handle` expression flows through the `return` clause. To perform side effects before resuming, use `let ... in`: `let _ = print("log") in k(value)`.
+```
+effect gen { yield : Int -> () }
+collect : (f: () -> <gen, E> ()) -> <E> [Int] =
+  handle f() { return _ -> [], yield v resume k -> [v] ++ k(()) }
+
+effect amb { flip : () -> Bool }
+all : (f: () -> <amb, E> A) -> <E> [A] =
+  handle f() { return x -> [x], flip _ resume k -> k(true) ++ k(false) }
+```
+
+State is a handler whose arms return functions of the state:
+
+```
+effect st { get : () -> Int, put : Int -> () }
+run : (s: Int, f: () -> <st, E> Int) -> <E> Int = {
+  let g = handle f() {
+    return x -> fn(_) => x,
+    get _ resume k -> fn(s) => k(s)(s),
+    put v resume k -> fn(_) => k(())(v)
+  }
+  g(s)
+}
+```
+
+`for` loops, `map`, `filter`, `fold` and `flat-map` can be resumed into. Resuming twice into a loop over an iterator does not rewind the iterator. Any other library function that takes a callback (`col.sortby`, `iter.map`, …) stops when its callback performs an effect that is handled outside it: aborting works as usual, but calling `k` stops the program with E026.
+
+A task started by `spawn` does not see the handlers around it; handle its
+effects inside the task.
+
+`perform op(arg)` takes exactly one call, so it can be part of a larger expression: `perform get(()) + 1`.
 
 ### 3.2 Records
 Structural key-value maps with row polymorphism:

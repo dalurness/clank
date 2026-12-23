@@ -114,11 +114,9 @@ func OpcodeRegistry() []OpcodeEntry {
 		{"RECORD_HAS", OpRECORD_HAS, "collection"},
 
 		// Effect handling (0x70-0x74)
-		{"HANDLE_PUSH", OpHANDLE_PUSH, "effect"},
-		{"HANDLE_POP", OpHANDLE_POP, "effect"},
+		{"HANDLE", OpHANDLE, "effect"},
+		{"HANDLE_END", OpHANDLE_END, "effect"},
 		{"EFFECT_PERFORM", OpEFFECT_PERFORM, "effect"},
-		{"RESUME", OpRESUME, "effect"},
-		{"RESUME_DISCARD", OpRESUME_DISCARD, "effect"},
 
 		// I/O (0x90)
 		{"IO_PRINT", OpIO_PRINT, "io"},

@@ -331,72 +331,33 @@ performed, the VM searches the handler stack for a matching handler.
 
 | Opcode | Hex  | Operand | Stack Effect | Description |
 |--------|------|---------|--------------|-------------|
-| `HANDLE_PUSH` | 0x70 | u16:effect_id, u32:handler_offset | ( -- ) | Install handler frame |
-| `HANDLE_POP` | 0x71 | — | ( -- ) | Remove topmost handler frame |
+| `HANDLE` | 0x70 | u8:tail, u8:arms, then per arm u16:operation_name, u8:parameters | (arms.. return body -- result) | Run body under handlers |
+| `HANDLE_END` | 0x71 | — | (value -- result) | Body finished: remove its handlers, call the return arm |
 | `EFFECT_PERFORM` | 0x72 | u16:effect_id, u8:op_idx | (args.. -- results..) | Perform effect operation |
-| `RESUME` | 0x73 | — | (value -- ) | Resume captured continuation |
-| `RESUME_DISCARD` | 0x74 | — | ( -- ) | Discard continuation (abort) |
 
-#### Handler Frame Structure
+The arms, the return arm and the body are compiled as closures. `HANDLE`
+pushes a call frame for the handler, then one handler frame per arm with the
+effect's id, the arm's closure and the depths of the data, call and handler
+stacks, and calls the body. In tail position the handler's call frame takes the
+place of the current one.
 
-```
-handler_frame:
-  effect_id     u16    — which effect this handles
-  return_clause u16    — bytecode offset for return clause
-  op_clauses    array  — (op_idx → bytecode_offset) for each operation
-  saved_stack   ptr    — stack pointer at handler installation
-  continuation  ptr    — saved return address (for resume)
-```
+When `EFFECT_PERFORM(eid)` executes:
 
-#### Effect Dispatch Semantics
+1. Find the nearest handler frame for `eid`; **trap** if there is none.
+2. Move everything above the handler's depths (values, call frames and
+   handlers, the handler's own included) into a continuation value.
+3. Call the arm with the operation's argument and the continuation. Its
+   result is the result of the `handle` expression.
 
-When `EFFECT_PERFORM(eid, op)` executes:
+A continuation is a function of one argument. Calling it copies the saved
+stacks on top of the current ones, with the argument as the result of the
+effect operation; when the body ends, its result goes through the return arm
+to the caller of the continuation. Copying is what lets it be called more
+than once. An arm that never calls it aborts the computation.
 
-1. Walk the handler stack from top to bottom
-2. Find the first frame where `effect_id == eid`
-3. If not found: **trap** (unhandled effect)
-4. Capture the continuation: save the current data stack (above the
-   handler's `saved_stack`) and the return stack frames above the handler
-5. Push the continuation as a value (for `resume` parameter)
-6. Push the operation's arguments
-7. Jump to `op_clauses[op]` in the handler
-
-When `RESUME` executes:
-
-1. Pop the continuation value and the resume argument
-2. Restore the saved stack and return frames
-3. Push the resume argument as the "return value" of the effect operation
-4. Continue execution from where the effect was performed
-
-When `RESUME_DISCARD` executes:
-
-1. Pop and discard the continuation
-2. Continue in the handler (used for abort/fail semantics)
-
-#### Example: `handle (div n d) { return x -> some x, raise _ resume _ -> none }`
-
-```
-# Install handler for exn effect
-HANDLE_PUSH exn_id, handler_code
-# Execute body
-LOCAL_GET 0           # n
-LOCAL_GET 1           # d
-CALL div_word_id
-# Return clause (reached if body completes normally)
-HANDLE_POP
-CALL some_word_id     # wrap in Some
-JMP end
-
-handler_code:
-# op clause for raise (op_idx=0)
-.op_raise:
-  DROP                # discard error value (_)
-  DROP                # discard continuation (_)
-  CALL none_word_id   # push None
-  # falls through to end
-
-end:
-```
+`for` loops, `map`, `filter`, `fold` and `flat-map` keep their progress in a
+call frame, so a continuation can include them. Other library functions run
+callbacks in a nested VM loop that can't be saved: resuming there is E026.
 
 ### 4.12 Module Loading
 
@@ -547,26 +508,10 @@ Async iterator protocol with dedicated opcodes for hot-path performance
 
 #### `for` Loop Compilation
 
-```
-for x in expr { body }
-```
-
-compiles to:
-
-```
-<eval expr>                     # push Iterator
-HANDLE_PUSH exn_id, iter_done   # install IterDone handler
-loop_top:
-  ITER_NEXT                     # (Iter -- Iter value)
-  LOCAL_SET x_idx
-  <body>
-  JMP loop_top
-iter_done:                      # handler clause for IterDone
-  DROP                          # discard exception value
-  DROP                          # discard continuation
-  HANDLE_POP
-  ITER_CLOSE                    # cleanup
-```
+`for` compiles its body to a closure and calls the VM's own loop word, which
+`map`, `filter`, `fold` and `flat-map` share. The loop keeps its progress in a
+call frame rather than in a nested VM loop, so an effect performed in the body
+can be resumed (§4.11).
 
 ### 4.21 STM Control (TASK-088)
 
@@ -655,7 +600,7 @@ Every trap emits a JSON diagnostic:
 | E023 | MATCH_FAIL | No arm of a match matched the value | — |
 | E024 | PROGRAM_LIMIT | Program exceeds a limit of the bytecode format; reported before it runs | — |
 | E025 | ASSERT_FAILED | `assert` or `assert-eq` failed; never delivered to handlers | — |
-| E026 | RESUME_IN_BUILTIN | `resume` into a callback of a library function or `for` loop, which stopped when the effect was performed | — |
+| E026 | RESUME_IN_BUILTIN | `resume` into a callback of a library function, which stopped when the effect was performed | — |
 
 ---
 
@@ -878,26 +823,11 @@ Bytecode (word ID 259):
 0000  LOCAL_SET 1              # b → local 1
 0002  LOCAL_SET 0              # a → local 0
 
-# Install handler
-0004  HANDLE_PUSH exn_id, handler_at_0014
-
-# Body: div(a, b)
-0007  LOCAL_GET 0
-0009  LOCAL_GET 1
-000B  CALL <div_id>
-
-# Return clause: some(result)
-000D  HANDLE_POP
-000E  UNION_NEW 0, 1          # Some(result)
-0010  RET
-
-# Handler clauses
-handler_at_0014:
-# raise handler: (error_val, continuation)
-0014  DROP                    # discard continuation
-0015  DROP                    # discard error value (_)
-0016  UNION_NEW 1, 0          # None
-0019  RET
+CLOSURE raise_arm, 0
+CLOSURE return_arm, 0
+CLOSURE body, 2               # captures a and b
+HANDLE [raise: 1 parameter]
+RET
 ```
 
 ### 7.5 Closure Example
@@ -945,7 +875,7 @@ adder_body:
 | 0x48–0x49 | Local variables | 2 | TASK-009 |
 | 0x50–0x60 | Heap/compound values | 15 | TASK-009 |
 | 0x62–0x67 | Strings | 6 | TASK-009 |
-| 0x70–0x74 | Effect dispatch | 5 | TASK-009 |
+| 0x70–0x72 | Effect dispatch | 3 | TASK-009 |
 | 0x80–0x82 | Module loading | 3 | TASK-009 |
 | 0x88–0x8C | Type/runtime checks | 5 | TASK-009 |
 | 0x90–0x95 | I/O primitives | 6 | TASK-009 |
@@ -1041,11 +971,9 @@ Authoritative per-opcode registry. All hex assignments are final.
 | 0x65 | STR_JOIN | — | 4.10 |
 | 0x66 | STR_TRIM | — | 4.10 |
 | 0x67 | TO_STR | — | 4.10 |
-| 0x70 | HANDLE_PUSH | u16:effect_id, u32:handler_offset | 4.11 |
-| 0x71 | HANDLE_POP | — | 4.11 |
+| 0x70 | HANDLE | u8:tail, u8:arms, then per arm u16:operation_name, u8:parameters | 4.11 |
+| 0x71 | HANDLE_END | — | 4.11 |
 | 0x72 | EFFECT_PERFORM | u16:effect_id, u8:op_idx | 4.11 |
-| 0x73 | RESUME | — | 4.11 |
-| 0x74 | RESUME_DISCARD | — | 4.11 |
 | 0x80 | MOD_LOAD | u16:mod_name_idx | 4.12 |
 | 0x81 | MOD_CALL | u16:mod_id, u16:word_id | 4.12 |
 | 0x82 | MOD_IMPORT | u16:mod_id, u16:word_id, u16:local_id | 4.12 |

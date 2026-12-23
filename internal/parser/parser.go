@@ -970,8 +970,6 @@ func (p *parser) parseExpr() ast.Expr {
 		return p.parseMatch()
 	case p.at(token.Keyword, "for"):
 		return p.parseFor()
-	case p.at(token.Keyword, "perform"):
-		return p.parsePerform()
 	case p.at(token.Keyword, "handle"):
 		return p.parseHandle()
 	case p.at(token.Keyword, "clone"):
@@ -1199,7 +1197,16 @@ func (p *parser) parseForBody() ast.Expr {
 
 func (p *parser) parsePerform() ast.Expr {
 	loc := p.expect(token.Keyword, "perform").Loc
-	expr := p.parsePipeExpr()
+	// Takes the operation and one argument list, like a call: the rest of
+	// `perform get(()) + 1` or `perform get(()).name` works on the result.
+	expr := p.parseAtom()
+	for p.at(token.Delim, ".") {
+		p.advance()
+		expr = ast.ExprFieldAccess{Object: expr, Field: p.expectIdentOrKeyword(), Loc: expr.ExprLoc()}
+	}
+	if p.at(token.Delim, "(") && p.callParenOnSameLine() {
+		expr = ast.ExprApply{Fn: expr, Args: p.parseCallArgs(), Loc: expr.ExprLoc()}
+	}
 	return ast.ExprPerform{Expr: expr, Loc: loc}
 }
 
@@ -1536,22 +1543,26 @@ func (p *parser) callParenOnSameLine() bool {
 	return p.peek().Loc.Line == prevLine
 }
 
+func (p *parser) parseCallArgs() []ast.Expr {
+	p.expect(token.Delim, "(")
+	var args []ast.Expr
+	if !p.at(token.Delim, ")") {
+		args = append(args, p.parseExpr())
+		for p.at(token.Delim, ",") {
+			p.advance()
+			args = append(args, p.parseExpr())
+		}
+	}
+	p.expect(token.Delim, ")")
+	return args
+}
+
 // Level 9-10: f(args), expr.field
 func (p *parser) parsePostfixExpr() ast.Expr {
 	expr := p.parseAtom()
 	for {
 		if p.at(token.Delim, "(") && p.callParenOnSameLine() {
-			p.advance()
-			var args []ast.Expr
-			if !p.at(token.Delim, ")") {
-				args = append(args, p.parseExpr())
-				for p.at(token.Delim, ",") {
-					p.advance()
-					args = append(args, p.parseExpr())
-				}
-			}
-			p.expect(token.Delim, ")")
-			expr = ast.ExprApply{Fn: expr, Args: args, Loc: expr.ExprLoc()}
+			expr = ast.ExprApply{Fn: expr, Args: p.parseCallArgs(), Loc: expr.ExprLoc()}
 		} else if p.at(token.Delim, ".") {
 			p.advance()
 			field := p.expectIdentOrKeyword()
@@ -1728,6 +1739,9 @@ func (p *parser) parseAtom() ast.Expr {
 
 	// Keyword expressions (match, if, etc.) are valid atoms so they can
 	// appear as operands:  4 + match v { ... }
+	if p.at(token.Keyword, "perform") {
+		return p.parsePerform()
+	}
 	if t.Tag == token.Keyword && exprKeywords[t.Value] {
 		return p.parseExpr()
 	}
