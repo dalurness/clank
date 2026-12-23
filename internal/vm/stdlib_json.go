@@ -1,9 +1,13 @@
 package vm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // ── JSON (json.*) ──
@@ -28,11 +32,43 @@ func (vm *VM) builtinJsonDec() error {
 		return err
 	}
 	var raw interface{}
-	if jsonErr := json.Unmarshal([]byte(s), &raw); jsonErr != nil {
+	if jsonErr := decodeJSON(s, &raw); jsonErr != nil {
 		return vm.raiseOrTrap("E901", fmt.Sprintf("json.dec: %v", jsonErr))
 	}
-	vm.push(goToValue(raw))
+	v, convErr := goToValue(raw)
+	if convErr != nil {
+		return vm.raiseOrTrap("E901", fmt.Sprintf("json.dec: %v", convErr))
+	}
+	vm.push(v)
 	return nil
+}
+
+// decodeJSON is json.Unmarshal with numbers kept as written, because decoding
+// them as float64 would round integers beyond 2^53.
+func decodeJSON(s string, out *interface{}) error {
+	var whole json.RawMessage
+	if err := json.Unmarshal([]byte(s), &whole); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(whole))
+	dec.UseNumber()
+	return dec.Decode(out)
+}
+
+// jsonNumber converts a JSON number: whole numbers in range become Int, all
+// others Rat. A number too large even for Rat is an error.
+func jsonNumber(n json.Number) (Value, error) {
+	if i, err := strconv.ParseInt(n.String(), 10, 64); err == nil {
+		return ValInt(int(i)), nil
+	}
+	f, err := n.Float64()
+	if err != nil {
+		return Value{}, fmt.Errorf("number %s is out of range", n)
+	}
+	if f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63 && strings.ContainsAny(n.String(), ".eE") {
+		return ValInt(int(f)), nil
+	}
+	return ValRat(f), nil
 }
 
 func (vm *VM) builtinJsonGet() error {
@@ -456,35 +492,35 @@ func jsonRenderable(v Value) bool {
 	return false
 }
 
-func goToValue(v interface{}) Value {
-	if v == nil {
-		return ValUnit()
-	}
+func goToValue(v interface{}) (Value, error) {
 	switch val := v.(type) {
-	case float64:
-		if val == float64(int(val)) && val >= -9.2e18 && val <= 9.2e18 {
-			return ValInt(int(val))
-		}
-		return ValRat(val)
+	case nil:
+		return ValUnit(), nil
+	case json.Number:
+		return jsonNumber(val)
 	case bool:
-		return ValBool(val)
+		return ValBool(val), nil
 	case string:
-		return ValStr(val)
+		return ValStr(val), nil
 	case []interface{}:
 		items := make([]Value, len(val))
 		for i, el := range val {
-			items[i] = goToValue(el)
+			var err error
+			if items[i], err = goToValue(el); err != nil {
+				return Value{}, err
+			}
 		}
-		return ValList(items)
+		return ValList(items), nil
 	case map[string]interface{}:
-		fields := make(map[string]Value)
-		var order []string
-		for k, v := range val {
-			order = append(order, k)
-			fields[k] = goToValue(v)
+		fields := make(map[string]Value, len(val))
+		for k, el := range val {
+			field, err := goToValue(el)
+			if err != nil {
+				return Value{}, err
+			}
+			fields[k] = field
 		}
-		sort.Strings(order)
-		return ValRecord(fields, order)
+		return ValRecord(fields, sortedKeys(fields)), nil
 	}
-	return ValStr(fmt.Sprintf("%v", v))
+	return Value{}, fmt.Errorf("unexpected decoded type %T", v)
 }

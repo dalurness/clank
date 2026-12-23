@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/dalurness/clank/internal/ast"
@@ -820,5 +821,34 @@ func TestSafeDivIntegration(t *testing.T) {
 	}
 	if hasOpcode(w.Code, OpTRAP) {
 		t.Fatal("should have no TRAP")
+	}
+}
+
+func TestIntegerLiteralU64(t *testing.T) {
+	mod := CompileProgram(program(def("f", nil, litInt(5000000000), true)))
+	want := []byte{OpPUSH_INT64, 0, 0, 0, 1, 0x2A, 0x05, 0xF2, 0x00, OpRET}
+	if got := findWord(mod, "f").Code; !bytes.Equal(got, want) {
+		t.Fatalf("got % X, want % X", got, want)
+	}
+}
+
+// An arm that matches anything needs no test, no jump and no failure trap.
+func TestCatchAllArmHasNoOverhead(t *testing.T) {
+	body := ast.ExprMatch{Subject: litInt(1), Arms: []ast.MatchArm{{Pattern: ast.PatVar{Name: "x"}, Body: varRef("x")}}}
+	mod := CompileProgram(program(def("f", nil, body, true)))
+	want := []byte{OpPUSH_INT, 1, OpLOCAL_SET, 0, OpLOCAL_GET, 0, OpLOCAL_SET, 1, OpLOCAL_GET, 1, OpRET}
+	if got := findWord(mod, "f").Code; !bytes.Equal(got, want) {
+		t.Fatalf("got % X, want % X", got, want)
+	}
+}
+
+func TestTooManyTupleElementsIsReported(t *testing.T) {
+	elems := make([]ast.Expr, 256)
+	for i := range elems {
+		elems[i] = litInt(0)
+	}
+	mod := CompileProgram(program(def("f", nil, ast.ExprTuple{Elements: elems}, true)))
+	if mod.Err == nil || mod.Err.Code != "E024" {
+		t.Fatalf("got %v, want E024", mod.Err)
 	}
 }

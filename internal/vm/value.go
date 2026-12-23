@@ -360,6 +360,9 @@ func heapToString(o *HeapObject) string {
 
 // ValuesEqual checks structural equality of two values.
 func ValuesEqual(a, b Value) bool {
+	if isNumber(a) && isNumber(b) && a.Tag != b.Tag {
+		return compareNumbers(a, b) == 0
+	}
 	if a.Tag != b.Tag {
 		return false
 	}

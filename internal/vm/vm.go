@@ -2,9 +2,9 @@ package vm
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 	"sync"
 
@@ -15,6 +15,9 @@ import (
 const (
 	maxCallDepth = 10000
 	maxLocals    = 256
+
+	// maxShownSubject caps the value printed when no match arm matches.
+	maxShownSubject = 200
 )
 
 // VMTrap is a runtime error raised by the VM.
@@ -215,6 +218,9 @@ func (vm *VM) spawnTaskVM(task *taskState) *VM {
 
 // Run executes the module's entry word.
 func (vm *VM) Run() (*Value, error) {
+	if compileErr := vm.module.Err; compileErr != nil {
+		return nil, &VMTrap{Code: compileErr.Code, Message: compileErr.Message, Loc: compileErr.Loc}
+	}
 	if vm.module.EntryWordID == nil {
 		return nil, &VMTrap{Code: "E010", Message: "no main word found"}
 	}
@@ -352,6 +358,10 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 	case compiler.OpPUSH_INT32:
 		vm.push(ValInt(int(vm.readU32(code))))
 
+	case compiler.OpPUSH_INT64:
+		vm.push(ValInt(int(int64(binary.BigEndian.Uint64(code[vm.ip:])))))
+		vm.ip += 8
+
 	case compiler.OpPUSH_TRUE:
 		vm.push(ValBool(true))
 
@@ -365,6 +375,10 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		idx := vm.readU16(code)
 		vm.push(ValStr(vm.strings[idx]))
 
+	case compiler.OpPUSH_STR32:
+		idx := vm.readU32(code)
+		vm.push(ValStr(vm.strings[idx]))
+
 	case compiler.OpPUSH_BYTE:
 		vm.push(ValByte(vm.readU8(code)))
 
@@ -374,74 +388,26 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 
 	// ── Arithmetic ──
 	case compiler.OpADD:
-		return vm.binaryArith(func(a, b float64) float64 { return a + b })
+		return vm.binaryArith('+')
 	case compiler.OpSUB:
-		return vm.binaryArith(func(a, b float64) float64 { return a - b })
+		return vm.binaryArith('-')
 	case compiler.OpMUL:
-		return vm.binaryArith(func(a, b float64) float64 { return a * b })
-
+		return vm.binaryArith('*')
 	case compiler.OpDIV:
-		b, err := vm.pop()
-		if err != nil {
-			return err
-		}
-		a, err := vm.pop()
-		if err != nil {
-			return err
-		}
-		bv, ok := NumericValue(b)
-		if !ok {
-			return vm.trap("E002", "DIV: expected numeric type")
-		}
-		if bv == 0 {
-			if !vm.doRaise("division by zero") {
-				return vm.trap("E003", "division by zero")
-			}
-			return nil
-		}
-		av, _ := NumericValue(a)
-		if a.Tag == TagINT && b.Tag == TagINT {
-			// Int / Int -> truncated Int
-			vm.push(ValInt(int(math.Trunc(av / bv))))
-		} else {
-			vm.push(ValRat(av / bv))
-		}
-
+		return vm.binaryArith('/')
 	case compiler.OpMOD:
-		b, err := vm.pop()
-		if err != nil {
-			return err
-		}
-		a, err := vm.pop()
-		if err != nil {
-			return err
-		}
-		bv, ok := NumericValue(b)
-		if !ok {
-			return vm.trap("E002", "MOD: expected numeric type")
-		}
-		if bv == 0 {
-			if !vm.doRaise("division by zero (mod)") {
-				return vm.trap("E003", "division by zero (mod)")
-			}
-			return nil
-		}
-		av, _ := NumericValue(a)
-		vm.push(ValInt(int(av) % int(bv)))
+		return vm.binaryArith('%')
 
 	case compiler.OpNEG:
 		a, err := vm.pop()
 		if err != nil {
 			return err
 		}
-		switch a.Tag {
-		case TagINT:
-			vm.push(ValInt(-a.IntVal))
-		case TagRAT:
-			vm.push(ValRat(-a.RatVal))
-		default:
-			return vm.trap("E002", "NEG: expected numeric type")
+		result, err := vm.negate(a)
+		if err != nil {
+			return err
 		}
+		vm.push(result)
 
 	// ── Comparison ──
 	case compiler.OpEQ:
@@ -455,32 +421,13 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		vm.push(ValBool(!ValuesEqual(a, b)))
 
 	case compiler.OpLT:
-		b, _ := vm.pop()
-		a, _ := vm.pop()
-		av, _ := NumericValue(a)
-		bv, _ := NumericValue(b)
-		vm.push(ValBool(av < bv))
-
+		return vm.compareOp(func(c int) bool { return c < 0 })
 	case compiler.OpGT:
-		b, _ := vm.pop()
-		a, _ := vm.pop()
-		av, _ := NumericValue(a)
-		bv, _ := NumericValue(b)
-		vm.push(ValBool(av > bv))
-
+		return vm.compareOp(func(c int) bool { return c > 0 })
 	case compiler.OpLTE:
-		b, _ := vm.pop()
-		a, _ := vm.pop()
-		av, _ := NumericValue(a)
-		bv, _ := NumericValue(b)
-		vm.push(ValBool(av <= bv))
-
+		return vm.compareOp(func(c int) bool { return c <= 0 })
 	case compiler.OpGTE:
-		b, _ := vm.pop()
-		a, _ := vm.pop()
-		av, _ := NumericValue(a)
-		bv, _ := NumericValue(b)
-		vm.push(ValBool(av >= bv))
+		return vm.compareOp(func(c int) bool { return c >= 0 })
 
 	// ── Logic ──
 	case compiler.OpAND:
@@ -513,12 +460,23 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		vm.push(ValBool(!a))
 
 	// ── Control Flow ──
+	case compiler.OpMATCH_FAIL:
+		subject, err := vm.pop()
+		if err != nil {
+			return err
+		}
+		shown := []rune(ValueToString(subject))
+		if len(shown) > maxShownSubject {
+			shown = append(shown[:maxShownSubject], []rune("...")...)
+		}
+		return vm.trap("E023", "no match arm matches the value "+string(shown))
+
 	case compiler.OpJMP:
-		offset := vm.readU16(code)
+		offset := vm.readU32(code)
 		vm.ip += int(offset)
 
 	case compiler.OpJMP_IF:
-		offset := vm.readU16(code)
+		offset := vm.readU32(code)
 		cond, err := vm.popBool()
 		if err != nil {
 			return err
@@ -528,7 +486,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		}
 
 	case compiler.OpJMP_UNLESS:
-		offset := vm.readU16(code)
+		offset := vm.readU32(code)
 		cond, err := vm.popBool()
 		if err != nil {
 			return err
@@ -588,34 +546,20 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 
 	// ── Local Variables ──
 	case compiler.OpLOCAL_GET:
-		idx := int(vm.readU8(code))
-		frame := vm.currentFrame()
-		for len(frame.Locals) <= idx {
-			frame.Locals = append(frame.Locals, ValUnit())
-		}
-		vm.push(frame.Locals[idx])
+		vm.localGet(int(vm.readU8(code)))
+	case compiler.OpLOCAL_GET16:
+		vm.localGet(int(vm.readU16(code)))
 
 	case compiler.OpLOCAL_SET:
-		idx := int(vm.readU8(code))
-		frame := vm.currentFrame()
-		for len(frame.Locals) <= idx {
-			frame.Locals = append(frame.Locals, ValUnit())
-		}
-		v, err := vm.pop()
-		if err != nil {
-			return err
-		}
-		frame.Locals[idx] = v
+		return vm.localSet(int(vm.readU8(code)))
+	case compiler.OpLOCAL_SET16:
+		return vm.localSet(int(vm.readU16(code)))
 
 	// ── Heap / Compound Values ──
 	case compiler.OpLIST_NEW:
-		count := int(vm.readU8(code))
-		items := make([]Value, count)
-		for i := count - 1; i >= 0; i-- {
-			v, _ := vm.pop()
-			items[i] = v
-		}
-		vm.push(ValList(items))
+		vm.newList(int(vm.readU8(code)))
+	case compiler.OpLIST_NEW32:
+		vm.newList(int(vm.readU32(code)))
 
 	case compiler.OpLIST_LEN:
 		list, err := vm.popList()
@@ -986,7 +930,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 	// ── Effect Handlers ──
 	case compiler.OpHANDLE_PUSH:
 		effectID := int(vm.readU16(code))
-		handlerOffset := int(vm.readU16(code))
+		handlerOffset := int(vm.readU32(code))
 		groupIdx := int(vm.readU8(code))
 		groupBase := len(vm.handlerStack) - groupIdx
 		vm.handlerStack = append(vm.handlerStack, HandlerFrame{
@@ -1802,7 +1746,7 @@ func (vm *VM) dispatchBuiltin(wordID int) error {
 		return vm.trap("E020", "STM retry: no alternative branch (single-threaded runtime)")
 
 	// Cmp builtins
-	case 230, 231, 232: // cmp$Int, cmp$Rat, cmp$Str
+	case 230, 231, 232, 243, 256, 257: // cmp for primitives, records, lists, tuples
 		return vm.builtinCmp()
 
 	// Show/Eq/Clone for records
@@ -1812,8 +1756,6 @@ func (vm *VM) dispatchBuiltin(wordID int) error {
 		return vm.builtinEqRecord()
 	case 242:
 		return vm.builtinCloneRecord()
-	case 243:
-		return vm.builtinCmpRecord()
 	case 244: // default$Record
 		vm.pop()
 		vm.push(ValRecord(make(map[string]Value), nil))
@@ -1836,10 +1778,6 @@ func (vm *VM) dispatchBuiltin(wordID int) error {
 		return vm.builtinCloneTuple()
 
 	// Cmp for lists/tuples
-	case 256:
-		return vm.builtinCmpList()
-	case 257:
-		return vm.builtinCmpTuple()
 
 	// Clone Ref/TVar
 	case 258:
@@ -2363,37 +2301,33 @@ func (vm *VM) currentFrame() *CallFrame {
 	return vm.topFrame
 }
 
-// ── Arithmetic helper ──
+func (vm *VM) newList(count int) {
+	items := make([]Value, count)
+	for i := count - 1; i >= 0; i-- {
+		v, _ := vm.pop()
+		items[i] = v
+	}
+	vm.push(ValList(items))
+}
 
-func (vm *VM) binaryArith(fn func(a, b float64) float64) error {
-	b, err := vm.pop()
+func (vm *VM) localGet(idx int) {
+	frame := vm.currentFrame()
+	for len(frame.Locals) <= idx {
+		frame.Locals = append(frame.Locals, ValUnit())
+	}
+	vm.push(frame.Locals[idx])
+}
+
+func (vm *VM) localSet(idx int) error {
+	frame := vm.currentFrame()
+	for len(frame.Locals) <= idx {
+		frame.Locals = append(frame.Locals, ValUnit())
+	}
+	v, err := vm.pop()
 	if err != nil {
 		return err
 	}
-	a, err := vm.pop()
-	if err != nil {
-		return err
-	}
-	av, aok := NumericValue(a)
-	bv, bok := NumericValue(b)
-	if !aok || !bok {
-		return vm.trap("E002", "expected numeric type")
-	}
-	if a.Tag == TagRAT || b.Tag == TagRAT {
-		result := fn(av, bv)
-		if math.IsInf(result, 0) || math.IsNaN(result) {
-			return vm.trap("E003", "arithmetic overflow (rational)")
-		}
-		vm.push(ValRat(result))
-	} else {
-		result := fn(av, bv)
-		intResult := int(result)
-		// Overflow check: verify the float64 round-trip is exact and within int range
-		if result != float64(intResult) || result > 9.2e18 || result < -9.2e18 {
-			return vm.trap("E003", "integer overflow")
-		}
-		vm.push(ValInt(intResult))
-	}
+	frame.Locals[idx] = v
 	return nil
 }
 
@@ -2497,7 +2431,9 @@ func (vm *VM) trap(code, message string) *VMTrap {
 	var loc token.Loc
 	if vm.currentWord != nil {
 		word = vm.currentWord.Name
-		loc = vm.currentWord.LocAt(vm.ip)
+		// ip is already past the failing instruction, so step back into it:
+		// the next one may belong to another line.
+		loc = vm.currentWord.LocAt(max(vm.ip-1, 0))
 	}
 	return &VMTrap{Code: code, Message: message, Word: word, Offset: vm.ip, Loc: loc}
 }

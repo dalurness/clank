@@ -524,15 +524,17 @@ func (vm *VM) builtinIterSum() error {
 	if err != nil {
 		return err
 	}
-	sum := 0
+	sum := ValInt(0)
 	for {
 		v := vm.iterNext(srcIter, srcVal)
 		if v == nil {
 			break
 		}
-		sum += numVal(*v)
+		if sum, err = vm.arith('+', sum, *v); err != nil {
+			return err
+		}
 	}
-	vm.push(ValInt(sum))
+	vm.push(sum)
 	return nil
 }
 
@@ -754,40 +756,13 @@ func (vm *VM) builtinIterNth() error {
 	return nil
 }
 
-func (vm *VM) builtinIterMin() error {
-	iterVal, _ := vm.pop()
-	srcIter, srcVal, err := vm.extractIter(iterVal)
-	if err != nil {
-		return err
-	}
-	someTag, err := vm.findVariantTag("Some")
-	if err != nil {
-		return err
-	}
-	noneTag, err := vm.findVariantTag("None")
-	if err != nil {
-		return err
-	}
-	var min *Value
-	for {
-		v := vm.iterNext(srcIter, srcVal)
-		if v == nil {
-			break
-		}
-		if min == nil || valLess(*v, *min) {
-			cp := *v
-			min = &cp
-		}
-	}
-	if min == nil {
-		vm.push(ValUnion(noneTag, nil))
-	} else {
-		vm.push(ValUnion(someTag, []Value{*min}))
-	}
-	return nil
-}
+func (vm *VM) builtinIterMin() error { return vm.iterExtreme(-1) }
 
-func (vm *VM) builtinIterMax() error {
+func (vm *VM) builtinIterMax() error { return vm.iterExtreme(1) }
+
+// iterExtreme pushes Some of the first smallest (sign -1) or largest (sign 1)
+// value of an iterator, or None when it is empty.
+func (vm *VM) iterExtreme(sign int) error {
 	iterVal, _ := vm.pop()
 	srcIter, srcVal, err := vm.extractIter(iterVal)
 	if err != nil {
@@ -801,21 +776,28 @@ func (vm *VM) builtinIterMax() error {
 	if err != nil {
 		return err
 	}
-	var max *Value
+	var best *Value
 	for {
 		v := vm.iterNext(srcIter, srcVal)
 		if v == nil {
 			break
 		}
-		if max == nil || valLess(*max, *v) {
-			cp := *v
-			max = &cp
+		if best != nil {
+			c, err := vm.compareValues(*v, *best)
+			if err != nil {
+				return err
+			}
+			if c*sign <= 0 {
+				continue
+			}
 		}
+		next := *v
+		best = &next
 	}
-	if max == nil {
+	if best == nil {
 		vm.push(ValUnion(noneTag, nil))
 	} else {
-		vm.push(ValUnion(someTag, []Value{*max}))
+		vm.push(ValUnion(someTag, []Value{*best}))
 	}
 	return nil
 }

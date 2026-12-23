@@ -15,6 +15,10 @@ comment     = '#' ... newline
 
 Primitives: `Int` (64-bit signed, overflow traps), `Rat` (IEEE 754 double, overflow traps), `Bool`, `Str` (UTF-8), `Byte`, `()` (unit).
 
+`Int` arithmetic is exact over the full 64-bit range; `/` truncates toward zero and `%` takes the sign of the dividend. If either operand is a `Rat`, so is the result. A literal outside the `Int` range is a parse error.
+
+Ordering: `<`, `>`, `<=`, `>=`, `cmp`, `col.sort`, `col.min`/`col.max` and `iter.min`/`iter.max` share one order. Numbers compare by exact value, also between `Int` and `Rat` (`1 == 1.0` is `true`); strings compare by bytes; `false < true`; tuples and lists compare element by element, and a list that is a prefix of another comes first; records compare field by field in name order; variants use their `Ord` impl. Comparing values that have no order, such as a `Str` with an `Int`, traps.
+
 Compounds: `[T]` (list), `(T, U)` (tuple), `{k: T}` (record), `T | U` (tagged union), `T -> <E> U` (function with effects E).
 
 Functions are curried: `(A, B) -> C` in type position means `A -> (B -> C)`, matching `fn(a, b)` lambdas and `f(x, y)` calls. Partial application (`f(x)`) and over-application of a curried chain (`g(x, y)` where `g : A -> (B -> C)`) both work. A function taking an actual tuple is written `((A, B)) -> C` and called `f((x, y))`. In multi-arg annotations, effects attach to the last arrow: `(A, B) -> <io> C` is `A -> (B -> <io> C)`.
@@ -195,8 +199,9 @@ literals, variables, tuples, records, variants, lists, and `_`; all of
 them nest, so `Some(true)`, `Ok("done")`, and `Some([1, x])` are valid
 arms. Arms are separated by newlines or optional commas. When the
 subject is `Any`, an arm whose pattern needs a different runtime shape
-(list vs tuple vs record vs variant) simply doesn't match — it never
-traps.
+(list vs tuple vs record vs variant) simply doesn't match. When no arm
+matches, the program stops with E023 and shows the value and the line; the
+same holds for a pattern in `let` or `for`.
 
 List patterns match on structure and length:
 
@@ -220,6 +225,12 @@ At most one `..` per pattern; `..` alone discards the remainder, `..name`
 binds it as a list. Elements after the `..` match from the end of the list.
 A match on lists is exhaustive when a `[..rest]`-style arm (or `_`) covers
 all lengths not handled by fixed-length arms; otherwise you get W400.
+
+`col.sum`, `col.prod` and `iter.sum` return an `Int` while every element is
+one, and a `Rat` otherwise. The comparator of `col.sortby` returns an `Int`
+(negative, zero, positive) or an `Ordering`, so `fn(a, b) => cmp(a, b)` works.
+`json.dec` keeps whole numbers in the `Int` range exact; larger ones become
+the nearest `Rat`.
 | Tuples | `fst`, `snd`, `tuple.get` |
 | Concat | `concat` (`++` operator — works on strings and lists) |
 | Effects | `raise` |
