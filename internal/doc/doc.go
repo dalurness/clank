@@ -261,7 +261,7 @@ func builtinRegistry() []BuiltinEntry {
 		// Process execution
 		{"proc.run", fn(tStr, fn(checker.NewTList(tStr), tAny)), "Run command with args, returns {stdout, stderr, code}"},
 		{"proc.sh", fn(tStr, tStr), "Run shell command, returns stdout"},
-		{"proc.exit", fn(tInt, tUnit), "Exit process with code"},
+		{"proc.exit", fn(tInt, tUnit), "End the program with an exit code, from any task (cannot be handled)"},
 
 		// HTTP
 		{"http.get", fn(tStr, tAny), "HTTP GET request, returns {status, body, headers}"},
@@ -285,6 +285,10 @@ func builtinRegistry() []BuiltinEntry {
 		{"math.floor", fn(tAny, tInt), "Floor (round down to integer)"},
 		{"math.ceil", fn(tAny, tInt), "Ceiling (round up to integer)"},
 		{"math.sqrt", fn(tAny, tAny), "Square root (returns Rat)"},
+
+		// Assertions
+		{"assert", fn(tBool, tUnit), "Stop with an error unless the condition is true (cannot be handled)"},
+		{"assert-eq", fn(tAny, fn(tAny, tUnit)), "assert-eq(actual, expected): stop with an error showing both values unless they are equal"},
 
 		// Concurrency
 		{"spawn", fn(tAny, tAny), "Spawn task in parallel goroutine, returns Future"},

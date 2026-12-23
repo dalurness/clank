@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/dalurness/clank/internal/compiler"
 	"github.com/dalurness/clank/internal/token"
@@ -24,6 +25,10 @@ type VMTrap struct {
 	Word    string
 	Offset  int
 	Loc     token.Loc // source location of the trapping code, zero if unknown
+
+	// Both sides of a failed assert-eq, rendered; empty for other traps.
+	Expected string
+	Actual   string
 }
 
 func (e *VMTrap) Error() string {
@@ -31,6 +36,16 @@ func (e *VMTrap) Error() string {
 		return fmt.Sprintf("%s: %s (at %s, in %s)", e.Code, e.Message, e.Loc, e.Word)
 	}
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+// ExitError reports that the program called proc.exit. It is not a trap and
+// not a raise: handlers cannot catch it, and it stops every running task.
+type ExitError struct {
+	Code int
+}
+
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("program exited with code %d", e.Code)
 }
 
 // VM is the Clank bytecode interpreter.
@@ -48,6 +63,11 @@ type VM struct {
 	ip          int
 	currentWord *compiler.BytecodeWord
 	halted      bool
+
+	// Set on the root VM by proc.exit; exitCh closes at the same moment.
+	exit   atomic.Pointer[ExitError]
+	exitCh chan struct{}
+	cancel context.CancelFunc // cancels ctx, interrupting blocked I/O
 	topFrame    *CallFrame // implicit top-level frame
 
 	// Concurrency: parent pointer for child VMs spawned by goroutines.
@@ -130,13 +150,16 @@ type taskGroup struct {
 
 // New creates a VM for the given bytecode module.
 func New(mod *compiler.BytecodeModule) *VM {
+	ctx, cancel := context.WithCancel(context.Background())
 	vm := &VM{
 		wordMap:       make(map[int]*compiler.BytecodeWord),
 		strings:       mod.Strings,
 		rationals:     mod.Rationals,
 		variantNames:  mod.VariantNames,
 		module:        mod,
-		ctx:           context.Background(),
+		ctx:           ctx,
+		cancel:        cancel,
+		exitCh:        make(chan struct{}),
 		nextTaskID:    1,
 		nextGroupID:   1,
 		nextChannelID: 1,
@@ -267,6 +290,10 @@ func (vm *VM) execute() error {
 }
 
 func (vm *VM) dispatch(opcode byte, code []byte) error {
+	// proc.exit in any task stops every task at its next instruction.
+	if ex := vm.root().exit.Load(); ex != nil {
+		return ex
+	}
 	switch opcode {
 	// ── Stack Manipulation ──
 	case compiler.OpNOP:
@@ -1017,6 +1044,9 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			name := fmt.Sprintf("%d", effectID)
 			if effectID < len(vm.strings) {
 				name = vm.strings[effectID]
+			}
+			if name == "raise" && len(args) > 0 {
+				return vm.trap("E011", "uncaught raise: "+ValueToString(args[0]))
 			}
 			return vm.trap("E011", fmt.Sprintf("unhandled effect: %s", name))
 		}
@@ -2260,6 +2290,10 @@ func (vm *VM) dispatchBuiltin(wordID int) error {
 		return vm.builtinColMax()
 	case 344: // col.group
 		return vm.builtinColGroup()
+	case 390: // assert
+		return vm.builtinAssert()
+	case 391: // assert-eq
+		return vm.builtinAssertEq()
 	case 345: // col.scan
 		return vm.builtinColScan()
 
@@ -3529,10 +3563,9 @@ func (vm *VM) opSelectBuild(code []byte) error {
 // ── Public API ──
 
 // Execute creates a VM, runs the module, and returns the result + captured stdout.
+// When the program calls proc.exit, the error is an *ExitError.
 func Execute(mod *compiler.BytecodeModule) (*Value, []string, error) {
-	v := New(mod)
-	result, err := v.Run()
-	return result, v.Stdout, err
+	return New(mod).runToExit()
 }
 
 // ExecuteArgs runs a module with an explicit program argument list —
@@ -3544,6 +3577,34 @@ func ExecuteArgs(mod *compiler.BytecodeModule, args []string) (*Value, []string,
 		args = []string{}
 	}
 	v.testArgs = args
-	result, err := v.Run()
-	return result, v.Stdout, err
+	return v.runToExit()
+}
+
+// runToExit runs the entry word until it finishes or any task calls
+// proc.exit. The entry word runs in its own goroutine because it may be
+// blocked (on an await, a channel, a server) when another task exits.
+func (vm *VM) runToExit() (*Value, []string, error) {
+	type outcome struct {
+		result *Value
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := vm.Run()
+		done <- outcome{result, err}
+	}()
+
+	var out outcome
+	select {
+	case out = <-done:
+	case <-vm.exitCh:
+	}
+	if ex := vm.exit.Load(); ex != nil {
+		out = outcome{err: ex}
+	}
+
+	vm.mu.Lock()
+	stdout := append([]string(nil), vm.Stdout...)
+	vm.mu.Unlock()
+	return out.result, stdout, out.err
 }

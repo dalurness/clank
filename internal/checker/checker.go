@@ -1133,6 +1133,60 @@ type typeEnv struct {
 	parent      *typeEnv
 }
 
+// unknownMemberMessage explains a dotted name that resolves to nothing: when
+// `module` is a namespace (some bound name starts with "module.") rather than
+// a value, the member is what's missing, not the module. Returns "" when the
+// expression is an ordinary field access.
+func unknownMemberMessage(module, member string, env *typeEnv) string {
+	if _, ok := env.get(module); ok {
+		return ""
+	}
+	known := false
+	best, bestDist := "", min(3, len(member))
+	for e := env; e != nil; e = e.parent {
+		for name := range e.bindings {
+			rest, ok := strings.CutPrefix(name, module+".")
+			if !ok {
+				continue
+			}
+			known = true
+			d := editDistance(member, rest)
+			if d < bestDist || (d == bestDist && best != "" && name < best) {
+				best, bestDist = name, d
+			}
+		}
+	}
+	if !known {
+		return ""
+	}
+	msg := fmt.Sprintf("unknown name '%s.%s' — '%s' has no '%s'", module, member, module, member)
+	if best != "" {
+		msg += fmt.Sprintf(" (did you mean '%s'?)", best)
+	}
+	return msg
+}
+
+// editDistance is the Levenshtein distance between two names.
+func editDistance(a, b string) int {
+	row := make([]int, len(b)+1)
+	for j := range row {
+		row[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		diag := row[0]
+		row[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := diag
+			if a[i-1] != b[j-1] {
+				cost++
+			}
+			diag = row[j]
+			row[j] = min(cost, row[j]+1, row[j-1]+1)
+		}
+	}
+	return row[len(b)]
+}
+
 func newTypeEnv(parent *typeEnv) *typeEnv {
 	return &typeEnv{
 		bindings:    make(map[string]Type),
@@ -3142,6 +3196,12 @@ func (s *checkerState) inferExpr(
 				return bt
 			}
 		}
+		if v, ok := e.Object.(ast.ExprVar); ok {
+			if msg := unknownMemberMessage(v.Name, e.Field, env); msg != "" {
+				*errors = append(*errors, TypeError{Code: "E300", Message: msg, Location: e.Loc})
+				return TAny
+			}
+		}
 		objType := s.inferExpr(e.Object, env, errors, registry, aff)
 		resolved := s.applyRowSubst(objType)
 		if rec, ok := resolved.(TRecord); ok {
@@ -3576,6 +3636,11 @@ func registerBuiltins(env *typeEnv) {
 	registerPolyBuiltin(env, "fst", 2, func(v []Type) Type { return NewTFn(TTuple{Elements: []Type{v[0], v[1]}}, v[0]) })
 	registerPolyBuiltin(env, "snd", 2, func(v []Type) Type { return NewTFn(TTuple{Elements: []Type{v[0], v[1]}}, v[1]) })
 	registerPolyBuiltin(env, "raise", 2, func(v []Type) Type { return NewTFn(v[0], v[1], ENamed{"exn"}) })
+
+	// Assertions: a failure stops the program and cannot be handled, so they
+	// carry no effect.
+	env.set("assert", NewTFn(TBool, TUnit))
+	registerPolyBuiltin(env, "assert-eq", 1, func(v []Type) Type { return NewTFn(v[0], NewTFn(v[0], TUnit)) })
 
 	// Async / concurrency
 	env.set("async", TAny)

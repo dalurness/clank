@@ -122,6 +122,8 @@ var vmBuiltins = map[string]int{
 	"col.chunk": 336, "col.win": 337, "col.intersperse": 338, "col.rep": 339,
 	"col.sum": 340, "col.prod": 341, "col.min": 342, "col.max": 343,
 	"col.group": 344, "col.scan": 345,
+	// Assertions
+	"assert": 390, "assert-eq": 391,
 }
 
 // ── Code Emitter ──
