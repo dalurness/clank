@@ -2725,7 +2725,7 @@ func (s *checkerState) inferExpr(
 			}
 			*errors = append(*errors, TypeError{
 				Code:     "E303",
-				Message:  fmt.Sprintf("cannot call a value of type %s", showType(t)),
+				Message:  fmt.Sprintf("cannot call a value of type %s%s", showType(t), sameLineHint(e.Fn)),
 				Location: e.Loc,
 			})
 			return TAny
@@ -3200,11 +3200,13 @@ func (s *checkerState) inferExpr(
 		return TRecord{Fields: fields, RowVar: -1}
 
 	case ast.ExprFieldAccess:
-		// A dotted name bound as a whole (a library function, a qualified
-		// import) means that, even where a local has the module's name.
+		// A dotted name bound as a whole: a library function or a qualified
+		// import.
 		if v, ok := e.Object.(ast.ExprVar); ok {
 			dottedName := v.Name + "." + e.Field
-			if bt, ok := env.get(dottedName); ok {
+			// Only a library function outranks a local; the program's own
+			// modules do not.
+			if bt, ok := env.get(dottedName); ok && (!env.isLocal(v.Name) || env.isBuiltin(dottedName)) {
 				s.checkHiddenField(v, e, env, errors)
 				if scheme, ok := env.getScheme(dottedName); ok && len(scheme.TypeVars) > 0 {
 					bt = s.instantiateScheme(scheme)
@@ -4534,12 +4536,18 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 					}
 					retType := resolveTypeWithVars(m.Sig.ReturnType, varMapping, s)
 					var fnType Type
+					effRow := s.declaredEffectRow(m.Sig.Effects, m.Sig.Subtracted, effectAliases)
 					if len(m.Sig.Params) == 0 {
-						fnType = NewTFn(TUnit, retType)
+						fnType = NewTFn(TUnit, retType, effRow...)
 					} else {
 						fnType = retType
 						for i := len(m.Sig.Params) - 1; i >= 0; i-- {
-							fnType = NewTFn(resolveTypeWithVars(m.Sig.Params[i].Type, varMapping, s), fnType)
+							param := resolveTypeWithVars(m.Sig.Params[i].Type, varMapping, s)
+							if i == len(m.Sig.Params)-1 {
+								fnType = NewTFn(param, fnType, effRow...)
+							} else {
+								fnType = NewTFn(param, fnType)
+							}
 						}
 					}
 					env.set(m.Name, fnType)
@@ -4756,6 +4764,12 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 
 	// Second pass: check function bodies
 	for _, tl := range program.TopLevels {
+		if impl, ok := tl.(ast.TopImplBlock); ok {
+			if iface := interfaces[impl.Interface]; iface != nil {
+				s.checkImplBodies(impl, iface, env, effectAliases, registry, newAffineCtx(affineTypes, cloneableTypes, s.implRegistry), &errors)
+			}
+			continue
+		}
 		def, ok := tl.(ast.TopDefinition)
 		if !ok {
 			continue

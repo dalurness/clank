@@ -1,6 +1,8 @@
 package clank_test
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -211,4 +213,80 @@ main : () -> <io> () = {
   print(show(safe([2, 2, 3])))
 }
 `, "2\n[0, 0, 3]")
+}
+
+const implProgram = `type P = P(Int)
+impl Eq for P { eq = fn(a, b) => true }
+impl Show for P { show = fn(p) => "impl" }
+`
+
+// Methods behave the same called, passed around, or partly applied.
+func TestImplMethodsAsValues(t *testing.T) {
+	expectOutput(t, implProgram+`main : () -> <io> () = {
+  print(show(filter([1, 2, 3], eq(2))))
+  print(show(map([P(1)], show)))
+  let same = eq
+  print(show(same(P(1), P(2))))
+  let ne = neq
+  print(show(ne(P(1), P(2))))
+  print(show(filter([P(1)], neq(P(2)))))
+}
+`, "[2]\n[impl]\ntrue\nfalse\n[]")
+}
+
+func TestLocalNamedLikeOwnModule(t *testing.T) {
+	dir := t.TempDir()
+	for name, src := range map[string]string{
+		"util.clk": "mod util\npub name : () -> <> Str = \"module\"\n",
+		"main.clk": "use util as u\ntell : (u: {name: Str, id: Int}) -> <> Str = u.name ++ show(u.id)\nmain : () -> <io> () = print(tell({name: \"bob\", id: 1}) ++ u.name())\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stdout, stderr, code := runClank(t, "run", filepath.Join(dir, "main.clk"))
+	if code != 0 || strings.TrimSpace(stdout) != "bob1module" {
+		t.Fatalf("exit %d: %s%s", code, stdout, stderr)
+	}
+}
+
+func TestTasksShareAnIterator(t *testing.T) {
+	expectOutput(t, `main : () -> <io, async> () = {
+  let it = iter.range(1, 1000) |> iter.map(fn(x) => x + 1) |> iter.filter(fn(x) => x % 2 == 0)
+  let ts = map([1, 2, 3, 4], fn(_) => spawn(fn() => iter.count(it)))
+  print(show(col.sum(map(ts, await))))
+}
+`, "500")
+}
+
+func TestTailOverApplicationKeepsTheStackFlat(t *testing.T) {
+	expectOutput(t, `f : (n: Int) -> <> (Int -> Int) = g(n)
+g : (n: Int) -> <> (Int -> Int) = fn(acc) => if n == 0 then acc else f(n - 1, acc + 1)
+main : () -> <io> () = print(show(g(100000)(0)))
+`, "100000")
+}
+
+func TestImplBodiesAreChecked(t *testing.T) {
+	for name, tc := range map[string]struct{ src, want string }{
+		"effect": {`type T = T(Int)
+impl Eq for T { eq = fn(a, b) => raise("cmp") }
+main : () -> <io> () = print(show(T(1) == T(1)))
+`, "E401"},
+		"result": {`type T = T(Int)
+impl Show for T { show = fn(t) => 1 }
+main : () -> <io> () = print(show(T(1)))
+`, "E307"},
+		"declared effect reaches the caller": {`interface Load { load : (Self) -> <exn> Int }
+impl Load for Int { load = fn(n) => raise("no") }
+f : (n: Int) -> <> Int = load(n)
+main : () -> <io> () = print(show(f(1)))
+`, "E401"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, stderr, code := runClank(t, "check", writeTmpFile(t, "prog.clk", tc.src))
+			if code == 0 || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("exit %d, stderr %q", code, stderr)
+			}
+		})
+	}
 }

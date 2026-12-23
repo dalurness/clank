@@ -117,7 +117,10 @@ effects of the code they run. An uppercase name in a row (`<E>`) stands for
 the effects of whichever callback the caller passes:
 
 ```
-each : (xs: [A], f: (A) -> <E> ()) -> <E> () = { for x in xs do f(x)  () }
+each : (xs: [A], f: (A) -> <E> ()) -> <E> () = {
+  for x in xs do f(x)
+  ()
+}
 both : (f: () -> <E> (), g: () -> <F> ()) -> <E, F> () = { f()  g() }
 ```
 

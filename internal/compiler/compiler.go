@@ -1068,6 +1068,9 @@ func (c *Compiler) operationArity(v ast.ExprVar) int {
 	if c.interfaceMethods[v.Name] {
 		return c.interfaceMethodParam[v.Name]
 	}
+	if v.Name == "neq" && c.interfaceMethods["eq"] {
+		return 2 // the negation of an Eq impl; see compileApply
+	}
 	return 0
 }
 
@@ -1651,6 +1654,10 @@ func (c *Compiler) typeExprToTag(te ast.TypeExpr) string {
 func (c *Compiler) registerBuiltinImpls() {
 	c.interfaceMethods["cmp"] = true
 	c.interfaceMethodParam["cmp"] = 2
+	// These dispatch only once the program has an impl of them.
+	c.interfaceMethodParam["show"] = 1
+	c.interfaceMethodParam["eq"] = 2
+	c.interfaceMethodParam["clone"] = 1
 
 	for _, prim := range []string{"Int", "Rat", "Str"} {
 		implName := "cmp$" + prim
