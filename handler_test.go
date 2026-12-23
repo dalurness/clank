@@ -105,3 +105,54 @@ main : () -> <io> () = {
   print("${ap(fn(n) => n + 1, 1)} ${twice(fn(n) => n * 2)(5)}")
 }`, "a\n2 20")
 }
+
+func TestHandlersInUnusualPlaces(t *testing.T) {
+	for _, c := range []struct{ name, src, want string }{
+		{"resumed without an argument", `
+effect q { ask : () -> () }
+main : () -> <io> () = handle { perform ask(())  print("after") } { return x -> x, ask _ resume k -> k() }`, "after"},
+		{"recursion through the return arm", `
+loop : (n: Int) -> <exn> Int = if n == 0 then 0 else handle n - 1 { return m -> loop(m), raise _ resume _ -> 0 }
+main : () -> <io, exn> () = print(show(loop(50000)))`, "0"},
+		{"last in a library callback", `
+effect ask { q : () -> Int }
+main : () -> <io> () = print(show(iter.collect(iter.map(iter.of([1, 2]), fn(x) =>
+  handle x + perform q(()) { return v -> v, q _ resume k -> k(10) }))))`, "[11, 12]"},
+		{"raise last in a library callback", `
+main : () -> <io> () = print(show(iter.collect(iter.map(iter.of([1, 2]), fn(x) =>
+  handle (if x == 1 then raise("no") else x) { return v -> v, raise _ resume _ -> 0 }))))`, "[0, 2]"},
+		{"resumed from several tasks", `
+effect amb { pick : () -> Int }
+main : () -> <io, async> () = print(show(handle map([1, 2, 3], fn(x) => if x == 2 then perform pick(()) else x) {
+  return x -> [x],
+  pick _ resume k -> flat-map(for j in [7, 8, 9] do spawn(fn() => k(j)), fn(t) => await(t))
+}))`, "[[1, 7, 3], [1, 8, 3], [1, 9, 3]]"},
+	} {
+		t.Run(c.name, func(t *testing.T) { expectOutput(t, c.src, c.want) })
+	}
+}
+
+func TestEffectsOfReturnedFunctions(t *testing.T) {
+	ask := "effect ask { q : () -> Int }\n"
+	for _, c := range []struct{ name, src string }{
+		{"a lambda around a callback", `main : () -> <> () = { let ap = fn(f) => fn(x) => f(x)  ap(print)("leak") }`},
+		{"kept in a let", `main : () -> <> () = { let ap = fn(f) => { let r = fn(x) => f(x)  r }  ap(print)("leak") }`},
+		{"partial application", ask + `main : () -> <io> () = { let ap = fn(f, x) => f(x)  print(show(ap(fn(x, y) => x + y + perform q(()), 1)(2))) }`},
+		{"annotated", ask + `ap : (f: (Int) -> <E> Int) -> <> ((Int) -> <E> Int) = fn(x) => f(x)
+main : () -> <io> () = print(show(ap(fn(x) => perform q(()))(1)))`},
+		{"the continuation", ask + `effect log { say : Str -> () }
+main : () -> <io> () = {
+  let g = handle (handle { let a = perform q(())  perform say("x")  a } {
+    return x -> fn(s: Int) => x, q _ resume k -> fn(s: Int) => k(s)(s)
+  }) { return f -> f, say s resume k -> k(()) }
+  print(show(g(3)))
+}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out, errOut, code := runClank(t, "check", writeTmpFile(t, "prog.clk", c.src))
+			if code == 0 || !strings.Contains(out+errOut, "E401") {
+				t.Fatalf("exit %d, want E401 in:\n%s%s", code, out, errOut)
+			}
+		})
+	}
+}

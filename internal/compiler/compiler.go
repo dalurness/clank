@@ -853,7 +853,7 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 		}
 
 	case ast.ExprHandle:
-		c.compileHandle(x, e, scope)
+		c.compileHandle(x, e, scope, tail)
 
 	case ast.ExprPerform:
 		c.compilePerform(x, e, scope)
@@ -1076,7 +1076,7 @@ func etaExpand(op ast.ExprVar, arity int) ast.ExprLambda {
 
 // compileHandle turns the arms and the handled expression into functions,
 // which HANDLE takes from the stack.
-func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *localScope) {
+func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *localScope, tail bool) {
 	var returnArm *ast.HandlerArm
 	var ops []ast.HandlerArm
 	for i, arm := range expr.Arms {
@@ -1106,6 +1106,11 @@ func (c *Compiler) compileHandle(expr ast.ExprHandle, e *codeEmitter, scope *loc
 	c.compileLambda(ast.ExprLambda{Body: expr.Expr, Loc: expr.Loc}, e, scope)
 
 	e.emit(OpHANDLE)
+	if tail {
+		e.u8("tail position", 1)
+	} else {
+		e.u8("tail position", 0)
+	}
 	e.u8("number of handler arms", len(ops))
 	for _, arm := range ops {
 		e.u16("number of distinct strings and names", c.internString(arm.Name))

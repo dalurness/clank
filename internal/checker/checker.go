@@ -69,6 +69,8 @@ type checkerState struct {
 	// partlyHandled maps an effect some handler covers in part to the
 	// operations it leaves out.
 	partlyHandled map[string]string
+	// lambdaParams holds the parameter types of the lambdas being checked.
+	lambdaParams []Type
 	// sigLoc is the definition whose signature is being read.
 	sigLoc       token.Loc
 	effectScopes []*effectScope
@@ -890,6 +892,34 @@ func rowOccursIn(rowVarID int, t Type) bool {
 	return false
 }
 
+// paramEffect reports whether an effect variable belongs to a parameter of a
+// lambda being checked. All uses of the parameter share it, so it can't be
+// given a fresh name at each of them.
+func (s *checkerState) paramEffect(id int) bool {
+	return slices.ContainsFunc(s.lambdaParams, func(t Type) bool {
+		return s.effectVarOccursIn(id, s.applyTypeSubst(t))
+	})
+}
+
+func (s *checkerState) effectVarOccursIn(id int, t Type) bool {
+	in := func(t Type) bool { return s.effectVarOccursIn(id, t) }
+	switch t := t.(type) {
+	case TFn:
+		return slices.Contains(s.resolveEffectRow(t.Effects), Effect(EVar{ID: id})) || in(t.Param) || in(t.Result)
+	case TList:
+		return in(t.Element)
+	case TTuple:
+		return slices.ContainsFunc(t.Elements, in)
+	case TGeneric:
+		return slices.ContainsFunc(t.Args, in)
+	case TBorrow:
+		return in(t.Inner)
+	case TRecord:
+		return slices.ContainsFunc(t.Fields, func(f RecordField) bool { return in(f.Type) })
+	}
+	return false
+}
+
 func (s *checkerState) freshenRowVars(t Type, mapping map[int]int) Type {
 	if mapping == nil {
 		mapping = make(map[int]int)
@@ -897,6 +927,9 @@ func (s *checkerState) freshenRowVars(t Type, mapping map[int]int) Type {
 	freshenID := func(id int) int {
 		if _, ok := mapping[id]; !ok {
 			mapping[id] = FreshVar()
+			if s.slackEffects[id] {
+				s.slackEffects[mapping[id]] = true
+			}
 		}
 		return mapping[id]
 	}
@@ -913,8 +946,8 @@ func (s *checkerState) freshenRowVars(t Type, mapping map[int]int) Type {
 		return TRecord{Fields: fields, RowVar: rv}
 	case TFn:
 		var freshEffects []Effect
-		for _, e := range t.Effects {
-			if ev, ok := e.(EVar); ok && s.rigidEffects[ev.ID] == "" {
+		for _, e := range s.resolveEffectRow(t.Effects) {
+			if ev, ok := e.(EVar); ok && s.rigidEffects[ev.ID] == "" && !s.paramEffect(ev.ID) {
 				freshEffects = append(freshEffects, EVar{ID: freshenID(ev.ID)})
 			} else {
 				freshEffects = append(freshEffects, e)
@@ -2735,7 +2768,9 @@ func (s *checkerState) inferExpr(
 		// lambda's last (result-producing) arrow so higher-order callers
 		// can propagate it via effect-row unification.
 		s.pushEffectScope()
+		s.lambdaParams = append(s.lambdaParams, paramTypes...)
 		retType := s.inferExpr(e.Body, lamEnv, errors, registry, aff)
+		s.lambdaParams = s.lambdaParams[:len(s.lambdaParams)-len(paramTypes)]
 		lamScope := s.popEffectScope()
 		if containsBorrow(retType) {
 			*errors = append(*errors, TypeError{
@@ -2990,13 +3025,14 @@ func (s *checkerState) inferExpr(
 				s.inferExpr(arg, env, errors, registry, aff)
 			}
 			row := []Effect{EVar{ID: FreshVar()}}
-			var fn Type = TFn{Param: TAny, Result: TAny, Effects: row}
+			result := s.freshTypeVar()
+			var fn Type = TFn{Param: TAny, Result: result, Effects: row}
 			for i := 1; i < len(e.Args); i++ {
 				fn = NewTFn(TAny, fn)
 			}
 			s.typeSubst[v.ID] = fn
 			s.addEffectRow(row)
-			return TAny
+			return result
 		}
 		// Non-function type being called
 		for _, arg := range e.Args {
@@ -3131,6 +3167,9 @@ func (s *checkerState) inferExpr(
 				})
 			}
 		}
+		// What resuming can perform: the effects left over, those of the
+		// return arm, and, as the handler stays in force, those of the arms.
+		s.pushEffectScope()
 		for name := range inner.named {
 			missing := s.uncoveredOps(name, covered)
 			if len(missing) == 0 {
@@ -3157,6 +3196,9 @@ func (s *checkerState) inferExpr(
 				resultType, resultArm = s.inferExpr(arm.Body, armEnv, errors, registry, aff), arm.Body
 			}
 		}
+		s.lambdaParams = append(s.lambdaParams, resultType)
+		armEffects := EVar{ID: FreshVar()}
+		resumeRow := append(effectScopeToRow(s.effectScopes[len(s.effectScopes)-1]), armEffects)
 		discarded := false
 		var armTypes []Type
 		for _, arm := range e.Arms {
@@ -3183,7 +3225,7 @@ func (s *checkerState) inferExpr(
 				}
 			}
 			if arm.ResumeName != "" {
-				armEnv.set(arm.ResumeName, NewTFn(opResult, resultType))
+				armEnv.set(arm.ResumeName, TFn{Param: opResult, Result: resultType, Effects: resumeRow})
 			}
 			armType := s.inferExpr(arm.Body, armEnv, errors, registry, aff)
 			armTypes = append(armTypes, armType)
@@ -3199,6 +3241,14 @@ func (s *checkerState) inferExpr(
 				})
 			}
 		}
+		s.lambdaParams = s.lambdaParams[:len(s.lambdaParams)-1]
+		performed := s.popEffectScope()
+		delete(performed.tails, armEffects.ID)
+		performedRow := effectScopeToRow(performed)
+		if s.effectRowSubst[armEffects.ID] == nil {
+			s.effectRowSubst[armEffects.ID] = &effectRowSubstEntry{effects: performedRow}
+		}
+		s.addEffectRow(performedRow)
 		if discarded {
 			return TAny
 		}

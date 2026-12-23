@@ -2,6 +2,7 @@ package vm
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/dalurness/clank/internal/compiler"
 )
@@ -61,19 +62,27 @@ type loopState struct {
 	results results
 }
 
-// results is a list that grows in place while only one loop state extends
-// it, and is copied when a second one does.
+// results is a list thatgrows in place while only one loop state extends
+// it, and is copied when a second one does. Several tasks may resume the
+// same continuation, so claiming the next slot is atomic.
 type results struct {
-	shared *[]Value
+	shared *resultBuffer
 	n      int
 }
 
+type resultBuffer struct {
+	used  atomic.Int64
+	items []Value
+}
+
 func (r *results) add(v Value) {
-	if r.shared == nil || len(*r.shared) != r.n {
-		fresh := append(make([]Value, 0, r.n+1), r.items()...)
-		r.shared = &fresh
+	if r.shared == nil || r.n == len(r.shared.items) || !r.shared.used.CompareAndSwap(int64(r.n), int64(r.n+1)) {
+		buffer := &resultBuffer{items: make([]Value, max(4, 2*r.n))}
+		copy(buffer.items, r.items())
+		buffer.used.Store(int64(r.n + 1))
+		r.shared = buffer
 	}
-	*r.shared = append(*r.shared, v)
+	r.shared.items[r.n] = v
 	r.n++
 }
 
@@ -81,7 +90,7 @@ func (r *results) items() []Value {
 	if r.shared == nil {
 		return nil
 	}
-	return (*r.shared)[:r.n:r.n]
+	return r.shared.items[:r.n:r.n]
 }
 
 // callLoop starts a looping builtin with its arguments on the stack.

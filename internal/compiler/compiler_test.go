@@ -594,8 +594,8 @@ func TestHandleCompilesToFunctions(t *testing.T) {
 	))
 	w := findWord(mod, "g")
 	at := indexOf(w.Code, OpHANDLE)
-	if at < 0 || w.Code[at+1] != 1 || mod.Strings[int(w.Code[at+2])<<8|int(w.Code[at+3])] != "raise" || w.Code[at+4] != 1 {
-		t.Fatalf("should install one arm for raise with one parameter: % x", w.Code)
+	if at < 0 || w.Code[at+1] != 1 || w.Code[at+2] != 1 || mod.Strings[int(w.Code[at+3])<<8|int(w.Code[at+4])] != "raise" || w.Code[at+5] != 1 {
+		t.Fatalf("should install, in tail position, one arm for raise with one parameter: % x", w.Code)
 	}
 	params := map[int]int{}
 	for _, lam := range mod.Words {

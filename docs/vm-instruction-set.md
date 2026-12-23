@@ -331,14 +331,15 @@ performed, the VM searches the handler stack for a matching handler.
 
 | Opcode | Hex  | Operand | Stack Effect | Description |
 |--------|------|---------|--------------|-------------|
-| `HANDLE` | 0x70 | u8:arms, then per arm u16:operation_name, u8:parameters | (arms.. return body -- result) | Run body under handlers |
+| `HANDLE` | 0x70 | u8:tail, u8:arms, then per arm u16:operation_name, u8:parameters | (arms.. return body -- result) | Run body under handlers |
 | `HANDLE_END` | 0x71 | — | (value -- result) | Body finished: remove its handlers, call the return arm |
 | `EFFECT_PERFORM` | 0x72 | u16:effect_id, u8:op_idx | (args.. -- results..) | Perform effect operation |
 
 The arms, the return arm and the body are compiled as closures. `HANDLE`
 pushes a call frame for the handler, then one handler frame per arm with the
 effect's id, the arm's closure and the depths of the data, call and handler
-stacks, and calls the body.
+stacks, and calls the body. In tail position the handler's call frame takes the
+place of the current one.
 
 When `EFFECT_PERFORM(eid)` executes:
 
@@ -970,7 +971,7 @@ Authoritative per-opcode registry. All hex assignments are final.
 | 0x65 | STR_JOIN | — | 4.10 |
 | 0x66 | STR_TRIM | — | 4.10 |
 | 0x67 | TO_STR | — | 4.10 |
-| 0x70 | HANDLE | u8:arms, then per arm u16:operation_name, u8:parameters | 4.11 |
+| 0x70 | HANDLE | u8:tail, u8:arms, then per arm u16:operation_name, u8:parameters | 4.11 |
 | 0x71 | HANDLE_END | — | 4.11 |
 | 0x72 | EFFECT_PERFORM | u16:effect_id, u8:op_idx | 4.11 |
 | 0x80 | MOD_LOAD | u16:mod_name_idx | 4.12 |

@@ -28,6 +28,7 @@ var handleWord = &compiler.BytecodeWord{
 // opHandle starts a handle expression. On the stack are the functions of
 // the operation arms, the return arm (or unit) and the handled expression.
 func (vm *VM) opHandle(code []byte) error {
+	tail := vm.readU8(code) == 1
 	n := int(vm.readU8(code))
 	arms := make([]HandlerFrame, n)
 	for i := range arms {
@@ -39,12 +40,16 @@ func (vm *VM) opHandle(code []byte) error {
 	for i := n - 1; i >= 0; i-- {
 		arms[i].Arm, _ = vm.pop()
 	}
-	data, calls, handlers := len(vm.dataStack), len(vm.callStack), len(vm.handlerStack)
+	call := vm.doCall
+	if tail && len(vm.callStack) > 0 {
+		call = vm.doTailCall
+	}
+	if err := call(handleWordID); err != nil {
+		return err
+	}
+	data, calls, handlers := len(vm.dataStack), len(vm.callStack)-1, len(vm.handlerStack)
 	for i := range arms {
 		arms[i].DataStackDepth, arms[i].CallStackDepth, arms[i].HandlerStackDepth = data, calls, handlers
-	}
-	if err := vm.doCall(handleWordID); err != nil {
-		return err
 	}
 	vm.currentFrame().Locals[0] = returnArm
 	vm.currentFrame().Locals[1] = ValInt(n)
@@ -85,7 +90,7 @@ func (vm *VM) perform(effectID int, args []Value) (found bool, err error) {
 		BaseDataDepth:    h.DataStackDepth,
 		BaseCallDepth:    h.CallStackDepth,
 		BaseHandlerDepth: h.HandlerStackDepth,
-		InBuiltin:        slices.ContainsFunc(vm.nativeDepths, func(d int) bool { return d >= h.CallStackDepth }),
+		InBuiltin:        slices.ContainsFunc(vm.nativeDepths, func(d int) bool { return d > h.CallStackDepth }),
 	}
 	vm.dataStack = vm.dataStack[:h.DataStackDepth]
 	vm.callStack = vm.callStack[:h.CallStackDepth]

@@ -1402,6 +1402,10 @@ func (vm *VM) adaptArity(callee Value, argc, arity int) (partial Value, done boo
 	if argc == arity {
 		return Value{}, false, nil, nil
 	}
+	if argc == 0 && callee.Tag == TagHEAP && callee.Heap.Kind == KindContinuation {
+		vm.push(ValUnit()) // k() resumes with unit
+		return Value{}, false, nil, nil
+	}
 	if len(vm.dataStack) < n {
 		return Value{}, false, nil, vm.trap("E001", "stack underflow")
 	}
@@ -1496,10 +1500,10 @@ func (vm *VM) finishTailCall() {
 	vm.doReturn()
 }
 
-// transferredOut reports whether control went to a handler at or below a
+// transferredOut reports whether control went to a handler below a
 // call depth since gen was read. Transfers further up have already ended.
 func (vm *VM) transferredOut(gen, depth int) bool {
-	return vm.transferGen != gen && vm.transferDepth <= depth
+	return vm.transferGen != gen && vm.transferDepth < depth
 }
 
 func (vm *VM) doCallDyn(callee Value) error {

@@ -137,8 +137,8 @@ both. Rules worth knowing:
   or a failed task, so `recv` and `await` do not add `exn`.
 - Registering a `srv.*` handler is pure; it runs under `srv.start`, and a
   raise inside it becomes a 500 response.
-- A value of type `Any` hides its effects when called. An unannotated lambda
-  parameter does not: `let ap = fn(f, x) => f(x)  ap(print, "x")` is `<io>`.
+- Not tracked: a function that has become an `Any` value, for example one read
+  out of an `Option` by an unannotated lambda.
 - A name in a row must be a built-in effect, a declared or imported one, or an
   uppercase variable; anything else is error **E402**.
 
@@ -181,7 +181,10 @@ run : (s: Int, f: () -> <st, E> Int) -> <E> Int = {
 }
 ```
 
-`for` loops, `map`, `filter`, `fold` and `flat-map` can be resumed into. Any other library function that takes a callback (`col.sortby`, `iter.map`, …) stops when its callback performs an effect that is handled outside it: aborting works as usual, but calling `k` stops the program with E026.
+`for` loops, `map`, `filter`, `fold` and `flat-map` can be resumed into. Resuming twice into a loop over an iterator does not rewind the iterator. Any other library function that takes a callback (`col.sortby`, `iter.map`, …) stops when its callback performs an effect that is handled outside it: aborting works as usual, but calling `k` stops the program with E026.
+
+A task started by `spawn` does not see the handlers around it; handle its
+effects inside the task.
 
 `perform op(arg)` takes exactly one call, so it can be part of a larger expression: `perform get(()) + 1`.
 
