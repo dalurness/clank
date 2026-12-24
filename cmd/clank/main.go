@@ -742,7 +742,7 @@ func run() int {
 // imported module files and extracts their pub effect alias declarations.
 func makeEffectAliasResolver(baseDir string) checker.ModuleEffectAliasResolver {
 	return func(modulePath []string) map[string]*checker.EffectAliasInfo {
-		absPath, err := loader.ResolveModulePath(modulePath, baseDir)
+		absPath, err := loader.ResolveLocalModule(modulePath, baseDir)
 		if err != nil {
 			return nil
 		}

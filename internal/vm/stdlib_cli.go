@@ -22,6 +22,11 @@ func (vm *VM) builtinCliArgs() error {
 	return nil
 }
 
+// isFlag tells a flag from a value; -5 is a value.
+func isFlag(arg string) bool {
+	return strings.HasPrefix(arg, "-") && !(len(arg) > 1 && (arg[1] >= '0' && arg[1] <= '9' || arg[1] == '.'))
+}
+
 func (vm *VM) builtinCliParse() error {
 	optsList, err := vm.popList()
 	if err != nil {
@@ -88,7 +93,7 @@ func (vm *VM) builtinCliParse() error {
 				val := key[idx+1:]
 				opts[name] = ValStr(val)
 				optsOrder = append(optsOrder, name)
-			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			} else if i+1 < len(args) && !isFlag(args[i+1]) {
 				// Check if this is a known option (has value) or a flag
 				isOpt := false
 				for _, d := range descs {
@@ -115,7 +120,7 @@ func (vm *VM) builtinCliParse() error {
 			found := false
 			for _, d := range descs {
 				if d.short == short {
-					if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+					if i+1 < len(args) && !isFlag(args[i+1]) {
 						i++
 						opts[d.name] = ValStr(args[i])
 						optsOrder = append(optsOrder, d.name)

@@ -2937,7 +2937,13 @@ func (s *checkerState) inferExprType(
 			}
 			if paramTEs != nil {
 				for i := 0; i < len(argTypes) && i < len(paramTEs); i++ {
-					extractTypeBindings(paramTEs[i], argTypes[i], typeBindings)
+					extractTypeBindings(paramTEs[i], s.applyTypeSubst(argTypes[i]), typeBindings)
+				}
+				// Only type parameters are bound: a type stands for itself.
+				for name := range typeBindings {
+					if s.knownTypes[name] {
+						delete(typeBindings, name)
+					}
 				}
 			}
 			if cInfo != nil && len(cInfo.constraints) > 0 {
@@ -4093,10 +4099,10 @@ func registerBuiltins(env *typeEnv) {
 	env.set("math.max", NewTFn(TInt, NewTFn(TInt, TInt)))
 	env.set("math.floor", NewTFn(TInt, TInt))
 	env.set("math.ceil", NewTFn(TInt, TInt))
-	env.set("math.sqrt", NewTFn(TInt, TRat))
-	env.set("math.round", NewTFn(TInt, TInt))
+	env.set("math.sqrt", NewTFn(TRat, TRat))
+	env.set("math.round", NewTFn(TRat, TInt))
 	env.set("math.pow", NewTFn(TInt, NewTFn(TInt, TInt)))
-	env.set("str.fixed", NewTFn(TInt, NewTFn(TInt, TStr)))
+	env.set("str.fixed", NewTFn(TRat, NewTFn(TInt, TStr)))
 	env.set("rand.int", NewTFn(TInt, NewTFn(TInt, TInt, ENamed{"io"})))
 
 	// Encodings (std.hash, std.str) and paths (std.path)

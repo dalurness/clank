@@ -2,7 +2,6 @@ package vm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -318,7 +317,7 @@ func (vm *VM) builtinSrvJSON() error {
 	if jsonVal.Tag == TagSTR {
 		body = jsonVal.StrVal
 	} else {
-		data, err := json.Marshal(valueToGo(jsonVal))
+		data, err := encodeJSON(valueToGo(jsonVal))
 		if err != nil {
 			return vm.trap("E901", fmt.Sprintf("srv.json: %v", err))
 		}

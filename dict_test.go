@@ -288,3 +288,80 @@ func TestFlagsReachTheProgram(t *testing.T) {
 		}
 	}
 }
+
+// A key that isn't there but shares a place with one that is has no count.
+func TestCountByWithManyKeys(t *testing.T) {
+	expectOutput(t, `
+main : () -> <io> () = {
+  let once = col.count-by(1..=2000, fn(x) => "k${x}")
+  print(show(col.all(dict.vals(once), fn(n) => n == 1)))
+}
+`, "true")
+}
+
+// The accumulator's type becomes known inside the loop, also when it holds a
+// type of the program.
+func TestFoldAccumulatorOfOwnType(t *testing.T) {
+	expectOutput(t, `
+type Stat = Stat(Int)
+add-one : (m: Dict<Str, Stat>, k: Str) -> <> Dict<Str, Stat> = dict.set(m, k, Stat(1))
+keep : (m: Option<Stat>) -> <> Option<Stat> = Some(Stat(2))
+main : () -> <io> () = {
+  let m = for k in ["a", "b"] fold m = dict.new() do add-one(m, k)
+  let o = for _ in [1] fold o = None do keep(o)
+  print("${dict.len(m)} ${match o { Some(Stat(n)) => n, None => 0 }}")
+}
+`, "2 2")
+}
+
+func TestJSONKeepsMarkupAndOptionsTakeNegativeNumbers(t *testing.T) {
+	path := writeTmpFile(t, "x.clk", `
+main : () -> <io, exn> () = {
+  let p = cli.parse([cli.opt("top", "t", "")])
+  print(json.enc({a: "<b> & c", d: dict.of([("<k>", 1)])}))
+  print(json.pretty({a: "<b>"}))
+  print(show((cli.get(p, "top"), cli.pos(p, 0))))
+}
+`)
+	out, errOut, _ := runClank(t, "run", path, "--top", "-5", "f")
+	if want := "{\"a\":\"<b> & c\",\"d\":{\"<k>\":1}}\n{\n  \"a\": \"<b>\"\n}\n(Some(-5), Some(f))"; strings.TrimSpace(out) != want {
+		t.Fatalf("got %s%s\nwant %s", out, errOut, want)
+	}
+}
+
+func TestTestsImportFromSrc(t *testing.T) {
+	p := newPkgProject(t)
+	p.write("clank.pkg", manifestOf("app", "1.0.0", ""))
+	p.write("src/a.clk", "mod a\nuse b (four)\npub f : () -> <> Int = four()\n")
+	p.write("src/b.clk", "mod b\npub four : () -> <> Int = 4\n")
+	p.write("test/a_test.clk", "use a (f)\ntest \"x\" = assert-eq(f(), 4)\n")
+	p.write("test/b_test.clk", "use src.a (f)\ntest \"y\" = assert-eq(f(), 4)\n")
+	if out := p.ok("test"); !strings.Contains(out, "2 passed") {
+		t.Fatal(out)
+	}
+}
+
+func TestLintKnowsEffectAndTestUsesOfImports(t *testing.T) {
+	path := writeTmpFile(t, "x.clk", `use store (store, only-tested, unused)
+f : () -> <store> Str = perform load(())
+test "x" = assert-eq(only-tested(), 1)
+`)
+	out, errOut, _ := runClank(t, "lint", path)
+	if got := out + errOut; strings.Contains(got, "'store'") || strings.Contains(got, "'only-tested'") {
+		t.Fatal(got)
+	}
+}
+
+func TestBracesInsideInterpolation(t *testing.T) {
+	out, errOut, _ := runClank(t, "eval", `"${match Some(1) { Some(n) => n, None => 0 }} ${{a: "${{b: 2}.b}"}.a} {x}"`)
+	if strings.TrimSpace(out) != "1 2 {x}" {
+		t.Fatal(out, errOut)
+	}
+	path := writeTmpFile(t, "x.clk", "main : () -> <io> () = print(\"${match Some(1) { Some(n) => n, None => 0 }}\")\n")
+	if out, errOut, code := runClank(t, "fmt", path); code != 0 {
+		t.Fatal(out, errOut)
+	}
+	if out, errOut, _ := runClank(t, "run", path); strings.TrimSpace(out) != "1" {
+		t.Fatal(out, errOut)
+	}
+}

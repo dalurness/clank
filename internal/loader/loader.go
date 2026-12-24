@@ -153,7 +153,7 @@ func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, er
 	}
 
 	// Expand use declarations: importing a type name also imports its constructors
-	expanded, err := l.expandImports(program.TopLevels, currentDir, l.baseDir)
+	expanded, err := l.expandImports(program.TopLevels, l.modulesFor(currentDir))
 	if err != nil {
 		return nil, err
 	}
@@ -184,11 +184,9 @@ func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, er
 //     pub names from the resolved module.
 //  2. For any import, if a type name is imported, adds its constructors.
 //
-// Imports of external packages are left for bindImports. fallbackDir
-// is tried when a module path doesn't resolve relative to currentDir — the
-// project root for local files, the package's src/ root for files inside an
-// external package.
-func (l *linker) expandImports(topLevels []ast.TopLevel, currentDir, fallbackDir string) ([]ast.TopLevel, error) {
+// Imports of external packages are left for bindImports. find locates the
+// file of a local module.
+func (l *linker) expandImports(topLevels []ast.TopLevel, find func(modPath []string) (string, error)) ([]ast.TopLevel, error) {
 	result := make([]ast.TopLevel, 0, len(topLevels))
 	for _, tl := range topLevels {
 		useDecl, ok := tl.(ast.TopUseDecl)
@@ -201,10 +199,7 @@ func (l *linker) expandImports(topLevels []ast.TopLevel, currentDir, fallbackDir
 			result = append(result, tl) // handled by bindImports
 			continue
 		}
-		absPath, err := ResolveModulePath(useDecl.Path, currentDir)
-		if err != nil && currentDir != fallbackDir {
-			absPath, err = ResolveModulePath(useDecl.Path, fallbackDir)
-		}
+		absPath, err := find(useDecl.Path)
 		if err != nil {
 			result = append(result, tl)
 			continue
@@ -257,14 +252,35 @@ func (l *linker) expandImports(topLevels []ast.TopLevel, currentDir, fallbackDir
 	return result, nil
 }
 
-// localModule finds a local module's file, relative to the importing file's
-// directory or else to the project root (the entry file's directory).
+// localModule finds a local module's file for a file in currentDir.
 func (l *linker) localModule(modPath []string, currentDir string) (string, error) {
-	absPath, err := ResolveModulePath(modPath, currentDir)
-	if err != nil && currentDir != l.baseDir {
-		absPath, err = ResolveModulePath(modPath, l.baseDir)
+	if path, err := ResolveModulePath(modPath, currentDir); err == nil {
+		return path, nil
 	}
-	return absPath, err
+	return ResolveLocalModule(modPath, l.baseDir)
+}
+
+func (l *linker) modulesFor(currentDir string) func([]string) (string, error) {
+	return func(modPath []string) (string, error) { return l.localModule(modPath, currentDir) }
+}
+
+// ResolveLocalModule finds a module relative to the entry file's directory,
+// or else to the src/ directory or the root of the project (where clank.pkg
+// is), so that a file under test/ can import what it tests.
+func ResolveLocalModule(modPath []string, baseDir string) (string, error) {
+	path, err := ResolveModulePath(modPath, baseDir)
+	if err == nil {
+		return path, nil
+	}
+	if manifest := pkg.FindManifest(baseDir); manifest != "" {
+		root := filepath.Dir(manifest)
+		for _, dir := range []string{filepath.Join(root, "src"), root} {
+			if path, err := ResolveModulePath(modPath, dir); err == nil {
+				return path, nil
+			}
+		}
+	}
+	return "", err
 }
 
 func (l *linker) loadModule(modPath []string, currentDir string) error {
@@ -361,7 +377,7 @@ func (l *linker) loadModule(modPath []string, currentDir string) error {
 	}
 
 	// Expand type imports in this module's use declarations
-	expandedTLs, err := l.expandImports(program.TopLevels, modDir, l.baseDir)
+	expandedTLs, err := l.expandImports(program.TopLevels, l.modulesFor(modDir))
 	if err != nil {
 		return err
 	}
