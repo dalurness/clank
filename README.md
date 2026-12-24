@@ -162,14 +162,16 @@ All stdlib functions are available without imports, using module-qualified names
 
 | Module | Functions | Purpose |
 |--------|-----------|---------|
-| `fs` | `read`, `write`, `exists`, `ls`, `mkdir`, `rm` | File I/O |
-| `json` | `enc`, `dec`, `get`, `set`, `keys`, `merge` | JSON encode/decode |
+| `fs` | `read`, `write`, `exists`, `ls`, `mkdir`, `rm`, `append`, `mv`, `cp`, `stat`, `walk` | File I/O |
+| `dict` | `new`, `of`, `get`, `get-or`, `set`, `del`, `has`, `update`, + 7 more | Immutable maps from Str or Int keys |
+| `json` | `enc`, `dec`, `get`, `set`, `del`, `keys`, `merge`, `as`, `or`, `type`, `pretty` | JSON encode/decode |
 | `env` | `get`, `set`, `has`, `all` | Environment variables |
 | `proc` | `run`, `sh`, `exit` | Process execution |
-| `http` | `get`, `post`, `put`, `del` | HTTP client |
+| `http` | `get`, `post`, `put`, `del`, `req` | HTTP client |
 | `rx` | `ok`, `find`, `replace`, `split` | Regex |
-| `math` | `abs`, `min`, `max`, `floor`, `ceil`, `sqrt` | Math |
-| `str` | `len`, `chr`, `ord`, `slc`, `pad`, `rep`, + 20 more | String ops |
+| `math` | `abs`, `min`, `max`, `floor`, `ceil`, `round`, `sqrt`, `pow` | Math |
+| `path` | `base`, `dir`, `ext`, `join` | File paths |
+| `str` | `len`, `chr`, `ord`, `slc`, `pad`, `rep`, + 25 more | String ops |
 
 Plus core builtins: arithmetic, comparison, logic, string ops, list ops (`map`, `filter`, `fold`, `flat-map`, `range`, `zip`, etc.), tuples, effects, async (`spawn`, `await`, `channel`, `send`, `recv`).
 

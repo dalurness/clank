@@ -71,6 +71,9 @@ type checkerState struct {
 	partlyHandled map[string]string
 	// lambdaParams holds the parameter types of the lambdas being checked.
 	lambdaParams []Type
+	// dicts are the dict types met so far; their keys are checked once all
+	// types are known.
+	dicts []dictUse
 	// sigLoc is the definition whose signature is being read.
 	sigLoc       token.Loc
 	effectScopes []*effectScope
@@ -1424,7 +1427,7 @@ var primitiveTypeNames = map[string]bool{"Int": true, "Rat": true, "Bool": true,
 // its library.
 var BuiltinTypeNames = map[string]bool{
 	"Int": true, "Rat": true, "Bool": true, "Str": true, "Unit": true, "Any": true, "Self": true,
-	"Option": true, "Ordering": true, "Ref": true, "TVar": true,
+	"Option": true, "Ordering": true, "Dict": true, "Ref": true, "TVar": true,
 	"Show": true, "Eq": true, "Ord": true, "Clone": true, "Default": true, "Into": true, "From": true,
 	"io": true, "exn": true, "async": true,
 }
@@ -1537,6 +1540,7 @@ func resolveType(te ast.TypeExpr, s *checkerState) Type {
 		for i, a := range t.Args {
 			args[i] = resolveType(a, s)
 		}
+		s.noteDict(TGeneric{Name: t.Name, Args: args}, s.sigLoc)
 		return TGeneric{Name: t.Name, Args: args}
 	case ast.TypeRecord:
 		fields := make([]RecordField, len(t.Fields))
@@ -2029,7 +2033,7 @@ func containsBorrowInData(t Type) bool {
 func isAffineType(t Type, affineTypes map[string]bool) bool {
 	switch t := t.(type) {
 	case TGeneric:
-		return affineTypes[t.Name]
+		return affineTypes[t.Name] || isDict(t) && isAffineType(t.Args[1], affineTypes)
 	case TList:
 		return isAffineType(t.Element, affineTypes)
 	case TTuple:
@@ -2147,6 +2151,9 @@ func (a *affineCtx) isTypeCloneable(t Type) bool {
 	// some fields/elements are unresolved (e.g. empty list [])
 	if g, ok := t.(TGeneric); ok && g.Name == "?" {
 		return true
+	}
+	if isDict(t) {
+		return a.isTypeCloneable(t.(TGeneric).Args[1])
 	}
 	switch t := t.(type) {
 	case TList:
@@ -2603,6 +2610,17 @@ func (s *checkerState) inferExpr(
 	expr ast.Expr, env *typeEnv, errors *[]TypeError,
 	registry map[string][]string, aff *affineCtx,
 ) Type {
+	t := s.inferExprType(expr, env, errors, registry, aff)
+	if app, ok := expr.(ast.ExprApply); ok {
+		s.noteDict(t, app.Loc)
+	}
+	return t
+}
+
+func (s *checkerState) inferExprType(
+	expr ast.Expr, env *typeEnv, errors *[]TypeError,
+	registry map[string][]string, aff *affineCtx,
+) Type {
 	switch e := expr.(type) {
 	case ast.ExprLiteral:
 		switch e.Value.(type) {
@@ -2862,6 +2880,9 @@ func (s *checkerState) inferExpr(
 					s.lambdaHint = s.lambdaParamHint(lam, paramTypes[i], builtin)
 				}
 				argType := s.inferExpr(e.Args[i], env, errors, registry, aff)
+				if i == 0 && strings.HasPrefix(builtin, "__for_") {
+					argType = s.dictAsPairs(argType)
+				}
 				argTypes = append(argTypes, argType)
 				resolvedArg := s.applyRowSubst(argType)
 				resolvedParam := s.applyRowSubst(paramTypes[i])
@@ -2873,6 +2894,7 @@ func (s *checkerState) inferExpr(
 				}
 				if !s.unifyTypes(argType, paramTypes[i]) {
 					want, got := s.showT2(paramTypes[i], argType)
+					got += s.dictHint(paramTypes[i], argType)
 					*errors = append(*errors, TypeError{
 						Code:     "E304",
 						Message:  fmt.Sprintf("argument %d: expected %s, got %s", i+1, want, got),
@@ -3779,6 +3801,13 @@ func registerPolyBuiltin(env *typeEnv, name string, varCount int, buildType func
 // optionOf is the type of an Option holding t.
 func optionOf(t Type) Type { return TGeneric{Name: "Option", Args: []Type{t}} }
 
+func isDict(t Type) bool {
+	d, ok := t.(TGeneric)
+	return ok && d.Name == "Dict" && len(d.Args) == 2
+}
+
+func dictOf(key, value Type) Type { return TGeneric{Name: "Dict", Args: []Type{key, value}} }
+
 // withLastArrowEffect adds e to the arrow that produces a curried
 // function's final result: the one a full application consumes last.
 func withLastArrowEffect(t Type, e Effect) Type {
@@ -3987,6 +4016,11 @@ func registerBuiltins(env *typeEnv) {
 	env.set("fs.exists", NewTFn(TStr, TBool, ENamed{"io"}))
 	env.set("fs.ls", NewTFn(TStr, TList{Element: TStr}, ENamed{"io"}, ENamed{"exn"}))
 	env.set("fs.mkdir", NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"}))
+	env.set("fs.append", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"})))
+	env.set("fs.mv", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"})))
+	env.set("fs.cp", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"})))
+	env.set("fs.stat", NewTFn(TStr, NewTRecord([]RecordField{{Name: "dir", Type: TBool}, {Name: "modified", Type: TInt}, {Name: "size", Type: TInt}}), ENamed{"io"}, ENamed{"exn"}))
+	env.set("fs.walk", NewTFn(TStr, TList{Element: TStr}, ENamed{"io"}, ENamed{"exn"}))
 	env.set("fs.rm", NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"}))
 
 	// JSON (std.json)
@@ -3996,6 +4030,9 @@ func registerBuiltins(env *typeEnv) {
 	env.set("json.get", NewTFn(TAny, NewTFn(TStr, optionOf(TAny))))
 	env.set("json.set", NewTFn(TAny, NewTFn(TStr, NewTFn(TAny, TAny))))
 	env.set("json.keys", NewTFn(TAny, TList{Element: TStr}))
+	env.set("json.del", NewTFn(TAny, NewTFn(TStr, TAny)))
+	env.set("json.type", NewTFn(TAny, TStr))
+	env.set("json.pretty", NewTFn(TAny, TStr))
 	env.set("json.merge", NewTFn(TAny, NewTFn(TAny, TAny)))
 	// json.as fails on a shape mismatch (<exn>); json.or falls back to
 	// defaults and never fails (pure).
@@ -4034,6 +4071,8 @@ func registerBuiltins(env *typeEnv) {
 	// HTTP (std.http) — network calls can fail, so <io, exn>.
 	tHttpResponse := NewTRecord([]RecordField{{Name: "body", Type: TStr}, {Name: "headers", Type: tStrPairs}, {Name: "status", Type: TInt}})
 	env.set("http.set-timeout", NewTFn(TInt, TUnit, ENamed{"io"}))
+	// The fields of the request are checked by checkBuiltinOperands.
+	env.set("http.req", NewTFn(TAny, tHttpResponse, ENamed{"io"}, ENamed{"exn"}))
 	env.set("http.get", NewTFn(TStr, tHttpResponse, ENamed{"io"}, ENamed{"exn"}))
 	env.set("http.post", NewTFn(TStr, NewTFn(TStr, tHttpResponse, ENamed{"io"}, ENamed{"exn"})))
 	env.set("http.put", NewTFn(TStr, NewTFn(TStr, tHttpResponse, ENamed{"io"}, ENamed{"exn"})))
@@ -4055,6 +4094,19 @@ func registerBuiltins(env *typeEnv) {
 	env.set("math.floor", NewTFn(TInt, TInt))
 	env.set("math.ceil", NewTFn(TInt, TInt))
 	env.set("math.sqrt", NewTFn(TInt, TRat))
+	env.set("math.round", NewTFn(TInt, TInt))
+	env.set("math.pow", NewTFn(TInt, NewTFn(TInt, TInt)))
+	env.set("str.fixed", NewTFn(TInt, NewTFn(TInt, TStr)))
+	env.set("rand.int", NewTFn(TInt, NewTFn(TInt, TInt, ENamed{"io"})))
+
+	// Encodings (std.hash, std.str) and paths (std.path)
+	for _, name := range []string{"hash.sha256", "str.b64", "str.url-enc", "path.base", "path.dir", "path.ext"} {
+		env.set(name, NewTFn(TStr, TStr))
+	}
+	env.set("str.unb64", NewTFn(TStr, TStr, ENamed{"exn"}))
+	env.set("str.url-dec", NewTFn(TStr, TStr, ENamed{"exn"}))
+	env.set("path.join", NewTFn(TStr, NewTFn(TStr, TStr)))
+	env.set("eprint", NewTFn(TStr, TUnit, ENamed{"io"}))
 
 	// Streaming I/O — opening the stream can fail, so <io, exn>; stdin is
 	// always available so <io>.
@@ -4277,9 +4329,56 @@ func registerBuiltins(env *typeEnv) {
 		e := EVar{ID: FreshVar()}
 		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], v[1], e), TList{Element: TTuple{Elements: []Type{v[1], TList{Element: v[0]}}}}, e))
 	})
+	// The keys must be ordered; see checkBuiltinOperands.
+	registerPolyBuiltin(env, "col.sort-by", 2, func(v []Type) Type {
+		e := EVar{ID: FreshVar()}
+		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], v[1], e), TList{Element: v[0]}, e))
+	})
+	registerPolyBuiltin(env, "par-map", 2, func(v []Type) Type {
+		e := EVar{ID: FreshVar()}
+		return NewTFn(TList{Element: v[0]}, NewTFn(TInt, NewTFn(NewTFn(v[0], v[1], e), TList{Element: v[1]}, e, ENamed{"async"})))
+	})
+	registerDictBuiltins(env)
 	registerPolyBuiltin(env, "col.scan", 2, func(v []Type) Type {
 		e := EVar{ID: FreshVar()}
 		return NewTFn(TList{Element: v[0]}, NewTFn(v[1], NewTFn(NewTFn(v[1], NewTFn(v[0], v[1], e)), TList{Element: v[1]}, e)))
+	})
+}
+
+// registerDictBuiltins declares std.dict. Keys are Str or Int, which
+// checkBuiltinOperands sees to.
+func registerDictBuiltins(env *typeEnv) {
+	reg := func(name string, vars int, build func(dict func(value Type) Type, k, v Type, more []Type, e Effect) Type) {
+		registerPolyBuiltin(env, name, 2+vars, func(t []Type) Type {
+			dict := func(value Type) Type { return dictOf(t[0], value) }
+			return build(dict, t[0], t[1], t[2:], EVar{ID: FreshVar()})
+		})
+	}
+	type dictType = func(value Type) Type
+	pairs := func(k, v Type) Type { return TList{Element: TTuple{Elements: []Type{k, v}}} }
+	reg("dict.new", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(TUnit, d(v)) })
+	reg("dict.of", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(pairs(k, v), d(v)) })
+	reg("dict.get", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), NewTFn(k, optionOf(v))) })
+	reg("dict.get-or", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), NewTFn(k, NewTFn(v, v))) })
+	reg("dict.has", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), NewTFn(k, TBool)) })
+	reg("dict.set", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), NewTFn(k, NewTFn(v, d(v)))) })
+	reg("dict.del", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), NewTFn(k, d(v))) })
+	reg("dict.update", 0, func(d dictType, k, v Type, _ []Type, e Effect) Type {
+		return NewTFn(d(v), NewTFn(k, NewTFn(v, NewTFn(NewTFn(v, v, e), d(v), e))))
+	})
+	reg("dict.len", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), TInt) })
+	reg("dict.keys", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), TList{Element: k}) })
+	reg("dict.vals", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), TList{Element: v}) })
+	reg("dict.pairs", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), pairs(k, v)) })
+	reg("dict.merge", 0, func(d dictType, k, v Type, _ []Type, _ Effect) Type { return NewTFn(d(v), NewTFn(d(v), d(v))) })
+	reg("dict.map-vals", 1, func(d dictType, k, v Type, more []Type, e Effect) Type {
+		return NewTFn(d(v), NewTFn(NewTFn(v, more[0], e), d(more[0]), e))
+	})
+	reg("dict.filter", 0, func(d dictType, k, v Type, _ []Type, e Effect) Type {
+		return NewTFn(d(v), NewTFn(NewTFn(k, NewTFn(v, TBool, e)), d(v), e))
+	})
+	reg("col.count-by", 0, func(d dictType, k, v Type, _ []Type, e Effect) Type {
+		return NewTFn(TList{Element: v}, NewTFn(NewTFn(v, k, e), d(TInt), e))
 	})
 }
 
@@ -5187,6 +5286,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			own[d.Name] = true
 		}
 	}
+	s.checkDictKeys()
 	reported := map[string]bool{}
 	for _, e := range s.lateErrors {
 		if key := fmt.Sprint(e.Location, e.Message); !reported[key] {

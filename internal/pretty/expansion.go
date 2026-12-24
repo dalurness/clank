@@ -114,20 +114,15 @@ var qualifiedExpansions = [][2]string{
 	{"col.group", "collection.group-by"},
 	{"col.scan", "collection.scan"},
 
-	// Collection functions — Maps
-	{"map.new", "map.new"},
-	{"map.of", "map.of"},
-	{"map.get", "map.get"},
-	{"map.set", "map.set"},
-	{"map.del", "map.delete"},
-	{"map.has", "map.contains"},
-	{"map.keys", "map.keys"},
-	{"map.vals", "map.values"},
-	{"map.pairs", "map.pairs"},
-	{"map.len", "map.length"},
-	{"map.merge", "map.merge"},
-	{"map.mapv", "map.map-values"},
-	{"map.filterv", "map.filter-values"},
+	{"col.count-by", "collection.count-by"},
+	{"col.sort-by", "collection.sort-by-key"},
+
+	// Dict functions
+	{"dict.del", "dict.delete"},
+	{"dict.has", "dict.contains"},
+	{"dict.vals", "dict.values"},
+	{"dict.len", "dict.length"},
+	{"dict.map-vals", "dict.map-values"},
 
 	// Collection functions — Sets
 	{"set.new", "set.new"},

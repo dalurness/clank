@@ -2,6 +2,7 @@ package checker
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/token"
@@ -50,16 +51,39 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 		l, ok := s.applyTypeSubst(argTypes[0]).(TList)
 		return l.Element, ok
 	}
+	switch name {
+	case "dict.get", "dict.get-or", "dict.has", "dict.set", "dict.del", "dict.update":
+		// Int and Rat unify, so the dict's own type doesn't show a Rat key.
+		if len(argTypes) > 1 {
+			s.noteDict(dictOf(argTypes[1], TAny), call.Loc)
+		}
+	}
 	switch {
+	case name == "http.req" && len(argTypes) == 1:
+		s.checkRequest(argTypes[0], call.Args[0], errors)
+	case name == "col.sort-by" && len(argTypes) == 2:
+		f, ok := s.applyTypeSubst(argTypes[1]).(TFn)
+		if !ok || !hasNoOrder(f.Result) {
+			return
+		}
+		if _, fn := f.Result.(TFn); !fn {
+			s.reportUnordered(name, f.Result, call.Args[1], errors)
+		} else {
+			*errors = append(*errors, TypeError{
+				Code:     "E205",
+				Message:  "col.sort-by takes a function from an item to its sort key, as in col.sort-by(xs, fn(x) => x.age); to compare two items use col.sortby",
+				Location: call.Args[1].ExprLoc(),
+			})
+		}
 	case orderedBuiltins[name]:
 		for i, t := range argTypes {
-			if t = s.applyTypeSubst(t); containsFn(t) {
+			if t = s.applyTypeSubst(t); hasNoOrder(t) {
 				s.reportUnordered(name, t, call.Args[i], errors)
 				return
 			}
 		}
 	case orderedListBuiltins[name]:
-		if t, ok := elem(); ok && containsFn(t) {
+		if t, ok := elem(); ok && hasNoOrder(t) {
 			s.reportUnordered(name, t, call.Args[0], errors)
 		}
 	case name == "col.sortby" && len(argTypes) == 2:
@@ -92,34 +116,150 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 	}
 }
 
+// dictUse is a type with a dict in it, and the code it came up in.
+type dictUse struct {
+	t   Type
+	loc token.Loc
+}
+
+func (s *checkerState) noteDict(t Type, loc token.Loc) {
+	if containsType(s.applyTypeSubst(t), isDict) {
+		s.dicts = append(s.dicts, dictUse{t, loc})
+	}
+}
+
+// checkDictKeys reports dicts whose keys turned out to be something other
+// than Str or Int, each such type where it first comes up.
+func (s *checkerState) checkDictKeys() {
+	reported := map[string]bool{}
+	for _, use := range s.dicts {
+		containsType(s.applyTypeSubst(use.t), func(t Type) bool {
+			if !isDict(t) || s.canBeDictKey(t.(TGeneric).Args[0]) {
+				return false
+			}
+			key := showTypeWith(t.(TGeneric).Args[0], make(map[int]string))
+			if !reported[key] {
+				reported[key] = true
+				s.lateErrors = append(s.lateErrors, TypeError{
+					Code: "E304", Message: "dict keys are Str or Int, got " + key, Location: use.loc,
+				})
+			}
+			return false
+		})
+	}
+}
+
+func (s *checkerState) canBeDictKey(key Type) bool {
+	switch key := key.(type) {
+	case TBorrow:
+		return s.canBeDictKey(key.Inner)
+	case TVar:
+		return true
+	case TGeneric:
+		// A name that isn't a type is a type parameter.
+		return key.Name != "Option" && key.Name != "Ordering" && key.Name != "Dict" && !s.knownTypes[key.Name]
+	}
+	return key == TStr || key == TInt
+}
+
+// dictAsPairs is the type a for loop sees when it goes over a value of
+// type t: a dict is a list of (key, value) pairs.
+func (s *checkerState) dictAsPairs(t Type) Type {
+	resolved := s.applyTypeSubst(t)
+	if b, ok := resolved.(TBorrow); ok {
+		resolved = b.Inner
+	}
+	if d, ok := resolved.(TGeneric); ok && d.Name == "Dict" && len(d.Args) == 2 {
+		return TList{Element: TTuple{Elements: d.Args}}
+	}
+	return t
+}
+
+// dictHint says what to use where a dict was given and a list is needed.
+func (s *checkerState) dictHint(want, got Type) string {
+	_, isList := s.applyTypeSubst(want).(TList)
+	if d, ok := s.applyTypeSubst(got).(TGeneric); ok && d.Name == "Dict" && isList {
+		return " (dict.len counts its keys; dict.keys, dict.vals and dict.pairs give lists)"
+	}
+	return ""
+}
+
+// requestFields are what http.req takes; only url is required.
+var requestFields = []RecordField{
+	{Name: "url", Type: TStr}, {Name: "method", Type: TStr}, {Name: "body", Type: TStr}, {Name: "timeout", Type: TInt},
+	{Name: "headers", Type: TList{Element: TTuple{Elements: []Type{TStr, TStr}}}},
+}
+
+func (s *checkerState) checkRequest(t Type, at ast.Expr, errors *[]TypeError) {
+	report := func(message string) {
+		*errors = append(*errors, TypeError{Code: "E304", Message: "http.req: " + message, Location: at.ExprLoc()})
+	}
+	t = s.applyTypeSubst(s.applyRowSubst(t))
+	if isAnyType(t) || isUnresolvedVar(s, t) {
+		return
+	}
+	req, ok := t.(TRecord)
+	if !ok {
+		report("expected a record such as {url: \"...\"}, got " + showTypeWith(t, make(map[int]string)))
+		return
+	}
+	hasURL := req.RowVar >= 0
+	for _, f := range req.Fields {
+		hasURL = hasURL || f.Name == "url"
+		i := slices.IndexFunc(requestFields, func(known RecordField) bool { return known.Name == f.Name })
+		if i < 0 {
+			report(fmt.Sprintf("unknown field '%s'; it takes url, method, headers, body and timeout (ms)", f.Name))
+			continue
+		}
+		got := f.Type
+		if f.Name == "headers" {
+			got = s.dictAsPairs(got)
+		}
+		if !s.unifyTypes(got, requestFields[i].Type) {
+			got, want := s.showT2(f.Type, requestFields[i].Type)
+			report(fmt.Sprintf("field '%s' has type %s, expected %s", f.Name, got, want))
+		}
+	}
+	if !hasURL {
+		report("the field 'url' is missing")
+	}
+}
+
 func (s *checkerState) reportUnordered(name string, t Type, at ast.Expr, errors *[]TypeError) {
 	*errors = append(*errors, TypeError{
 		Code:     "E205",
-		Message:  fmt.Sprintf("%s cannot order values of type %s: functions have no ordering", name, showTypeWith(t, make(map[int]string))),
+		Message:  fmt.Sprintf("%s cannot order values of type %s: functions and dicts have no ordering", name, showTypeWith(t, make(map[int]string))),
 		Location: at.ExprLoc(),
 	})
 }
 
-func containsFn(t Type) bool {
-	switch t := t.(type) {
-	case TFn:
+// hasNoOrder reports whether values of a type can never be ordered because
+// there is a function or a dict in it.
+func hasNoOrder(t Type) bool {
+	return containsType(t, func(t Type) bool {
+		_, fn := t.(TFn)
+		return fn || isDict(t)
+	})
+}
+
+// containsType reports whether found holds for a type or one inside it, not
+// looking into functions.
+func containsType(t Type, found func(Type) bool) bool {
+	if found(t) {
 		return true
+	}
+	in := func(t Type) bool { return containsType(t, found) }
+	switch t := t.(type) {
 	case TList:
-		return containsFn(t.Element)
+		return in(t.Element)
 	case TTuple:
-		for _, e := range t.Elements {
-			if containsFn(e) {
-				return true
-			}
-		}
+		return slices.ContainsFunc(t.Elements, in)
+	case TGeneric:
+		return slices.ContainsFunc(t.Args, in)
 	case TRecord:
-		for _, f := range t.Fields {
-			if containsFn(f.Type) {
-				return true
-			}
-		}
+		return slices.ContainsFunc(t.Fields, func(f RecordField) bool { return in(f.Type) })
 	case TBorrow:
-		return containsFn(t.Inner)
+		return in(t.Inner)
 	}
 	return false
 }
@@ -127,7 +267,7 @@ func containsFn(t Type) bool {
 // arithmeticBuiltins return a Rat as soon as one operand is a Rat.
 var arithmeticBuiltins = map[string]bool{
 	"add": true, "sub": true, "mul": true, "div": true, "negate": true,
-	"math.abs": true, "math.min": true, "math.max": true,
+	"math.abs": true, "math.min": true, "math.max": true, "math.pow": true,
 }
 
 // numericResult gives an arithmetic builtin applied to a Rat its Rat
@@ -313,6 +453,10 @@ func (s *checkerState) checkHasFields(e ast.ExprFieldAccess, t Type, registry ma
 	case TTuple:
 		hint = "; take a tuple apart with a pattern"
 	case TGeneric:
+		if isDict(t) {
+			hint = "; look up a key with dict.get(d, \"" + e.Field + "\")"
+			break
+		}
 		if _, isVariant := registry[t.Name]; !isVariant {
 			return
 		}

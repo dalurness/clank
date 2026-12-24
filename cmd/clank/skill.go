@@ -77,7 +77,10 @@ main : () -> <io> () =
 - Strings concat with ` + "`++`" + `; ` + "`show`" + ` converts values to Str
 - Stdlib is import-free and module-qualified: ` + "`fs.read`" + `, ` + "`json.dec`" + `,
   ` + "`http.get`" + `, ` + "`proc.sh`" + `, ` + "`env.get`" + `, ` + "`rx.find`" + `, ` + "`math.abs`" + `, ` + "`str.*`" + `,
-  ` + "`col.*`" + `, ` + "`iter.*`" + `
+  ` + "`col.*`" + `, ` + "`iter.*`" + `, ` + "`dict.*`" + `, ` + "`path.*`" + `
+- Lookup, counting, grouping: ` + "`Dict<Str, Int>`" + ` (immutable, keys Str or Int):
+  ` + "`dict.of([(\"a\", 1)])`" + `, ` + "`dict.get-or(m, k, 0)`" + `, ` + "`dict.set(m, k, v)`" + ` returns a
+  new dict, ` + "`for (k, v) in m do ...`" + `. Records are for fixed fields
 - Effects are part of the type and are ENFORCED: pure ` + "`<>`" + `, ` + "`<io>`" + `,
   ` + "`<exn>`" + `, ` + "`<async>`" + `. The checker tracks builtin effects and
   propagates them through calls and higher-order functions, so a wrong
@@ -94,8 +97,8 @@ Gotchas:
 - List patterns: ` + "`match xs { [] => ... [x, ..rest] => ... }`" + `; also
   ` + "`[a, b]`" + ` (exact), ` + "`[.., last]`" + `, ` + "`[first, ..mid, last]`" + `; one ` + "`..`" + ` max
 - Effect operations take exactly one parameter (use a tuple for more)
-- Sort with a comparator: ` + "`col.sortby(xs, fn(a, b) => ...)`" + ` returning Int
-  or an Ordering, e.g. ` + "`cmp(a.age, b.age)`" + `
+- Sort by a key: ` + "`col.sort-by(xs, fn(x) => x.age)`" + `; with a comparator:
+  ` + "`col.sortby(xs, fn(a, b) => cmp(b.age, a.age))`" + `
 
 ## Modules and packages
 

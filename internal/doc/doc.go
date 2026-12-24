@@ -212,6 +212,36 @@ func builtinRegistry() []BuiltinEntry {
 		{"concat", fn(tAny, fn(tAny, tAny)), "Concatenate strings or lists (++ operator)"},
 		{"show", fn(tAny, tStr), "Convert any value to its string representation"},
 		{"print", fn(tStr, tUnit), "Print a string to stdout"},
+		{"eprint", tAny, "Print a string to stderr"},
+		{"str.fixed", tAny, "Number with a fixed count of decimals: str.fixed(2.5, 2) is 2.50"},
+		{"str.b64", tAny, "Encode as base64"},
+		{"str.unb64", tAny, "Decode base64, standard or URL-safe; raises if it isn't"},
+		{"str.url-enc", tAny, "Escape for use in a URL query or path segment"},
+		{"str.url-dec", tAny, "Undo URL escaping; raises if it is malformed"},
+		{"hash.sha256", tAny, "SHA-256 of a string, in hex"},
+
+		// Paths
+		{"path.base", tAny, "Last element of a path"},
+		{"path.dir", tAny, "Path without its last element"},
+		{"path.ext", tAny, "File name extension with its dot, or an empty string"},
+		{"path.join", tAny, "Join two paths with the system's separator"},
+
+		// Dicts
+		{"dict.new", tAny, "Empty dict; keys are Str or Int"},
+		{"dict.of", tAny, "Dict from a list of (key, value) pairs; the last wins for a repeated key"},
+		{"dict.get", tAny, "Value for a key, as an Option"},
+		{"dict.get-or", tAny, "Value for a key, or the given one if it is missing"},
+		{"dict.has", tAny, "Whether a key is there"},
+		{"dict.set", tAny, "New dict with a key set; the original is unchanged"},
+		{"dict.del", tAny, "New dict without a key"},
+		{"dict.update", tAny, "dict.update(d, key, default, f) sets key to f of its value, or of default if it is missing"},
+		{"dict.keys", tAny, "Keys, in the order they were first set"},
+		{"dict.vals", tAny, "Values, in the order of their keys"},
+		{"dict.pairs", tAny, "(key, value) pairs in order; a for loop over the dict gives the same"},
+		{"dict.len", tAny, "Number of keys"},
+		{"dict.merge", tAny, "Both dicts in one; the second wins for keys in both"},
+		{"dict.map-vals", tAny, "Apply a function to every value"},
+		{"dict.filter", tAny, "Keep the entries for which f(key, value) is true"},
 
 		// List operations
 		{"len", fn(tAnyList, tInt), "Length of a list"},
@@ -240,6 +270,11 @@ func builtinRegistry() []BuiltinEntry {
 		{"fs.exists", fn(tStr, tBool), "Check if a file or directory exists"},
 		{"fs.ls", fn(tStr, checker.NewTList(tStr)), "List directory entries"},
 		{"fs.mkdir", fn(tStr, tUnit), "Create directory (recursive)"},
+		{"fs.append", tAny, "Add text to the end of a file (path, text), creating it if needed"},
+		{"fs.mv", tAny, "Move or rename a file or directory (from, to); replaces an existing file"},
+		{"fs.cp", tAny, "Copy a file, or a directory with its contents (from, to); replaces existing files"},
+		{"fs.stat", tAny, "Size in bytes, time modified in unix seconds (dt.from takes it) and whether it is a directory"},
+		{"fs.walk", tAny, "Paths of all files in a directory and everything below it, in name order"},
 		{"fs.rm", fn(tStr, tUnit), "Remove file or directory"},
 
 		// JSON
@@ -248,6 +283,9 @@ func builtinRegistry() []BuiltinEntry {
 		{"json.get", fn(tAny, fn(tStr, tAny)), "Get field from record by key, returns Option"},
 		{"json.set", fn(tAny, fn(tStr, fn(tAny, tAny))), "Set field on record (record, key, value)"},
 		{"json.keys", fn(tAny, checker.NewTList(tStr)), "Get list of keys from a record"},
+		{"json.del", tAny, "Copy of a record without a field"},
+		{"json.type", tAny, "Kind of a decoded value: object, array, string, number, bool or null"},
+		{"json.pretty", tAny, "Encode a value to JSON indented by two spaces"},
 		{"json.merge", fn(tAny, fn(tAny, tAny)), "Merge two records (right wins on conflict)"},
 		{"json.as", fn(tAny, fn(tAny, tAny)), "Typed decode: json.as(raw, {name: \"\", age: 0}) validates against the template and returns its type; Some(x) fields optional; raises with a path on mismatch"},
 		{"json.or", fn(tAny, fn(tAny, tAny)), "Lenient typed decode: missing/mismatched fields take the template's defaults; never fails"},
@@ -268,6 +306,7 @@ func builtinRegistry() []BuiltinEntry {
 		{"http.post", fn(tStr, fn(tStr, tAny)), "HTTP POST request (url, body), returns {status, body, headers}"},
 		{"http.put", fn(tStr, fn(tStr, tAny)), "HTTP PUT request (url, body), returns {status, body, headers}"},
 		{"http.del", fn(tStr, tAny), "HTTP DELETE request, returns {status, body, headers}"},
+		{"http.req", tAny, "Any HTTP request: http.req({url: u, method: \"POST\", headers: [(\"Authorization\", \"Bearer x\")], body: b, timeout: 5000}); all but url are optional; returns {status, body, headers}"},
 		{"http.set-timeout", fn(tInt, tUnit), "Set HTTP request timeout in milliseconds (default: 30000)"},
 
 		// Regex
@@ -284,6 +323,9 @@ func builtinRegistry() []BuiltinEntry {
 		{"math.max", fn(tInt, fn(tInt, tInt)), "Maximum of two numbers"},
 		{"math.floor", fn(tAny, tInt), "Floor (round down to integer)"},
 		{"math.ceil", fn(tAny, tInt), "Ceiling (round up to integer)"},
+		{"math.round", tAny, "Round to the nearest integer, halves away from zero; for decimals see str.fixed"},
+		{"math.pow", tAny, "math.pow(base, exponent); an Int when both are"},
+		{"rand.int", tAny, "Random integer from lo to hi, both included"},
 		{"math.sqrt", fn(tAny, tAny), "Square root (returns Rat)"},
 
 		// Assertions
@@ -294,6 +336,7 @@ func builtinRegistry() []BuiltinEntry {
 		{"spawn", fn(tAny, tAny), "Spawn task in parallel goroutine, returns Future"},
 		{"await", fn(tAny, tAny), "Wait for Future result (raises if the task failed)"},
 		{"task-group", fn(tAny, tAny), "Structured concurrency: cancels children on failure"},
+		{"par-map", tAny, "par-map(xs, limit, f): map with at most limit calls running at once; results keep the order of xs; a raise cancels the rest"},
 		{"sleep", fn(tInt, tUnit), "Sleep milliseconds (interruptible by cancellation)"},
 		{"channel", fn(tInt, tAny), "Create channel with buffer n, returns (Sender, Receiver); channel(0) = rendezvous (send blocks until recv)"},
 		{"send", fn(tAny, fn(tAny, tUnit)), "Send value (blocks when buffer full; raises \"channel closed\")"},
@@ -462,6 +505,8 @@ func builtinRegistry() []BuiltinEntry {
 		{"col.min", fn(tAnyList, tAny), "Minimum element"},
 		{"col.max", fn(tAnyList, tAny), "Maximum element"},
 		{"col.group", fn(tAnyList, fn(fn(tAny, tAny), tAnyList)), "Group by key function"},
+		{"col.count-by", tAny, "How many items give each key: Dict from key to count"},
+		{"col.sort-by", tAny, "Sort by a key: col.sort-by(xs, fn(x) => x.age), or a tuple of keys; stable"},
 		{"col.scan", fn(tAnyList, fn(tAny, fn(fn(tAny, fn(tAny, tAny)), tAnyList))), "Running fold"},
 	}
 }

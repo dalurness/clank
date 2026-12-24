@@ -26,6 +26,7 @@ const (
 	KindList         = "list"
 	KindTuple        = "tuple"
 	KindRecord       = "record"
+	KindDict         = "dict"
 	KindUnion        = "union"
 	KindClosure      = "closure"
 	KindContinuation = "continuation"
@@ -58,6 +59,7 @@ type HeapObject struct {
 	Items       []Value           // list, tuple
 	Fields      map[string]Value  // record
 	FieldOrder  []string          // record field insertion order
+	Dict        *Dict             // dict
 	VariantTag  int               // union
 	UFields     []Value           // union fields
 	WordID      int               // closure
@@ -228,6 +230,10 @@ func ValRecord(fields map[string]Value, order []string) Value {
 	return Value{Tag: TagHEAP, Heap: &HeapObject{Kind: KindRecord, Fields: fields, FieldOrder: order}}
 }
 
+func ValDict(d *Dict) Value {
+	return Value{Tag: TagHEAP, Heap: &HeapObject{Kind: KindDict, Dict: d}}
+}
+
 func ValUnion(tag int, fields []Value) Value {
 	return Value{Tag: TagHEAP, Heap: &HeapObject{Kind: KindUnion, VariantTag: tag, UFields: fields}}
 }
@@ -353,6 +359,8 @@ func heapToString(o *HeapObject) string {
 			parts[i] = k + ": " + ValueToString(o.Fields[k])
 		}
 		return "{" + strings.Join(parts, ", ") + "}"
+	case KindDict:
+		return "dict.of(" + ValueToString(ValList(o.Dict.pairs())) + ")"
 	case KindUnion:
 		name := fmt.Sprintf("variant:%d", o.VariantTag)
 		if o.VariantTag < len(activeVariantNames) && activeVariantNames[o.VariantTag] != "" {
@@ -420,6 +428,8 @@ func heapEqual(a, b *HeapObject) bool {
 			}
 		}
 		return true
+	case KindDict:
+		return a.Dict.equal(b.Dict)
 	case KindUnion:
 		if a.VariantTag != b.VariantTag || len(a.UFields) != len(b.UFields) {
 			return false

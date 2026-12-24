@@ -35,6 +35,9 @@ type VMTrap struct {
 	// Both sides of a failed assert-eq, rendered; empty for other traps.
 	Expected string
 	Actual   string
+
+	// Raised is the message, on its own, of a raise nothing handled.
+	Raised string
 }
 
 func (e *VMTrap) Error() string {
@@ -42,6 +45,16 @@ func (e *VMTrap) Error() string {
 		return fmt.Sprintf("%s: %s (at %s, in %s)", e.Code, e.Message, e.Loc, e.Word)
 	}
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+// raisedMessage is what a handler gets when a task stopped with err and the
+// failure goes on in the task that waits for it.
+func raisedMessage(err error) string {
+	var trap *VMTrap
+	if errors.As(err, &trap) && trap.Raised != "" {
+		return trap.Raised
+	}
+	return err.Error()
 }
 
 // ExitError reports that the program called proc.exit. It is not a trap and
@@ -124,7 +137,8 @@ type VM struct {
 	testArgs  []string   // if non-nil, cli.args uses this instead of os.Args
 	testStdin io.Reader  // if non-nil, io.stdin-lines reads from this
 
-	// I/O capture (for testing)
+	// Printed lines go to out as they come, or are kept in Stdout without it.
+	out    io.Writer
 	Stdout []string
 }
 
@@ -145,6 +159,7 @@ type taskState struct {
 	topFrame    *CallFrame
 	result      *Value
 	errMsg      string
+	raised      string // see raisedMessage
 	parentID    int
 	groupID     int
 	cancelFlag  bool
@@ -214,11 +229,15 @@ func (vm *VM) root() *VM {
 	return vm
 }
 
-// appendStdout appends a line to Stdout in a thread-safe way.
+// appendStdout prints a line, or appends it to Stdout if output is captured, in a thread-safe way.
 func (vm *VM) appendStdout(s string) {
 	root := vm.root()
 	root.mu.Lock()
-	root.Stdout = append(root.Stdout, s)
+	if root.out != nil {
+		fmt.Fprintln(root.out, s)
+	} else {
+		root.Stdout = append(root.Stdout, s)
+	}
 	root.mu.Unlock()
 }
 
@@ -998,7 +1017,9 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 				name = vm.strings[effectID]
 			}
 			if name == "raise" && len(args) > 0 {
-				return vm.trap("E011", "uncaught raise: "+ValueToString(args[0]))
+				trap := vm.trap("E011", "uncaught raise: "+ValueToString(args[0]))
+				trap.Raised = ValueToString(args[0])
+				return trap
 			}
 			return vm.trap("E011", fmt.Sprintf("unhandled effect: %s", ast.SourceName(name)))
 		}
@@ -1693,7 +1714,9 @@ func (vm *VM) raiseOrTrap(code, message string) error {
 	if vm.doRaise(message) {
 		return nil
 	}
-	return vm.trap(code, message)
+	trap := vm.trap(code, message)
+	trap.Raised = message
+	return trap
 }
 
 // ── Builtin Dispatch (word IDs 0-299) ──
@@ -2203,6 +2226,9 @@ func (vm *VM) callBuiltin(wordID int) error {
 		return vm.builtinColScan()
 
 	default:
+		if n, ok := natives[wordID]; ok {
+			return vm.callLibrary(n)
+		}
 		return vm.trap("E010", fmt.Sprintf("unknown builtin word ID %d", wordID))
 	}
 }
@@ -2390,6 +2416,8 @@ func (vm *VM) runtimeTypeTag(v Value) string {
 			return "Tuple"
 		case KindRecord:
 			return "Record"
+		case KindDict:
+			return "Dict"
 		case KindUnion:
 			if v.Heap.VariantTag < len(vm.variantNames) && vm.variantNames[v.Heap.VariantTag] != "" {
 				return vm.variantNames[v.Heap.VariantTag]
@@ -2542,13 +2570,13 @@ func (vm *VM) builtinTaskGroup() error {
 	}
 
 	// Check for child failures
-	var firstChildErr string
+	var firstChildErr, firstRaised string
 	root.mu.Lock()
 	for childID := range group.childTaskIDs {
 		if child, ok := root.tasks[childID]; ok && child.status == "failed" {
-			firstChildErr = child.errMsg
+			firstChildErr, firstRaised = child.errMsg, child.raised
 			if firstChildErr == "" {
-				firstChildErr = "child task failed"
+				firstChildErr, firstRaised = "child task failed", "child task failed"
 			}
 			break
 		}
@@ -2560,7 +2588,7 @@ func (vm *VM) builtinTaskGroup() error {
 		return bodyErr
 	}
 	if firstChildErr != "" {
-		if !vm.doRaise(firstChildErr) {
+		if !vm.doRaise(firstRaised) {
 			return vm.trap("E014", firstChildErr)
 		}
 		return nil
@@ -3011,6 +3039,7 @@ func (vm *VM) opTaskSpawn() error {
 		} else {
 			task.status = "failed"
 			task.errMsg = execErr.Error()
+			task.raised = raisedMessage(execErr)
 		}
 		root.mu.Unlock()
 
@@ -3045,14 +3074,18 @@ func (vm *VM) opTaskAwait() error {
 
 	// Block until goroutine finishes (if still running)
 	if status == "running" || status == "suspended" {
-		<-task.resultCh
+		task.resultCh <- <-task.resultCh // others may be waiting too
+	}
+
+	if vm.ctx.Err() != nil {
+		return vm.trap("E011", "task cancelled")
 	}
 
 	// Read final status
 	root.mu.Lock()
 	status = task.status
 	result := task.result
-	errMsg := task.errMsg
+	errMsg, raised := task.errMsg, task.raised
 	root.mu.Unlock()
 
 	switch status {
@@ -3067,7 +3100,7 @@ func (vm *VM) opTaskAwait() error {
 			return vm.trap("E011", "awaited task was cancelled")
 		}
 	case "failed":
-		if !vm.doRaise(errMsg) {
+		if !vm.doRaise(raised) {
 			return vm.trap("E014", fmt.Sprintf("child task failed: %s", errMsg))
 		}
 	}
@@ -3125,7 +3158,7 @@ func (vm *VM) opTaskGroupExit(code []byte) error {
 			root.mu.Lock()
 			delete(root.taskGroups, groupID)
 			root.mu.Unlock()
-			if !vm.doRaise(child.errMsg) {
+			if !vm.doRaise(child.raised) {
 				return vm.trap("E014", fmt.Sprintf("child task failed: %s", child.errMsg))
 			}
 			return nil
@@ -3307,13 +3340,15 @@ func Execute(mod *compiler.BytecodeModule) (*Value, []string, error) {
 
 // ExecuteArgs runs a module with an explicit program argument list —
 // cli.args and cli.parse see these instead of raw os.Args, so programs
-// receive only their own args (not "run" and the script path).
-func ExecuteArgs(mod *compiler.BytecodeModule, args []string) (*Value, []string, error) {
+// receive only their own args (not "run" and the script path). Printed lines
+// are written to out as they come; a nil out returns them instead.
+func ExecuteArgs(mod *compiler.BytecodeModule, args []string, out io.Writer) (*Value, []string, error) {
 	v := New(mod)
 	if args == nil {
 		args = []string{}
 	}
 	v.testArgs = args
+	v.out = out
 	return v.runToExit()
 }
 

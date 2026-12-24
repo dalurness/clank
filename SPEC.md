@@ -261,7 +261,7 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 | Arithmetic | `add`, `sub`, `mul`, `div`, `mod`, `negate` |
 | Comparison | `eq`, `neq`, `lt`, `gt`, `lte`, `gte` |
 | Logic | `and`, `or`, `not` |
-| Strings | `str.cat`, `show`, `print`, `split`, `join`, `trim`, `str.len`, `str.chr`, `str.ord`, `str.get`, `str.slc`, `str.has`, `str.idx`, `str.ridx`, `str.pfx`, `str.sfx`, `str.up`, `str.lo`, `str.rep`, `str.rep1`, `str.pad`, `str.lpad`, `str.rev`, `str.lines`, `str.words`, `str.chars`, `str.int`, `str.rat` |
+| Strings | `str.cat`, `show`, `print`, `eprint` (stderr), `split`, `join`, `trim`, `str.len`, `str.chr`, `str.ord`, `str.get`, `str.slc`, `str.has`, `str.idx`, `str.ridx`, `str.pfx`, `str.sfx`, `str.up`, `str.lo`, `str.rep`, `str.rep1`, `str.pad`, `str.lpad`, `str.rev`, `str.lines`, `str.words`, `str.chars`, `str.int`, `str.rat`, `str.fixed(x, digits)`, `str.b64`, `str.unb64`, `str.url-enc`, `str.url-dec` |
 | Lists | `len`, `head`, `tail`, `cons`, `cat`, `rev`, `get`, `map`, `filter`, `fold`, `flat-map`, `range`, `zip` |
 
 Notes: `len` is list length — use `str.len` for strings. `range(a, b)` and
@@ -330,18 +330,54 @@ the nearest `Rat`.
 | Assertions | `assert(cond)`, `assert-eq(actual, expected)` — failure stops the program with both values shown; `handle` cannot catch it, so no effect is needed |
 | For-loops | `for x in list do expr`, `for x in list if pred do expr`, `for x in list fold acc = init do expr` |
 
+### Dicts
+
+`Dict<K, V>` maps keys to values when the keys are only known at run time;
+records are for fixed, known fields. Keys are `Str` or `Int`. A dict never
+changes: `set`, `del` and `update` return a new one, which is cheap at any
+size. It keeps the order in which keys were first set.
+
+```clank
+let ages = dict.of([("ada", 36), ("bob", 41)])   # Dict<Str, Int>; dict.new() is empty
+dict.get(ages, "ada")                            # Some(36)
+dict.get-or(ages, "eve", 0)                      # 0
+dict.set(ages, "eve", 29)                        # a new dict; ages is unchanged
+for (name, age) in ages do print("${name}: ${age}")
+
+count : (words: [Str]) -> <> Dict<Str, Int> =
+  for w in words fold m = dict.new() do dict.update(m, w, 0, fn(n) => n + 1)
+```
+
+| Function | Type |
+|----------|------|
+| `dict.new`, `dict.of` | `() -> Dict<k, v>`, `[(k, v)] -> Dict<k, v>` |
+| `dict.get`, `dict.get-or`, `dict.has` | `(Dict<k, v>, k) -> Option<v>`, `(Dict<k, v>, k, v) -> v`, `(Dict<k, v>, k) -> Bool` |
+| `dict.set`, `dict.del` | `(Dict<k, v>, k, v) -> Dict<k, v>`, `(Dict<k, v>, k) -> Dict<k, v>` |
+| `dict.update` | `(Dict<k, v>, k, v, v -> <e> v) -> <e> Dict<k, v>` — the third argument stands in for a missing value |
+| `dict.keys`, `dict.vals`, `dict.pairs`, `dict.len` | `[k]`, `[v]`, `[(k, v)]`, `Int` |
+| `dict.merge` | `(Dict<k, v>, Dict<k, v>) -> Dict<k, v>` — the second wins |
+| `dict.map-vals`, `dict.filter` | `(Dict<k, v>, v -> <e> w) -> <e> Dict<k, w>`, `(Dict<k, v>, (k, v) -> <e> Bool) -> <e> Dict<k, v>` |
+| `col.count-by` | `([a], a -> <e> k) -> <e> Dict<k, Int>` |
+
+Two dicts are equal when they have equal values for the same keys, in any
+order. `json.enc` writes a dict as an object. To decode an object with unknown
+keys, give `json.as` a dict with one example entry:
+`json.as(raw, dict.of([("", 0)]))` is a `Dict<Str, Int>`.
+
 ### Standard Library (module-qualified, always available)
 
 | Module | Functions | Purpose |
 |--------|-----------|---------|
-| `fs` | `fs.read`, `fs.write`, `fs.exists`, `fs.ls`, `fs.mkdir`, `fs.rm` | File I/O |
-| `json` | `json.enc`, `json.dec`, `json.get`, `json.set`, `json.keys`, `json.merge`, `json.as`, `json.or` | JSON encode/decode; `json.as(raw, template)` is the typed decode: the template value doubles as the schema (`json.as(json.dec(body), {name: "", age: 0, nick: Some("")})` returns `{name: Str, age: Int, nick: Option[Str]}`; mismatches raise with a path like `user.roles[1]: expected Str, got Int`). `json.or` is the lenient variant: missing/mismatched fields take the template's defaults |
+| `fs` | `fs.read`, `fs.write`, `fs.exists`, `fs.ls`, `fs.mkdir`, `fs.rm`, `fs.append`, `fs.mv`, `fs.cp`, `fs.stat`, `fs.walk` | File I/O. `fs.cp` copies a directory with its contents, and symbolic links in it as links; `fs.stat` returns `{size: Int, modified: Int, dir: Bool}` with the time in unix seconds; `fs.walk` lists every file below a directory |
+| `path` | `path.base`, `path.dir`, `path.ext`, `path.join(a, b)` | File paths, with the system's separator |
+| `json` | `json.enc`, `json.dec`, `json.get`, `json.set`, `json.keys`, `json.del`, `json.merge`, `json.type`, `json.pretty`, `json.as`, `json.or` | JSON encode/decode; `json.as(raw, template)` is the typed decode: the template value doubles as the schema (`json.as(json.dec(body), {name: "", age: 0, nick: Some("")})` returns `{name: Str, age: Int, nick: Option[Str]}`; mismatches raise with a path like `user.roles[1]: expected Str, got Int`). `json.or` is the lenient variant: missing/mismatched fields take the template's defaults |
 | `env` | `env.get`, `env.set`, `env.has`, `env.all` | Environment variables |
 | `proc` | `proc.run`, `proc.sh`, `proc.exit` | Process execution |
-| `http` | `http.get`, `http.post`, `http.put`, `http.del`, `http.set-timeout` | HTTP client |
+| `http` | `http.get`, `http.post`, `http.put`, `http.del`, `http.req`, `http.set-timeout` | HTTP client. `http.req({url: u, method: "POST", headers: [("Authorization", "Bearer x")], body: b, timeout: 5000})` sends any request; all but `url` are optional |
 | `rx` | `rx.ok`, `rx.find`, `rx.replace`, `rx.split`, `rx.groups`, `rx.groups-all` | Regex (`rx.groups(s, pat)` returns `[whole, g1, g2, ...]` of the first match, `[]` if none — pairs well with list patterns) |
-| `math` | `math.abs`, `math.min`, `math.max`, `math.floor`, `math.ceil`, `math.sqrt` | Math |
-| `col` | `col.rev`, `col.sort`, `col.sortby`, `col.uniq`, `col.zip`, `col.unzip`, `col.flat`, `col.flatmap`, `col.take`, `col.drop`, `col.nth`, `col.find`, `col.any`, `col.all`, `col.count`, `col.enum`, `col.chunk`, `col.win`, `col.intersperse`, `col.rep`, `col.sum`, `col.prod`, `col.min`, `col.max`, `col.group`, `col.scan` | Collection operations |
+| `math` | `math.abs`, `math.min`, `math.max`, `math.floor`, `math.ceil`, `math.round`, `math.sqrt`, `math.pow` | Math |
+| `rand`, `hash` | `rand.int(lo, hi)` (both included), `hash.sha256` (hex) | Random numbers, hashing |
+| `col` | `col.rev`, `col.sort`, `col.sortby`, `col.sort-by`, `col.uniq`, `col.zip`, `col.unzip`, `col.flat`, `col.flatmap`, `col.take`, `col.drop`, `col.nth`, `col.find`, `col.any`, `col.all`, `col.count`, `col.enum`, `col.chunk`, `col.win`, `col.intersperse`, `col.rep`, `col.sum`, `col.prod`, `col.min`, `col.max`, `col.group`, `col.count-by`, `col.scan` | Collection operations. `col.sort-by(xs, fn(x) => x.age)` sorts by a key, `col.sortby` with a comparator |
 | `iter` | `iter.of`, `iter.range`, `iter.collect`, `iter.map`, `iter.filter`, `iter.take`, `iter.drop`, `iter.fold`, `iter.count`, `iter.sum`, `iter.any`, `iter.all`, `iter.find`, `iter.each`, `iter.drain`, `iter.enumerate`, `iter.chain`, `iter.zip`, `iter.take-while`, `iter.drop-while`, `iter.flatmap`, `iter.first`, `iter.last`, `iter.join`, `iter.repeat`, `iter.once`, `iter.empty`, `iter.unfold`, `iter.scan`, `iter.dedup`, `iter.chunk`, `iter.window`, `iter.intersperse`, `iter.cycle`, `iter.nth`, `iter.min`, `iter.max`, `iter.generate` | Lazy iterators |
 | `dt` | `dt.now`, `dt.unix`, `dt.from`, `dt.to`, `dt.parse`, `dt.fmt`, `dt.add`, `dt.sub`, `dt.tz`, `dt.iso`, `dt.ms`, `dt.sec`, `dt.min`, `dt.hr`, `dt.day` | Date/time |
 | `csv` | `csv.dec`, `csv.enc`, `csv.decf`, `csv.encf`, `csv.hdr`, `csv.rows`, `csv.maps`, `csv.opts` | CSV encode/decode |
@@ -367,6 +403,7 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 | `select-wait` | `[(source, a -> <e> b)] -> <e, async> b` | Block until first ready arm; source is a `Receiver` (handler gets value), `Future` (handler gets result), or `Int` timeout in ms (handler gets `()`). Raises `"channel closed"` if every channel arm closes with no timeout arm |
 | `close-sender` | `Sender[a] -> <async> ()` | Close sender half (wakes blocked senders/receivers) |
 | `close-receiver` | `Receiver[a] -> <async> ()` | Close receiver half |
+| `par-map` | `([a], Int, a -> <e> b) -> <e, async> [b]` | Map with at most that many calls running at once; keeps the order, and a raise cancels the rest (`shield` holds that off) |
 | `sleep` | `Int -> <async> ()` | Sleep milliseconds (interruptible) |
 | `task-group` | `(() -> <e> a) -> <e, async> a` | Structured concurrency (cancels children on failure) |
 | `shield` | `(() -> <e> a) -> <e, async> a` | Cancellation protection |
@@ -403,7 +440,7 @@ type Option<a> = Some(a) | None
 type Ordering = Lt | Eq_ | Gt
 ```
 
-Functions that return `Option`: `json.get`, `env.get`, `col.nth`, `col.find`, `iter.find`, `iter.first`, `iter.last`, `iter.nth`, `iter.min`, `iter.max`, `str.int`, `str.rat`, `cli.get`, `cli.pos`, `try-recv`, `recv-opt`. Unwrap the result before using it: `col.nth(xs, 0) + 1` is a type error. By contrast `head`, `get`, `str.get`, `col.min` and `col.max` stop the program when there is no such element, and `str.idx`/`str.ridx` return -1.
+Functions that return `Option`: `dict.get`, `json.get`, `env.get`, `col.nth`, `col.find`, `iter.find`, `iter.first`, `iter.last`, `iter.nth`, `iter.min`, `iter.max`, `str.int`, `str.rat`, `cli.get`, `cli.pos`, `try-recv`, `recv-opt`. Unwrap the result before using it: `col.nth(xs, 0) + 1` is a type error. By contrast `head`, `get`, `str.get`, `col.min` and `col.max` stop the program when there is no such element, and `str.idx`/`str.ridx` return -1.
 
 Record results: `proc.run` returns `{code: Int, stdout: Str, stderr: Str}`, the `http` calls `{status: Int, body: Str, headers: [(Str, Str)]}`, and `dt` functions `{year, month, day, hour, min, sec: Int, tz: Str}`.
 

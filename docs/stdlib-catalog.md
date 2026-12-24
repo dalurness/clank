@@ -207,27 +207,9 @@ Extensions to built-in list ops (`map`, `filter`, `fold`, `len`, `head`, `tail`,
 | `col.group` | `([a], (a) -> <> k) -> <> [(k, [a])]` | Group by key function |
 | `col.scan` | `([a], b, (b, a) -> <> b) -> <> [b]` | Running fold |
 
-#### Maps (association lists / ordered maps)
+#### Maps
 
-```
-type Map<k, v> = [(k, v)]   # ordered association list
-```
-
-| Word | Signature | Description |
-|------|-----------|-------------|
-| `map.new` | `() -> <> Map<k, v>` | Empty map |
-| `map.of` | `([(k, v)]) -> <> Map<k, v>` | From list of pairs |
-| `map.get` | `(Map<k, v>, k) -> <> Option<v>` | Lookup by key |
-| `map.set` | `(Map<k, v>, k, v) -> <> Map<k, v>` | Insert or update |
-| `map.del` | `(Map<k, v>, k) -> <> Map<k, v>` | Remove key |
-| `map.has` | `(Map<k, v>, k) -> <> Bool` | Contains key |
-| `map.keys` | `(Map<k, v>) -> <> [k]` | All keys |
-| `map.vals` | `(Map<k, v>) -> <> [v]` | All values |
-| `map.pairs` | `(Map<k, v>) -> <> [(k, v)]` | All key-value pairs |
-| `map.len` | `(Map<k, v>) -> <> Int` | Number of entries |
-| `map.merge` | `(Map<k, v>, Map<k, v>) -> <> Map<k, v>` | Merge (right wins) |
-| `map.mapv` | `(Map<k, v>, (v) -> <e> w) -> <e> Map<k, w>` | Map over values |
-| `map.filterv` | `(Map<k, v>, (v) -> <> Bool) -> <> Map<k, v>` | Filter by value |
+Built as `dict.*`; see Dicts in SPEC.md §5.
 
 #### Sets
 

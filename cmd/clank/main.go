@@ -795,7 +795,11 @@ func cmdRun(program *ast.Program, programArgs []string, jsonOut bool) int {
 		}
 		return 0 // no main function
 	}
-	_, stdout, err := vm.ExecuteArgs(mod, programArgs)
+	var out io.Writer
+	if !jsonOut {
+		out = os.Stdout
+	}
+	_, stdout, err := vm.ExecuteArgs(mod, programArgs, out)
 	if stdout == nil {
 		stdout = []string{}
 	}
@@ -812,9 +816,6 @@ func cmdRun(program *ast.Program, programArgs []string, jsonOut bool) int {
 		}
 		emitJSON(runEnvelope{OK: true, Stdout: stdout})
 		return 0
-	}
-	for _, line := range stdout {
-		fmt.Println(line)
 	}
 	if exited {
 		return exit.Code
