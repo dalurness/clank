@@ -99,7 +99,10 @@ func (d *Dict) get(key dictKey) (Value, bool) {
 			return Value{}, false
 		}
 		if e := n.slots[at].entry; e != nil {
-			return e.value, e.key == key
+			if e.key != key {
+				return Value{}, false
+			}
+			return e.value, true
 		}
 		n = n.slots[at].node
 	}

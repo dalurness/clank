@@ -50,7 +50,7 @@ func (l *linker) importPackage(name string, from *loadedPackage) (*loadedPackage
 		}
 		res, err := l.packageSource()
 		if err != nil {
-			return nil, fmt.Errorf("cannot load external package '%s': %w", name, err)
+			return nil, fmt.Errorf("cannot load the packages of this project (importing '%s'): %w", name, err)
 		}
 		l.resolution = res
 	}
@@ -262,7 +262,12 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 			}
 		}
 
-		tops, err := l.expandImports(pf.program.TopLevels, fileDir, srcRoot)
+		tops, err := l.expandImports(pf.program.TopLevels, func(modPath []string) (string, error) {
+			if path, err := ResolveModulePath(modPath, fileDir); err == nil {
+				return path, nil
+			}
+			return ResolveModulePath(modPath, srcRoot)
+		})
 		if err != nil {
 			return nil, err
 		}

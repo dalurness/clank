@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 )
 
 // ── std.csv — CSV encode/decode ──
@@ -155,8 +156,14 @@ func (vm *VM) builtinCsvOpts() error {
 	optsVal, _ := vm.pop()
 	delim := ','
 	if optsVal.Tag == TagHEAP && optsVal.Heap.Kind == KindRecord {
-		if d, ok := optsVal.Heap.Fields["delim"]; ok && d.Tag == TagSTR && len(d.StrVal) > 0 {
-			delim = rune(d.StrVal[0])
+		for name, v := range optsVal.Heap.Fields {
+			if name != "delim" {
+				return vm.raiseOrTrap("E900", fmt.Sprintf("csv.opts: unknown option '%s'; the only one is delim", name))
+			}
+			if v.Tag != TagSTR || utf8.RuneCountInString(v.StrVal) != 1 {
+				return vm.raiseOrTrap("E900", "csv.opts: delim must be one character")
+			}
+			delim, _ = utf8.DecodeRuneInString(v.StrVal)
 		}
 	}
 	r := csv.NewReader(strings.NewReader(s))

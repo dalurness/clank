@@ -50,11 +50,11 @@ func LexNamed(source, file string) ([]token.Token, *token.LexError) {
 }
 
 type lexer struct {
-	source      string
-	pos         int
-	line        int
-	col         int
-	interpDepth int // >0 when inside ${...} within an interpolated string
+	source     string
+	pos        int
+	line       int
+	col        int
+	interpOpen []int // for each ${ not closed yet, how many { are open inside it
 }
 
 func (l *lexer) loc() token.Loc {
@@ -218,12 +218,16 @@ func (l *lexer) lex() ([]token.Token, *token.LexError) {
 
 		// Delimiters
 		if token.Delimiters[ch] {
-			// When inside string interpolation, a } at depth 1 ends the interpolation
-			if ch == '}' && l.interpDepth > 0 {
+			// Inside string interpolation, the } that no { in it opened ends it.
+			if at := len(l.interpOpen) - 1; at >= 0 && ch == '{' {
+				l.interpOpen[at]++
+			} else if at >= 0 && ch == '}' && l.interpOpen[at] > 0 {
+				l.interpOpen[at]--
+			} else if at >= 0 && ch == '}' {
 				l.advance()
 				endLine, endCol := l.endLoc()
 				tokens = append(tokens, token.Token{Tag: token.InterpEnd, Value: "}", Loc: token.Loc{Line: start.Line, Col: start.Col, EndLine: endLine, EndCol: endCol}})
-				l.interpDepth--
+				l.interpOpen = l.interpOpen[:at]
 				// Resume scanning the rest of the string
 				strStart := l.loc()
 				toks, err := l.scanString(&strStart)
@@ -250,7 +254,7 @@ func (l *lexer) lex() ([]token.Token, *token.LexError) {
 // scanString scans the body of a string literal (after the opening " or after
 // an InterpEnd resumes). It returns tokens until the closing " or the next ${.
 // On ${, it emits a Str token for the content so far, then an InterpStart
-// token, increments interpDepth, and returns — the main loop lexes the
+// token, notes the open interpolation, and returns — the main loop lexes the
 // expression, and when it hits the matching }, it calls scanString again.
 func (l *lexer) scanString(start *token.Loc) ([]token.Token, *token.LexError) {
 	var tokens []token.Token
@@ -270,7 +274,7 @@ func (l *lexer) scanString(start *token.Loc) ([]token.Token, *token.LexError) {
 			l.advance() // {
 			endLine, endCol = l.endLoc()
 			tokens = append(tokens, token.Token{Tag: token.InterpStart, Value: "${", Loc: token.Loc{Line: interpStart.Line, Col: interpStart.Col, EndLine: endLine, EndCol: endCol}})
-			l.interpDepth++
+			l.interpOpen = append(l.interpOpen, 0)
 			return tokens, nil
 		}
 

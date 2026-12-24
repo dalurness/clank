@@ -59,6 +59,26 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 		}
 	}
 	switch {
+	case name == "show" && len(argTypes) == 1:
+		if f, ok := s.applyTypeSubst(argTypes[0]).(TFn); ok {
+			missing := "it"
+			if inner, ok := call.Args[0].(ast.ExprApply); ok {
+				missing = "the call"
+				switch fn := inner.Fn.(type) {
+				case ast.ExprVar:
+					missing = "'" + fn.Name + "'"
+				case ast.ExprFieldAccess:
+					if v, ok := fn.Object.(ast.ExprVar); ok {
+						missing = "'" + v.Name + "." + fn.Field + "'"
+					}
+				}
+			}
+			*errors = append(*errors, TypeError{
+				Code:     "E304",
+				Message:  fmt.Sprintf("this is a function, not a value to show: %s still needs %s", missing, neededArg(f.Param)),
+				Location: call.Args[0].ExprLoc(),
+			})
+		}
 	case name == "http.req" && len(argTypes) == 1:
 		s.checkRequest(argTypes[0], call.Args[0], errors)
 	case name == "col.sort-by" && len(argTypes) == 2:
@@ -114,6 +134,13 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 			Location: call.Args[0].ExprLoc(),
 		})
 	}
+}
+
+func neededArg(t Type) string {
+	if _, unknown := t.(TVar); unknown || t == TUnit {
+		return "to be called"
+	}
+	return "an argument of type " + showTypeWith(t, make(map[int]string))
 }
 
 // dictUse is a type with a dict in it, and the code it came up in.

@@ -20,7 +20,7 @@ func (vm *VM) builtinJsonEnc() error {
 		return err
 	}
 	goVal := valueToGo(v)
-	data, jsonErr := json.Marshal(goVal)
+	data, jsonErr := encodeJSON(goVal)
 	if jsonErr != nil {
 		return vm.trap("E901", fmt.Sprintf("json.enc: %v", jsonErr))
 	}
@@ -446,11 +446,11 @@ func (o orderedObject) MarshalJSON() ([]byte, error) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		name, err := json.Marshal(f.name)
+		name, err := encodeJSON(f.name)
 		if err != nil {
 			return nil, err
 		}
-		value, err := json.Marshal(f.value)
+		value, err := encodeJSON(f.value)
 		if err != nil {
 			return nil, err
 		}
@@ -460,6 +460,17 @@ func (o orderedObject) MarshalJSON() ([]byte, error) {
 	}
 	b.WriteByte('}')
 	return b.Bytes(), nil
+}
+
+// encodeJSON is json.Marshal, but leaves <, > and & as they are.
+func encodeJSON(v interface{}) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
 func valueToGo(v Value) interface{} {
@@ -525,7 +536,7 @@ func ValueToJSON(v Value) (string, bool) {
 	if !jsonRenderable(v) {
 		return "", false
 	}
-	data, err := json.Marshal(valueToGo(v))
+	data, err := encodeJSON(valueToGo(v))
 	if err != nil {
 		return "", false
 	}
@@ -643,10 +654,14 @@ var jsonBuiltins = map[string]NativeFunc{
 		return Value{}, vm.trap("E901", "json.type: not a JSON value: "+vm.runtimeTypeTag(args[0]))
 	},
 	"json.pretty": func(vm *VM, args []Value) (Value, error) {
-		data, err := json.MarshalIndent(valueToGo(args[0]), "", "  ")
+		data, err := encodeJSON(valueToGo(args[0]))
 		if err != nil {
 			return Value{}, vm.trap("E901", fmt.Sprintf("json.pretty: %v", err))
 		}
-		return ValStr(string(data)), nil
+		var indented bytes.Buffer
+		if err := json.Indent(&indented, data, "", "  "); err != nil {
+			return Value{}, vm.trap("E901", fmt.Sprintf("json.pretty: %v", err))
+		}
+		return ValStr(indented.String()), nil
 	},
 }

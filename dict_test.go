@@ -252,3 +252,148 @@ func TestEprintGoesToStderr(t *testing.T) {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
+
+func TestLibraryAnswersFoundByTheFullCheck(t *testing.T) {
+	expectOutput(t, `
+main : () -> <io, exn> () = {
+  print(srv.json(200, {m: "a\"b", n: [1, 2]}).body)
+  let d = dt.from(1700000000)
+  print("${dt.fmt(d, "%Y-%m-%dT%H:%M:%S")} ${dt.fmt(d, "DD/MM/YY HH:mm:ss")} ${dt.fmt(d, "%a %d %b")}")
+  print(dt.iso(dt.parse("2024-02-29", "%Y-%m-%d")))
+  print(show(csv.opts({delim: ";"}, "a;b")))
+  print(handle show(csv.opts({sep: ";"}, "a;b")) { return x -> x, raise e resume _ -> e })
+}
+`, `{"m":"a\"b","n":[1,2]}
+2023-11-14T22:13:20 14/11/23 22:13:20 Tue 14 Nov
+2024-02-29T00:00:00Z
+[[a, b]]
+csv.opts: unknown option 'sep'; the only one is delim`)
+	out, errOut, code := runClank(t, "eval", `"${str.pad("ab", 5)}"`)
+	if code == 0 || !strings.Contains(out+errOut, "'str.pad' still needs an argument of type Str") {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+}
+
+// Flags after the file are the program's, also those that clank has too.
+func TestFlagsReachTheProgram(t *testing.T) {
+	path := writeTmpFile(t, "args.clk", `main : () -> <io> () = print(show(cli.args()))`)
+	want := "[--name, bob, -x, --json, --, --help]"
+	for _, args := range [][]string{
+		{"run", path, "--name", "bob", "-x", "--json", "--", "--help"},
+		{path, "--name", "bob", "-x", "--json", "--", "--help"},
+		{"run", path, "--", "--name", "bob", "-x", "--json", "--", "--help"},
+	} {
+		if out, errOut, code := runClank(t, args...); code != 0 || strings.TrimSpace(out) != want {
+			t.Errorf("clank %v: exit %d, got %s%s", args, code, out, errOut)
+		}
+	}
+}
+
+// A key that isn't there but shares a place with one that is has no count.
+func TestCountByWithManyKeys(t *testing.T) {
+	expectOutput(t, `
+main : () -> <io> () = {
+  let once = col.count-by(1..=2000, fn(x) => "k${x}")
+  print(show(col.all(dict.vals(once), fn(n) => n == 1)))
+}
+`, "true")
+}
+
+// The accumulator's type becomes known inside the loop, also when it holds a
+// type of the program.
+func TestFoldAccumulatorOfOwnType(t *testing.T) {
+	expectOutput(t, `
+type Stat = Stat(Int)
+add-one : (m: Dict<Str, Stat>, k: Str) -> <> Dict<Str, Stat> = dict.set(m, k, Stat(1))
+keep : (m: Option<Stat>) -> <> Option<Stat> = Some(Stat(2))
+main : () -> <io> () = {
+  let m = for k in ["a", "b"] fold m = dict.new() do add-one(m, k)
+  let o = for _ in [1] fold o = None do keep(o)
+  print("${dict.len(m)} ${match o { Some(Stat(n)) => n, None => 0 }}")
+}
+`, "2 2")
+}
+
+func TestJSONKeepsMarkupAndOptionsTakeNegativeNumbers(t *testing.T) {
+	path := writeTmpFile(t, "x.clk", `
+main : () -> <io, exn> () = {
+  let p = cli.parse([cli.opt("top", "t", "")])
+  print(json.enc({a: "<b> & c", d: dict.of([("<k>", 1)])}))
+  print(json.pretty({a: "<b>"}))
+  print(show((cli.get(p, "top"), cli.pos(p, 0))))
+}
+`)
+	out, errOut, _ := runClank(t, "run", path, "--top", "-5", "f")
+	if want := "{\"a\":\"<b> & c\",\"d\":{\"<k>\":1}}\n{\n  \"a\": \"<b>\"\n}\n(Some(-5), Some(f))"; strings.TrimSpace(out) != want {
+		t.Fatalf("got %s%s\nwant %s", out, errOut, want)
+	}
+}
+
+func TestTestsImportFromSrc(t *testing.T) {
+	p := newPkgProject(t)
+	p.write("clank.pkg", manifestOf("app", "1.0.0", ""))
+	p.write("src/a.clk", "mod a\nuse b (four)\npub f : () -> <> Int = four()\n")
+	p.write("src/b.clk", "mod b\npub four : () -> <> Int = 4\n")
+	p.write("test/a_test.clk", "use a (f)\ntest \"x\" = assert-eq(f(), 4)\n")
+	p.write("test/b_test.clk", "use src.a (f)\ntest \"y\" = assert-eq(f(), 4)\n")
+	if out := p.ok("test"); !strings.Contains(out, "2 passed") {
+		t.Fatal(out)
+	}
+}
+
+func TestLintKnowsEffectAndTestUsesOfImports(t *testing.T) {
+	path := writeTmpFile(t, "x.clk", `use store (store, only-tested, unused)
+f : () -> <store> Str = perform load(())
+test "x" = assert-eq(only-tested(), 1)
+`)
+	out, errOut, _ := runClank(t, "lint", path)
+	if got := out + errOut; strings.Contains(got, "'store'") || strings.Contains(got, "'only-tested'") {
+		t.Fatal(got)
+	}
+}
+
+func TestBracesInsideInterpolation(t *testing.T) {
+	out, errOut, _ := runClank(t, "eval", `"${match Some(1) { Some(n) => n, None => 0 }} ${{a: "${{b: 2}.b}"}.a} {x}"`)
+	if strings.TrimSpace(out) != "1 2 {x}" {
+		t.Fatal(out, errOut)
+	}
+	path := writeTmpFile(t, "x.clk", "main : () -> <io> () = print(\"${match Some(1) { Some(n) => n, None => 0 }}\")\n")
+	if out, errOut, code := runClank(t, "fmt", path); code != 0 {
+		t.Fatal(out, errOut)
+	}
+	if out, errOut, _ := runClank(t, "run", path); strings.TrimSpace(out) != "1" {
+		t.Fatal(out, errOut)
+	}
+}
+
+func TestConstrainedGenericCalls(t *testing.T) {
+	expectOutput(t, `
+total : (xs: [A]) -> <> [A] where Ord A = col.sort(xs)
+text : (x: A) -> <> Str where Show A = show(x)
+twice : (x: B) -> <> Str where Show B = text(x) ++ text(x)
+main : () -> <io> () = {
+  let top = fn(xs) => head(total(xs))
+  let inner = fn(x) => text(x)
+  print("${top([3, 1])} ${inner(4)} ${twice(5)} ${text(Some(1))} ${text(dict.of([("a", 1)]))}")
+}
+`, "1 4 55 Some(1) dict.of([(a, 1)])")
+	path := writeTmpFile(t, "x.clk", `
+type P = P(Int)
+text : (x: A) -> <> Str where Ord A = show(x)
+main : () -> <io> () = print(text(P(1)))
+`)
+	if out, errOut, code := runClank(t, "check", path); code == 0 || !strings.Contains(out+errOut, "E205") {
+		t.Fatal(out, errOut)
+	}
+}
+
+func TestDateFormatText(t *testing.T) {
+	expectOutput(t, `
+main : () -> <io, exn> () = {
+  let d = dt.from(0)
+  print("${dt.fmt(d, "%%Y 100%% Mon 1 %Y")}|${dt.fmt(d, "Week 1 YYYY")}|${dt.fmt(d, "summer %y")}|${dt.fmt(d, "2006/01")}")
+  print(dt.iso(dt.parse("2024-02-29T12:00:00+02:00", "ISO")))
+  print(dt.iso(dt.parse("29 Feb 2024 23:00 -0100", "%d %b %Y %H:%M %z")))
+}
+`, "%Y 100% Mon 1 1970|Week 1 1970|summer 70|1970/01\n2024-02-29T10:00:00Z\n2024-03-01T00:00:00Z")
+}

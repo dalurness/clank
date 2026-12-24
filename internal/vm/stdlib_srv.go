@@ -317,7 +317,11 @@ func (vm *VM) builtinSrvJSON() error {
 	if jsonVal.Tag == TagSTR {
 		body = jsonVal.StrVal
 	} else {
-		body = valShow(jsonVal)
+		data, err := encodeJSON(valueToGo(jsonVal))
+		if err != nil {
+			return vm.trap("E901", fmt.Sprintf("srv.json: %v", err))
+		}
+		body = string(data)
 	}
 	hdrs := map[string]Value{
 		"Content-Type": ValStr("application/json"),

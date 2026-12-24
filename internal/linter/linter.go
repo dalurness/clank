@@ -4,6 +4,8 @@ package linter
 
 import (
 	"fmt"
+	"strings"
+	"unicode"
 
 	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/token"
@@ -210,10 +212,18 @@ func collectRefs(expr ast.Expr, refs map[string]bool) {
 	case ast.ExprHandle:
 		collectRefs(e.Expr, refs)
 		for _, arm := range e.Arms {
+			refs[effectOpRef(arm.Name)] = true
 			collectRefs(arm.Body, refs)
 		}
 	case ast.ExprPerform:
 		collectRefs(e.Expr, refs)
+		op := e.Expr
+		if call, ok := op.(ast.ExprApply); ok {
+			op = call.Fn
+		}
+		if v, ok := op.(ast.ExprVar); ok {
+			refs[effectOpRef(v.Name)] = true
+		}
 	case ast.ExprList:
 		for _, el := range e.Elements {
 			collectRefs(el, refs)
@@ -416,11 +426,50 @@ func checkUnusedVarsInPattern(pat ast.Pattern, body ast.Expr, diags *[]LintDiagn
 
 // ── W101: unused imports ──
 
+// effectOpRef is how references record that an effect operation is performed
+// or handled. The space keeps it apart from names.
+func effectOpRef(op string) string { return "effect " + op }
+
+// usesImportedEffect reports whether the program performs or handles an
+// operation it doesn't declare. The operation belongs to an effect that some
+// import brings in; which one can't be told from this file alone.
+func usesImportedEffect(program *ast.Program, refs map[string]bool) bool {
+	own := map[string]bool{effectOpRef("return"): true, effectOpRef("raise"): true}
+	for _, tl := range program.TopLevels {
+		if d, ok := tl.(ast.TopEffectDecl); ok {
+			for _, op := range d.Ops {
+				own[effectOpRef(op.Name)] = true
+			}
+		}
+	}
+	for ref := range refs {
+		if strings.HasPrefix(ref, "effect ") && !own[ref] {
+			return true
+		}
+	}
+	return false
+}
+
 func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 	allRefs := make(map[string]bool)
 	for _, tl := range program.TopLevels {
-		if def, ok := tl.(ast.TopDefinition); ok {
-			collectRefs(def.Body, allRefs)
+		switch tl := tl.(type) {
+		case ast.TopDefinition:
+			collectRefs(tl.Body, allRefs)
+		case ast.TopTestDecl:
+			collectRefs(tl.Body, allRefs)
+		case ast.TopImplBlock:
+			allRefs[tl.Interface] = true
+			collectTypeRefs(tl.ForType, allRefs)
+			for _, m := range tl.Methods {
+				collectRefs(m.Body, allRefs)
+			}
+		case ast.TopTypeDecl:
+			for _, v := range tl.Variants {
+				for _, f := range v.Fields {
+					collectTypeRefs(f, allRefs)
+				}
+			}
 		}
 	}
 
@@ -431,9 +480,16 @@ func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 				collectTypeRefs(p.Type, allRefs)
 			}
 			collectTypeRefs(def.Sig.ReturnType, allRefs)
+			for _, c := range def.Constraints {
+				allRefs[c.Interface] = true
+			}
+			for _, e := range def.Sig.Effects {
+				allRefs[e.Name] = true
+			}
 		}
 	}
 
+	importedEffect := usesImportedEffect(program, allRefs)
 	for _, tl := range program.TopLevels {
 		ud, ok := tl.(ast.TopUseDecl)
 		if !ok {
@@ -444,7 +500,7 @@ func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 			if imp.Alias != "" {
 				usedName = imp.Alias
 			}
-			if !allRefs[usedName] {
+			if !allRefs[usedName] && !(importedEffect && unicode.IsLower([]rune(usedName)[0])) {
 				*diags = append(*diags, LintDiagnostic{
 					Code:     "W101",
 					Message:  fmt.Sprintf("unused import '%s'", usedName),
