@@ -11,7 +11,7 @@ func TestTransformPrettyQualified(t *testing.T) {
 		{"str.slc x 0 3", "string.slice x 0 3"},
 		{"fs.read path", "filesystem.read path"},
 		{"col.rev xs", "collection.reverse xs"},
-		{"map.del m k", "map.delete m k"},
+		{"dict.del m k", "dict.delete m k"},
 		{"set.inter a b", "set.intersection a b"},
 		{"http.req url", "http.request url"},
 		{"err.ctx e msg", "error.context e msg"},

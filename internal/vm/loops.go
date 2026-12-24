@@ -107,6 +107,8 @@ func (vm *VM) callLoop(kind int, tail bool) error {
 	switch {
 	case collection.Tag == TagHEAP && collection.Heap.Kind == KindList:
 		loop.items = collection.Heap.Items
+	case collection.Tag == TagHEAP && collection.Heap.Kind == KindDict && kind >= loopForEach:
+		loop.items = collection.Heap.Dict.pairs()
 	case kind == loopFlatMap:
 		return vm.trap("E002", fmt.Sprintf("expected List, got %s", tagName(collection)))
 	case collection.Tag == TagHEAP && collection.Heap.Kind == KindIterator:
@@ -115,7 +117,7 @@ func (vm *VM) callLoop(kind int, tail bool) error {
 		}
 		loop.iter = &collection
 	default:
-		return vm.trap("E002", fmt.Sprintf("expected List or Iterator, got %s", tagName(collection)))
+		return vm.trap("E002", fmt.Sprintf("expected List, Dict or Iterator, got %s", tagName(collection)))
 	}
 	call := vm.doCall
 	if tail {

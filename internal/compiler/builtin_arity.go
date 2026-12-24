@@ -6,9 +6,11 @@ import "strings"
 // builds a partial application, as for the program's own functions. A test
 // keeps it in step with the types the checker gives them.
 var builtinArity = parseArities(
-	"check-cancel cli.args dt.now dt.unix dt.unix-ms env.all io.stdin-lines is-cancelled iter.empty retry srv.new task-yield",
+	"check-cancel cli.args dt.now dt.unix dt.unix-ms dict.new env.all io.stdin-lines is-cancelled iter.empty retry srv.new task-yield",
 
-	`assert atomically await channel cli.parse cli.req close-receiver close-sender
+	`dict.keys dict.len dict.of dict.pairs dict.vals eprint fs.stat fs.walk hash.sha256 http.req json.pretty json.type
+	math.round path.base path.dir path.ext str.b64 str.unb64 str.url-dec str.url-enc
+	assert atomically await channel cli.parse cli.req close-receiver close-sender
 	col.enum col.flat col.max col.min col.prod col.rev col.sort col.sum col.uniq col.unzip
 	csv.dec csv.decf csv.enc csv.hdr csv.maps csv.rows
 	dt.day dt.from dt.hr dt.iso dt.min dt.ms dt.sec dt.to env.get env.has
@@ -24,7 +26,9 @@ var builtinArity = parseArities(
 	str.ord str.rat str.rev str.trim str.up str.words tail task-group trim try-recv
 	tvar-new tvar-read tvar-take`,
 
-	`add assert-eq cat cli.def cli.flag cli.get cli.pos
+	`col.count-by col.sort-by dict.del dict.filter dict.get dict.has dict.map-vals dict.merge
+	fs.append fs.cp fs.mv json.del math.pow path.join rand.int str.fixed
+	add assert-eq cat cli.def cli.flag cli.get cli.pos
 	col.all col.any col.chunk col.count col.drop col.find col.flatmap col.group col.intersperse
 	col.nth col.rep col.sortby col.take col.win col.zip concat cons csv.encf csv.opts div
 	dt.add dt.fmt dt.parse dt.sub dt.tz env.set eq filter flat-map fs.write get gt gte
@@ -36,8 +40,11 @@ var builtinArity = parseArities(
 	rx.split send split srv.json srv.mw srv.res srv.start str.cat str.get str.has str.idx
 	str.join str.pfx str.ridx str.sfx str.split sub tuple.get tvar-put tvar-write zip`,
 
-	`cli.opt col.scan fold iter.fold iter.scan json.set ref-cas rx.replace
+	`dict.get-or dict.set par-map
+	cli.opt col.scan fold iter.fold iter.scan json.set ref-cas rx.replace
 	srv.del srv.get srv.hdr srv.post srv.put str.lpad str.pad str.rep str.rep1 str.slc`,
+
+	`dict.update`,
 )
 
 // parseArities maps every name in the i-th list to i.
@@ -66,6 +73,12 @@ var vmBuiltinArity = func() map[int]int {
 func BuiltinArity(wordID int) (int, bool) {
 	n, ok := vmBuiltinArity[wordID]
 	return n, ok
+}
+
+// BuiltinWord gives the word ID and arity of a builtin the VM implements.
+func BuiltinWord(name string) (wordID, arity int, ok bool) {
+	wordID, ok = vmBuiltins[name]
+	return wordID, builtinArity[name], ok
 }
 
 // isBuiltinName reports whether name is a builtin function.

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,6 +91,9 @@ func (vm *VM) builtinJsonGet() error {
 			vm.push(ValUnion(noneTag, nil))
 		}
 		return nil
+	}
+	if obj.Tag == TagHEAP && obj.Heap.Kind == KindDict {
+		return vm.trap("E901", "json.get: expected a record, got a Dict; use dict.get")
 	}
 	noneTag, _ := vm.findVariantTag("None")
 	vm.push(ValUnion(noneTag, nil))
@@ -232,7 +237,7 @@ func jsonTypeName(v Value) string {
 		return "null"
 	case TagHEAP:
 		switch v.Heap.Kind {
-		case KindRecord:
+		case KindRecord, KindDict:
 			return "record"
 		case KindList:
 			return "list"
@@ -349,6 +354,39 @@ func (vm *VM) validateJSON(value, tmpl Value, path string, lenient bool) (Value,
 				items[i] = out
 			}
 			return ValList(items), ""
+		case KindDict:
+			// An object with any keys. The first value is the exemplar for
+			// all of them; an empty dict takes any value.
+			if value.Tag == TagHEAP && value.Heap.Kind == KindDict {
+				value = ValRecord(value.Heap.Dict.fields())
+			}
+			if value.Tag != TagHEAP || value.Heap.Kind != KindRecord {
+				return mismatch("record")
+			}
+			exemplar := tmpl.Heap.Dict.entries()
+			intKeys := len(exemplar) > 0 && !exemplar[0].key.isStr
+			out := &Dict{}
+			for _, k := range value.Heap.FieldOrder {
+				v, key := value.Heap.Fields[k], dictKey{str: k, isStr: true}
+				if intKeys {
+					n, err := strconv.Atoi(k)
+					if err != nil {
+						if lenient {
+							continue
+						}
+						return tmpl, fmt.Sprintf("%s: the key is not an Int", joinPath(path, k))
+					}
+					key = dictKey{num: n}
+				}
+				if len(exemplar) > 0 {
+					var msg string
+					if v, msg = vm.validateJSON(v, exemplar[0].value, joinPath(path, k), lenient); msg != "" {
+						return tmpl, msg
+					}
+				}
+				out = out.set(key, v)
+			}
+			return ValDict(out), ""
 		case KindUnion:
 			// Some(exemplar) marks an optional value: null -> None,
 			// anything else validates against the exemplar.
@@ -393,6 +431,37 @@ func isSomeTemplate(v Value) bool {
 
 // ── Helpers for JSON conversion ──
 
+// orderedObject is a JSON object that keeps the order of its fields.
+type orderedObject []objectField
+
+type objectField struct {
+	name  string
+	value interface{}
+}
+
+func (o orderedObject) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, f := range o {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		name, err := json.Marshal(f.name)
+		if err != nil {
+			return nil, err
+		}
+		value, err := json.Marshal(f.value)
+		if err != nil {
+			return nil, err
+		}
+		b.Write(name)
+		b.WriteByte(':')
+		b.Write(value)
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
+}
+
 func valueToGo(v Value) interface{} {
 	switch v.Tag {
 	case TagINT:
@@ -423,6 +492,12 @@ func valueToGo(v Value) interface{} {
 			obj := make(map[string]interface{})
 			for k, val := range v.Heap.Fields {
 				obj[k] = valueToGo(val)
+			}
+			return obj
+		case KindDict:
+			obj := make(orderedObject, 0, v.Heap.Dict.len)
+			for _, e := range v.Heap.Dict.entries() {
+				obj = append(obj, objectField{ValueToString(e.key.toValue()), valueToGo(e.value)})
 			}
 			return obj
 		case KindUnion:
@@ -469,6 +544,13 @@ func jsonRenderable(v Value) bool {
 		case KindList, KindTuple:
 			for _, el := range v.Heap.Items {
 				if !jsonRenderable(el) {
+					return false
+				}
+			}
+			return true
+		case KindDict:
+			for _, e := range v.Heap.Dict.entries() {
+				if !jsonRenderable(e.value) {
 					return false
 				}
 			}
@@ -523,4 +605,48 @@ func goToValue(v interface{}) (Value, error) {
 		return ValRecord(fields, sortedKeys(fields)), nil
 	}
 	return Value{}, fmt.Errorf("unexpected decoded type %T", v)
+}
+
+var jsonBuiltins = map[string]NativeFunc{
+	"json.del": func(vm *VM, args []Value) (Value, error) {
+		obj := args[0]
+		key, err := vm.strArg("json.del", args[1])
+		if err != nil {
+			return Value{}, err
+		}
+		if obj.Tag != TagHEAP || obj.Heap.Kind != KindRecord {
+			return Value{}, vm.trap("E901", "json.del: expected record")
+		}
+		fields := maps.Clone(obj.Heap.Fields)
+		delete(fields, key)
+		order := slices.DeleteFunc(slices.Clone(obj.Heap.FieldOrder), func(k string) bool { return k == key })
+		return ValRecord(fields, order), nil
+	},
+	"json.type": func(vm *VM, args []Value) (Value, error) {
+		switch v := args[0]; v.Tag {
+		case TagUNIT:
+			return ValStr("null"), nil
+		case TagBOOL:
+			return ValStr("bool"), nil
+		case TagINT, TagRAT:
+			return ValStr("number"), nil
+		case TagSTR:
+			return ValStr("string"), nil
+		case TagHEAP:
+			switch v.Heap.Kind {
+			case KindRecord, KindDict:
+				return ValStr("object"), nil
+			case KindList, KindTuple:
+				return ValStr("array"), nil
+			}
+		}
+		return Value{}, vm.trap("E901", "json.type: not a JSON value: "+vm.runtimeTypeTag(args[0]))
+	},
+	"json.pretty": func(vm *VM, args []Value) (Value, error) {
+		data, err := json.MarshalIndent(valueToGo(args[0]), "", "  ")
+		if err != nil {
+			return Value{}, vm.trap("E901", fmt.Sprintf("json.pretty: %v", err))
+		}
+		return ValStr(string(data)), nil
+	},
 }

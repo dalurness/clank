@@ -126,6 +126,17 @@ var vmBuiltins = map[string]int{
 	"col.group": 344, "col.scan": 345,
 	// Assertions
 	"assert": 390, "assert-eq": 391,
+	// Library functions the VM keeps in its natives table
+	"dict.new": 400, "dict.of": 401, "dict.get": 402, "dict.get-or": 403,
+	"dict.set": 404, "dict.del": 405, "dict.has": 406, "dict.update": 407,
+	"dict.keys": 408, "dict.vals": 409, "dict.pairs": 410, "dict.len": 411,
+	"dict.merge": 412, "dict.map-vals": 413, "dict.filter": 414, "col.count-by": 415,
+	"col.sort-by": 416, "eprint": 417, "math.round": 418, "math.pow": 419,
+	"str.fixed": 420, "rand.int": 421, "hash.sha256": 422, "str.b64": 423,
+	"str.unb64": 424, "str.url-enc": 425, "str.url-dec": 426, "path.base": 427,
+	"path.dir": 428, "path.ext": 429, "path.join": 430, "par-map": 431,
+	"fs.append": 432, "fs.mv": 433, "fs.cp": 434, "fs.stat": 435,
+	"fs.walk": 436, "json.del": 437, "json.type": 438, "json.pretty": 439,
 }
 
 // ── Code Emitter ──

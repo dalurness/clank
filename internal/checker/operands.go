@@ -2,6 +2,7 @@ package checker
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/token"
@@ -50,7 +51,24 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 		l, ok := s.applyTypeSubst(argTypes[0]).(TList)
 		return l.Element, ok
 	}
+	if key := s.badDictKey(name, argTypes); key != nil {
+		*errors = append(*errors, TypeError{
+			Code:     "E304",
+			Message:  fmt.Sprintf("%s: dict keys are Str or Int, got %s", name, showTypeWith(key, make(map[int]string))),
+			Location: call.Loc,
+		})
+	}
 	switch {
+	case name == "http.req" && len(argTypes) == 1:
+		s.checkRequest(argTypes[0], call.Args[0], errors)
+	case name == "col.sort-by" && len(argTypes) == 2:
+		if f, ok := s.applyTypeSubst(argTypes[1]).(TFn); ok && containsFn(f.Result) {
+			*errors = append(*errors, TypeError{
+				Code:     "E205",
+				Message:  "col.sort-by takes a function from an item to its sort key, as in col.sort-by(xs, fn(x) => x.age); to compare two items use col.sortby",
+				Location: call.Args[1].ExprLoc(),
+			})
+		}
 	case orderedBuiltins[name]:
 		for i, t := range argTypes {
 			if t = s.applyTypeSubst(t); containsFn(t) {
@@ -92,6 +110,113 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 	}
 }
 
+// badDictKey returns the key type of a dict builtin's arguments if it is
+// known to be something other than Str or Int.
+func (s *checkerState) badDictKey(name string, argTypes []Type) Type {
+	var keys []Type
+	switch name {
+	case "dict.of":
+		if len(argTypes) > 0 {
+			if l, ok := s.applyTypeSubst(argTypes[0]).(TList); ok {
+				if pair, ok := l.Element.(TTuple); ok && len(pair.Elements) == 2 {
+					keys = pair.Elements[:1]
+				}
+			}
+		}
+	case "dict.get", "dict.get-or", "dict.has", "dict.set", "dict.del", "dict.update":
+		if len(argTypes) > 1 {
+			keys = argTypes[1:2]
+		}
+	case "col.count-by":
+		if len(argTypes) > 1 {
+			if f, ok := s.applyTypeSubst(argTypes[1]).(TFn); ok {
+				keys = []Type{f.Result}
+			}
+		}
+	}
+	for _, key := range keys {
+		key = s.applyTypeSubst(key)
+		if b, ok := key.(TBorrow); ok {
+			key = b.Inner
+		}
+		switch t := key.(type) {
+		case TVar:
+		case TGeneric:
+			if t.Name == "Option" || t.Name == "Dict" || s.knownTypes[t.Name] {
+				return key
+			}
+		default:
+			if key != TStr && key != TInt {
+				return key
+			}
+		}
+	}
+	return nil
+}
+
+// dictAsPairs is the type a for loop sees when it goes over a value of
+// type t: a dict is a list of (key, value) pairs.
+func (s *checkerState) dictAsPairs(t Type) Type {
+	resolved := s.applyTypeSubst(t)
+	if b, ok := resolved.(TBorrow); ok {
+		resolved = b.Inner
+	}
+	if d, ok := resolved.(TGeneric); ok && d.Name == "Dict" && len(d.Args) == 2 {
+		return TList{Element: TTuple{Elements: d.Args}}
+	}
+	return t
+}
+
+// dictHint says what to use where a dict was given and a list is needed.
+func (s *checkerState) dictHint(want, got Type) string {
+	_, isList := s.applyTypeSubst(want).(TList)
+	if d, ok := s.applyTypeSubst(got).(TGeneric); ok && d.Name == "Dict" && isList {
+		return " (dict.len counts its keys; dict.keys, dict.vals and dict.pairs give lists)"
+	}
+	return ""
+}
+
+// requestFields are what http.req takes; only url is required.
+var requestFields = []RecordField{
+	{Name: "url", Type: TStr}, {Name: "method", Type: TStr}, {Name: "body", Type: TStr}, {Name: "timeout", Type: TInt},
+	{Name: "headers", Type: TList{Element: TTuple{Elements: []Type{TStr, TStr}}}},
+}
+
+func (s *checkerState) checkRequest(t Type, at ast.Expr, errors *[]TypeError) {
+	report := func(message string) {
+		*errors = append(*errors, TypeError{Code: "E304", Message: "http.req: " + message, Location: at.ExprLoc()})
+	}
+	t = s.applyTypeSubst(s.applyRowSubst(t))
+	if isAnyType(t) || isUnresolvedVar(s, t) {
+		return
+	}
+	req, ok := t.(TRecord)
+	if !ok {
+		report("expected a record such as {url: \"...\"}, got " + showTypeWith(t, make(map[int]string)))
+		return
+	}
+	hasURL := req.RowVar >= 0
+	for _, f := range req.Fields {
+		hasURL = hasURL || f.Name == "url"
+		i := slices.IndexFunc(requestFields, func(known RecordField) bool { return known.Name == f.Name })
+		if i < 0 {
+			report(fmt.Sprintf("unknown field '%s'; it takes url, method, headers, body and timeout (ms)", f.Name))
+			continue
+		}
+		got := f.Type
+		if f.Name == "headers" {
+			got = s.dictAsPairs(got)
+		}
+		if !s.unifyTypes(got, requestFields[i].Type) {
+			got, want := s.showT2(f.Type, requestFields[i].Type)
+			report(fmt.Sprintf("field '%s' has type %s, expected %s", f.Name, got, want))
+		}
+	}
+	if !hasURL {
+		report("the field 'url' is missing")
+	}
+}
+
 func (s *checkerState) reportUnordered(name string, t Type, at ast.Expr, errors *[]TypeError) {
 	*errors = append(*errors, TypeError{
 		Code:     "E205",
@@ -127,7 +252,7 @@ func containsFn(t Type) bool {
 // arithmeticBuiltins return a Rat as soon as one operand is a Rat.
 var arithmeticBuiltins = map[string]bool{
 	"add": true, "sub": true, "mul": true, "div": true, "negate": true,
-	"math.abs": true, "math.min": true, "math.max": true,
+	"math.abs": true, "math.min": true, "math.max": true, "math.pow": true,
 }
 
 // numericResult gives an arithmetic builtin applied to a Rat its Rat
