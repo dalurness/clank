@@ -2363,6 +2363,9 @@ func substituteTypeParams(t Type, bindings map[string]string) Type {
 }
 
 func extractTypeBindings(paramExpr ast.TypeExpr, argType Type, bindings map[string]string) {
+	if _, ok := paramExpr.(ast.TypeName); ok && containsType(argType, func(t Type) bool { _, open := t.(TVar); return open }) {
+		return // not known yet
+	}
 	switch pe := paramExpr.(type) {
 	case ast.TypeName:
 		name := pe.Name
@@ -2520,7 +2523,19 @@ func typeExprName(te ast.TypeExpr) string {
 
 var derivableInterfaces = map[string]bool{"Clone": true, "Show": true, "Eq": true, "Ord": true, "Default": true}
 
+// libraryImpls lists what the types of the library implement.
+var libraryImpls = map[string]map[string]bool{
+	"Option":   {"Show": true, "Eq": true, "Ord": true, "Clone": true},
+	"Ordering": {"Show": true, "Eq": true, "Ord": true, "Clone": true},
+	"Dict":     {"Show": true, "Eq": true, "Clone": true},
+	"Ref":      {"Show": true, "Clone": true},
+	"TVar":     {"Show": true, "Clone": true},
+}
+
 func (s *checkerState) hasImpl(interfaceName, typeName string, constraintTypeArgs []string) bool {
+	if libraryImpls[typeName][interfaceName] {
+		return true
+	}
 	entries := s.implRegistry[interfaceName]
 	// Direct impl lookup
 	for _, e := range entries {
@@ -2949,7 +2964,7 @@ func (s *checkerState) inferExprType(
 			if cInfo != nil && len(cInfo.constraints) > 0 {
 				for _, c := range cInfo.constraints {
 					concreteType, ok := typeBindings[c.TypeParam]
-					if ok && concreteType != "?" {
+					if ok && concreteType != "?" && !s.isTypeParam(concreteType) {
 						var resolvedTypeArgs []string
 						if len(c.TypeArgs) > 0 {
 							resolvedTypeArgs = make([]string, len(c.TypeArgs))
@@ -3504,7 +3519,7 @@ func (s *checkerState) inferExprType(
 				}
 				for _, c := range cInfo.constraints {
 					concreteType, ok := bindings[c.TypeParam]
-					if ok && concreteType != "?" {
+					if ok && concreteType != "?" && !s.isTypeParam(concreteType) {
 						var resolvedTypeArgs []string
 						if len(c.TypeArgs) > 0 {
 							resolvedTypeArgs = make([]string, len(c.TypeArgs))

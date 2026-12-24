@@ -90,7 +90,8 @@ func (vm *VM) builtinDtParse() error {
 	if parseErr != nil {
 		return vm.raiseOrTrap("E900", fmt.Sprintf("dt.parse: %v", parseErr))
 	}
-	vm.push(timeToRecord(vm, t))
+	// The record holds a zone by name, which an offset doesn't have.
+	vm.push(timeToRecord(vm, t.UTC()))
 	return nil
 }
 
@@ -104,8 +105,7 @@ func (vm *VM) builtinDtFmt() error {
 	if recErr != nil {
 		return recErr
 	}
-	layout := clankFormatToGo(fmtStr)
-	vm.push(ValStr(t.Format(layout)))
+	vm.push(ValStr(formatDate(t, fmtStr)))
 	return nil
 }
 
@@ -195,21 +195,91 @@ func (vm *VM) builtinDtDay() error {
 	return nil
 }
 
-// clankFormatToGo translates common format tokens to Go reference time.
-// If the format doesn't contain known tokens, it's passed through as-is
-// (allowing users to use Go format directly).
-// dateTokens are the parts a date format can have, each spelled as in
-// YYYY-MM-DD or as in %Y-%m-%d, with Go's layout for it.
-var dateTokens = strings.NewReplacer(
-	"%Y", "2006", "%y", "06", "%m", "01", "%d", "02", "%H", "15", "%M", "04", "%S", "05",
-	"%B", "January", "%b", "Jan", "%A", "Monday", "%a", "Mon", "%j", "002",
-	"%I", "03", "%p", "PM", "%Z", "MST", "%z", "-0700", "%F", "2006-01-02", "%T", "15:04:05",
-	"YYYY", "2006", "YY", "06", "MM", "01", "DD", "02", "HH", "15", "mm", "04", "ss", "05",
+// Formats spell the parts of a date as in %Y-%m-%d or as in YYYY-MM-DD, or
+// are a layout of Go. A format with a % in it uses only the first spelling,
+// so that other text in it stays as it is.
+var (
+	percentParts = map[byte]string{
+		'Y': "2006", 'y': "06", 'm': "01", 'd': "02", 'H': "15", 'M': "04", 'S': "05",
+		'B': "January", 'b': "Jan", 'A': "Monday", 'a': "Mon", 'j': "002",
+		'I': "03", 'p': "PM", 'Z': "MST", 'z': "-0700", 'F': "2006-01-02", 'T': "15:04:05",
+	}
+	letterParts = []struct{ part, layout string }{
+		{"YYYY", "2006"}, {"YY", "06"}, {"MM", "01"}, {"DD", "02"}, {"HH", "15"}, {"mm", "04"}, {"ss", "05"},
+	}
 )
 
+// splitDateFormat cuts a format into literal text and layouts of Go. ok is
+// false if there is no part of a date in it.
+func splitDateFormat(f string) (pieces []datePiece, ok bool) {
+	text := func(s string) {
+		if n := len(pieces); n > 0 && !pieces[n-1].isPart {
+			pieces[n-1].s += s
+		} else {
+			pieces = append(pieces, datePiece{s: s})
+		}
+	}
+	percent := strings.Contains(f, "%")
+next:
+	for i := 0; i < len(f); {
+		if percent && f[i] == '%' && i+1 < len(f) {
+			if f[i+1] == '%' {
+				text("%")
+				i += 2
+				continue
+			}
+			if layout := percentParts[f[i+1]]; layout != "" {
+				pieces, ok = append(pieces, datePiece{layout, true}), true
+				i += 2
+				continue
+			}
+		}
+		for _, l := range letterParts {
+			if !percent && strings.HasPrefix(f[i:], l.part) {
+				pieces, ok = append(pieces, datePiece{l.layout, true}), true
+				i += len(l.part)
+				continue next
+			}
+		}
+		text(f[i : i+1])
+		i++
+	}
+	return pieces, ok
+}
+
+type datePiece struct {
+	s      string
+	isPart bool
+}
+
+func formatDate(t time.Time, f string) string {
+	if f == "ISO" {
+		return t.Format(time.RFC3339)
+	}
+	pieces, ok := splitDateFormat(f)
+	if !ok && !strings.Contains(f, "%") {
+		return t.Format(f)
+	}
+	var b strings.Builder
+	for _, p := range pieces {
+		if p.isPart {
+			b.WriteString(t.Format(p.s))
+		} else {
+			b.WriteString(p.s)
+		}
+	}
+	return b.String()
+}
+
+// clankFormatToGo turns a format for parsing into a layout of Go.
 func clankFormatToGo(f string) string {
 	if f == "ISO" {
 		return time.RFC3339
 	}
-	return dateTokens.Replace(f)
+	pieces, _ := splitDateFormat(f)
+	var b strings.Builder
+	for _, p := range pieces {
+		b.WriteString(p.s)
+	}
+	return b.String()
 }

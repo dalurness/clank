@@ -365,3 +365,35 @@ func TestBracesInsideInterpolation(t *testing.T) {
 		t.Fatal(out, errOut)
 	}
 }
+
+func TestConstrainedGenericCalls(t *testing.T) {
+	expectOutput(t, `
+total : (xs: [A]) -> <> [A] where Ord A = col.sort(xs)
+text : (x: A) -> <> Str where Show A = show(x)
+twice : (x: B) -> <> Str where Show B = text(x) ++ text(x)
+main : () -> <io> () = {
+  let top = fn(xs) => head(total(xs))
+  let inner = fn(x) => text(x)
+  print("${top([3, 1])} ${inner(4)} ${twice(5)} ${text(Some(1))} ${text(dict.of([("a", 1)]))}")
+}
+`, "1 4 55 Some(1) dict.of([(a, 1)])")
+	path := writeTmpFile(t, "x.clk", `
+type P = P(Int)
+text : (x: A) -> <> Str where Ord A = show(x)
+main : () -> <io> () = print(text(P(1)))
+`)
+	if out, errOut, code := runClank(t, "check", path); code == 0 || !strings.Contains(out+errOut, "E205") {
+		t.Fatal(out, errOut)
+	}
+}
+
+func TestDateFormatText(t *testing.T) {
+	expectOutput(t, `
+main : () -> <io, exn> () = {
+  let d = dt.from(0)
+  print("${dt.fmt(d, "%%Y 100%% Mon 1 %Y")}|${dt.fmt(d, "Week 1 YYYY")}|${dt.fmt(d, "summer %y")}|${dt.fmt(d, "2006/01")}")
+  print(dt.iso(dt.parse("2024-02-29T12:00:00+02:00", "ISO")))
+  print(dt.iso(dt.parse("29 Feb 2024 23:00 -0100", "%d %b %Y %H:%M %z")))
+}
+`, "%Y 100% Mon 1 1970|Week 1 1970|summer 70|1970/01\n2024-02-29T10:00:00Z\n2024-03-01T00:00:00Z")
+}

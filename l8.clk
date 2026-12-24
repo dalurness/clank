@@ -1,1 +1,0 @@
-main : () -> <io> () = { print(show(cmp(1, 2))) let r = if true then Ok(1) else Err("x") match r { Ok(n) => print(show(n)), Err(e) => print(e) } }

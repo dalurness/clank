@@ -1,2 +1,0 @@
-type User = {name: Str, age: Int}
-main : () -> <io> () = { let u: User = {name: "a", age: 1} print(u.name) }

@@ -590,8 +590,10 @@ func run() int {
 			// No command specified — default to "run" with file
 			file = positional[0]
 			if _, err := os.Stat(file); err != nil && !strings.HasSuffix(file, ".clk") {
-				fmt.Fprintf(os.Stderr, "unknown command: %s — run 'clank --help' for the commands\n", file)
-				return 1
+				return reportError(jsonOut, structuredError{
+					Stage:   "cli",
+					Message: fmt.Sprintf("unknown command: %s — run 'clank --help' for the commands", file),
+				})
 			}
 			programArgs = append(positional[1:], programArgs...)
 		}

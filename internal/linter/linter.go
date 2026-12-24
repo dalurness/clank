@@ -480,6 +480,9 @@ func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 				collectTypeRefs(p.Type, allRefs)
 			}
 			collectTypeRefs(def.Sig.ReturnType, allRefs)
+			for _, c := range def.Constraints {
+				allRefs[c.Interface] = true
+			}
 			for _, e := range def.Sig.Effects {
 				allRefs[e.Name] = true
 			}
