@@ -252,3 +252,39 @@ func TestEprintGoesToStderr(t *testing.T) {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
 	}
 }
+
+func TestLibraryAnswersFoundByTheFullCheck(t *testing.T) {
+	expectOutput(t, `
+main : () -> <io, exn> () = {
+  print(srv.json(200, {m: "a\"b", n: [1, 2]}).body)
+  let d = dt.from(1700000000)
+  print("${dt.fmt(d, "%Y-%m-%dT%H:%M:%S")} ${dt.fmt(d, "DD/MM/YY HH:mm:ss")} ${dt.fmt(d, "%a %d %b")}")
+  print(dt.iso(dt.parse("2024-02-29", "%Y-%m-%d")))
+  print(show(csv.opts({delim: ";"}, "a;b")))
+  print(handle show(csv.opts({sep: ";"}, "a;b")) { return x -> x, raise e resume _ -> e })
+}
+`, `{"m":"a\"b","n":[1,2]}
+2023-11-14T22:13:20 14/11/23 22:13:20 Tue 14 Nov
+2024-02-29T00:00:00Z
+[[a, b]]
+csv.opts: unknown option 'sep'; the only one is delim`)
+	out, errOut, code := runClank(t, "eval", `"${str.pad("ab", 5)}"`)
+	if code == 0 || !strings.Contains(out+errOut, "'str.pad' still needs an argument of type Str") {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+}
+
+// Flags after the file are the program's, also those that clank has too.
+func TestFlagsReachTheProgram(t *testing.T) {
+	path := writeTmpFile(t, "args.clk", `main : () -> <io> () = print(show(cli.args()))`)
+	want := "[--name, bob, -x, --json, --, --help]"
+	for _, args := range [][]string{
+		{"run", path, "--name", "bob", "-x", "--json", "--", "--help"},
+		{path, "--name", "bob", "-x", "--json", "--", "--help"},
+		{"run", path, "--", "--name", "bob", "-x", "--json", "--", "--help"},
+	} {
+		if out, errOut, code := runClank(t, args...); code != 0 || strings.TrimSpace(out) != want {
+			t.Errorf("clank %v: exit %d, got %s%s", args, code, out, errOut)
+		}
+	}
+}

@@ -1,0 +1,2 @@
+f : (n: Int) -> <> Str = match n { x if x > 2 => "big", 1 | 2 => "small", _ => "z" }
+main : () -> <io> () = print(f(1))

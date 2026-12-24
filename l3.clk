@@ -1,0 +1,2 @@
+f : (x: a) -> <> a = x
+main : () -> <io> () = print(show(f(1)))

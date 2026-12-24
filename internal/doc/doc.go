@@ -397,8 +397,8 @@ func builtinRegistry() []BuiltinEntry {
 		{"dt.unix-ms", fn(tUnit, tInt), "Current unix timestamp (milliseconds) — use for measuring elapsed time"},
 		{"dt.from", fn(tInt, tAny), "Datetime record from unix timestamp"},
 		{"dt.to", fn(tAny, tInt), "Datetime record to unix timestamp"},
-		{"dt.parse", fn(tStr, fn(tStr, tAny)), "Parse datetime string with format"},
-		{"dt.fmt", fn(tAny, fn(tStr, tStr)), "Format datetime with format string"},
+		{"dt.parse", fn(tStr, fn(tStr, tAny)), "Parse with a format as for dt.fmt: dt.parse(\"2024-02-29\", \"YYYY-MM-DD\")"},
+		{"dt.fmt", fn(tAny, fn(tStr, tStr)), "Format: YYYY MM DD HH mm ss, or %Y %m %d %H %M %S (also %y %b %B %a %A %j %I %p %z %Z)"},
 		{"dt.add", fn(tAny, fn(tInt, tAny)), "Add milliseconds to datetime"},
 		{"dt.sub", fn(tAny, fn(tAny, tInt)), "Difference between datetimes in ms"},
 		{"dt.tz", fn(tAny, fn(tStr, tAny)), "Convert datetime to timezone"},
@@ -417,7 +417,7 @@ func builtinRegistry() []BuiltinEntry {
 		{"csv.hdr", fn(tAny, tAny), "Extract header row"},
 		{"csv.rows", fn(tAny, tAny), "Extract data rows (skip header)"},
 		{"csv.maps", fn(tAny, tAny), "Rows as records keyed by header"},
-		{"csv.opts", fn(tAny, fn(tStr, tAny)), "Parse with custom options"},
+		{"csv.opts", fn(tAny, fn(tStr, tAny)), "Parse with options: csv.opts({delim: \";\"}, text)"},
 
 		// Logging
 		{"log.trace", fn(tStr, tUnit), "Log at trace level"},

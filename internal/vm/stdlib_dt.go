@@ -2,6 +2,7 @@ package vm
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -197,37 +198,18 @@ func (vm *VM) builtinDtDay() error {
 // clankFormatToGo translates common format tokens to Go reference time.
 // If the format doesn't contain known tokens, it's passed through as-is
 // (allowing users to use Go format directly).
+// dateTokens are the parts a date format can have, each spelled as in
+// YYYY-MM-DD or as in %Y-%m-%d, with Go's layout for it.
+var dateTokens = strings.NewReplacer(
+	"%Y", "2006", "%y", "06", "%m", "01", "%d", "02", "%H", "15", "%M", "04", "%S", "05",
+	"%B", "January", "%b", "Jan", "%A", "Monday", "%a", "Mon", "%j", "002",
+	"%I", "03", "%p", "PM", "%Z", "MST", "%z", "-0700", "%F", "2006-01-02", "%T", "15:04:05",
+	"YYYY", "2006", "YY", "06", "MM", "01", "DD", "02", "HH", "15", "mm", "04", "ss", "05",
+)
+
 func clankFormatToGo(f string) string {
-	// Common patterns agents will use
-	replacements := map[string]string{
-		"YYYY": "2006",
-		"YY":   "06",
-		"MM":   "01",
-		"DD":   "02",
-		"HH":   "15",
-		"mm":   "04",
-		"ss":   "05",
-		"ISO":  time.RFC3339,
+	if f == "ISO" {
+		return time.RFC3339
 	}
-	result := f
-	for k, v := range replacements {
-		if result == k {
-			return v
-		}
-	}
-	// Apply token replacements in order (longest first to avoid conflicts)
-	for _, pair := range []struct{ from, to string }{
-		{"YYYY", "2006"}, {"YY", "06"}, {"MM", "01"}, {"DD", "02"},
-		{"HH", "15"}, {"mm", "04"}, {"ss", "05"},
-	} {
-		for i := 0; i < len(result)-len(pair.from)+1; {
-			if result[i:i+len(pair.from)] == pair.from {
-				result = result[:i] + pair.to + result[i+len(pair.from):]
-				i += len(pair.to)
-			} else {
-				i++
-			}
-		}
-	}
-	return result
+	return dateTokens.Replace(f)
 }

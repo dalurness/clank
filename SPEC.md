@@ -379,8 +379,8 @@ keys, give `json.as` a dict with one example entry:
 | `rand`, `hash` | `rand.int(lo, hi)` (both included), `hash.sha256` (hex) | Random numbers, hashing |
 | `col` | `col.rev`, `col.sort`, `col.sortby`, `col.sort-by`, `col.uniq`, `col.zip`, `col.unzip`, `col.flat`, `col.flatmap`, `col.take`, `col.drop`, `col.nth`, `col.find`, `col.any`, `col.all`, `col.count`, `col.enum`, `col.chunk`, `col.win`, `col.intersperse`, `col.rep`, `col.sum`, `col.prod`, `col.min`, `col.max`, `col.group`, `col.count-by`, `col.scan` | Collection operations. `col.sort-by(xs, fn(x) => x.age)` sorts by a key, `col.sortby` with a comparator |
 | `iter` | `iter.of`, `iter.range`, `iter.collect`, `iter.map`, `iter.filter`, `iter.take`, `iter.drop`, `iter.fold`, `iter.count`, `iter.sum`, `iter.any`, `iter.all`, `iter.find`, `iter.each`, `iter.drain`, `iter.enumerate`, `iter.chain`, `iter.zip`, `iter.take-while`, `iter.drop-while`, `iter.flatmap`, `iter.first`, `iter.last`, `iter.join`, `iter.repeat`, `iter.once`, `iter.empty`, `iter.unfold`, `iter.scan`, `iter.dedup`, `iter.chunk`, `iter.window`, `iter.intersperse`, `iter.cycle`, `iter.nth`, `iter.min`, `iter.max`, `iter.generate` | Lazy iterators |
-| `dt` | `dt.now`, `dt.unix`, `dt.from`, `dt.to`, `dt.parse`, `dt.fmt`, `dt.add`, `dt.sub`, `dt.tz`, `dt.iso`, `dt.ms`, `dt.sec`, `dt.min`, `dt.hr`, `dt.day` | Date/time |
-| `csv` | `csv.dec`, `csv.enc`, `csv.decf`, `csv.encf`, `csv.hdr`, `csv.rows`, `csv.maps`, `csv.opts` | CSV encode/decode |
+| `dt` | `dt.now`, `dt.unix`, `dt.from`, `dt.to`, `dt.parse`, `dt.fmt`, `dt.add`, `dt.sub`, `dt.tz`, `dt.iso`, `dt.ms`, `dt.sec`, `dt.min`, `dt.hr`, `dt.day` | Date/time. Formats are written `YYYY-MM-DD HH:mm:ss` or `%Y-%m-%d %H:%M:%S` |
+| `csv` | `csv.dec`, `csv.enc`, `csv.decf`, `csv.encf`, `csv.hdr`, `csv.rows`, `csv.maps`, `csv.opts` | CSV encode/decode; `csv.opts({delim: ";"}, text)` parses with another separator |
 | `log` | `log.trace`, `log.debug`, `log.info`, `log.warn`, `log.error`, `log.level`, `log.ctx`, `log.json` | Structured logging (stderr) |
 | `cli` | `cli.args`, `cli.parse`, `cli.opt`, `cli.req`, `cli.def`, `cli.get`, `cli.flag`, `cli.pos` | CLI argument parsing |
 | `srv` | `srv.new`, `srv.get`, `srv.post`, `srv.put`, `srv.del`, `srv.start`, `srv.stop`, `srv.res`, `srv.json`, `srv.hdr`, `srv.mw` | HTTP server |
@@ -535,7 +535,7 @@ for per-command documentation. This specification intentionally does not
 duplicate CLI reference material — the binary's help system is the
 source of truth.
 
-All commands support `--json` for structured output suitable for agents.
+All commands support `--json` for structured output suitable for agents. Everything after the file in `clank run <file>` is the program's own arguments, flags included, so `--json` goes before the file.
 
 ## 7. Example
 

@@ -1,0 +1,1 @@
+main : () -> <io> () = { print(show(1.0)) print(json.enc({a: 2.0})) print(show(str.lines("a\nb\n"))) }

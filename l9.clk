@@ -1,0 +1,1 @@
+main : () -> <io, exn> () = { let v = tvar-new(1) atomically(fn() => tvar-write(v, 5)) print(show(atomically(fn() => tvar-read(v)))) }

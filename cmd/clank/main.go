@@ -86,8 +86,9 @@ Run a Clank program. The file may import other modules via 'use'
 (local or '&external') — they'll be resolved automatically. The
 file's 'main' function, if present, is called as the entry point.
 
-Arguments after the file — or anything after '--' — are passed to
-the program and are visible via cli.args() / cli.parse().
+Everything after the file, flags included, is passed to the program
+and is visible via cli.args() / cli.parse(). Clank's own flags go
+before the file.
 
 Flags:
   --json    Emit one JSON envelope: {"ok", "stdout": [lines],
@@ -415,6 +416,18 @@ func hasFlag(args []string, flag string) bool {
 	return false
 }
 
+// isProgramFile reports whether the last of the positional arguments so far
+// is the file that "clank run <file>" or "clank <file>" runs.
+func isProgramFile(positional []string) bool {
+	switch len(positional) {
+	case 1:
+		return strings.HasSuffix(positional[0], ".clk")
+	case 2:
+		return positional[0] == "run"
+	}
+	return false
+}
+
 func run() int {
 	// Manual arg parsing to support: clank [--json] [cmd] [--vm] file.clk
 	rawArgs := os.Args[1:]
@@ -482,6 +495,16 @@ func run() int {
 				return 1
 			}
 			positional = append(positional, rawArgs[i])
+			if isProgramFile(positional) {
+				// What follows is for the program, flags included. A "--"
+				// before it is allowed and not passed on.
+				rest := rawArgs[i+1:]
+				if len(rest) > 0 && rest[0] == "--" {
+					rest = rest[1:]
+				}
+				programArgs = append(programArgs, rest...)
+				i = len(rawArgs)
+			}
 		}
 	}
 
@@ -566,6 +589,10 @@ func run() int {
 		default:
 			// No command specified — default to "run" with file
 			file = positional[0]
+			if _, err := os.Stat(file); err != nil && !strings.HasSuffix(file, ".clk") {
+				fmt.Fprintf(os.Stderr, "unknown command: %s — run 'clank --help' for the commands\n", file)
+				return 1
+			}
 			programArgs = append(positional[1:], programArgs...)
 		}
 	} else if evalFile != "" {

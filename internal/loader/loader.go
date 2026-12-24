@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/dalurness/clank/internal/ast"
@@ -34,7 +35,11 @@ func ResolveModulePath(modPath []string, baseDir string) (string, error) {
 		return abs, nil
 	}
 
-	return "", fmt.Errorf("module '%s' not found (tried %s and %s)", strings.Join(modPath, "."), dirBased, flatBased)
+	tried := dirBased
+	if flatBased != dirBased {
+		tried += " and " + flatBased
+	}
+	return "", fmt.Errorf("module '%s' not found (tried %s)", strings.Join(modPath, "."), tried)
 }
 
 // LinkResult is the output of linking: a flat program with all imports resolved.
@@ -429,10 +434,11 @@ func (l *linker) enrichNotFound(err error, modPath []string) error {
 	if len(available) == 0 {
 		return err
 	}
-	return fmt.Errorf(
-		"%v\n  available packages: %s\nhint: did you mean `use &%s`?",
-		err, strings.Join(available, ", "), modPath[0],
-	)
+	enriched := fmt.Errorf("%v\n  available packages: %s", err, strings.Join(available, ", "))
+	if slices.Contains(available, modPath[0]) {
+		enriched = fmt.Errorf("%v\nhint: did you mean `use &%s`?", enriched, modPath[0])
+	}
+	return enriched
 }
 
 // packageSrcRoot walks up from a package source file to find the src/

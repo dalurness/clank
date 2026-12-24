@@ -324,7 +324,7 @@ func ValueToString(v Value) string {
 	case TagUNIT:
 		return "()"
 	case TagQUOTE:
-		return fmt.Sprintf("<quote:%d>", v.WordID)
+		return "<function>"
 	case TagHEAP:
 		return heapToString(v.Heap)
 	}
@@ -374,8 +374,8 @@ func heapToString(o *HeapObject) string {
 			parts[i] = ValueToString(f)
 		}
 		return fmt.Sprintf("%s(%s)", name, strings.Join(parts, ", "))
-	case KindClosure:
-		return fmt.Sprintf("<closure:%d>", o.WordID)
+	case KindClosure, KindNative:
+		return "<function>"
 	case KindContinuation:
 		return "<continuation>"
 	case KindFuture:

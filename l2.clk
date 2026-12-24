@@ -1,0 +1,2 @@
+f : (x: Int) -> <exn[Str]> Int = if x > 0 then x else raise("neg")
+main : () -> <io, exn[Str]> () = { let r = ref-new(1) ref-write(r, 2) print(show(ref-read(r))) print(show(f(1))) }

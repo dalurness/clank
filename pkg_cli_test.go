@@ -220,7 +220,7 @@ func TestPkgFailuresAreLoudOnlyWhenRelevant(t *testing.T) {
 		t.Error("run created clank.lock")
 	}
 	p.write("main.clk", "use &a\nmain : () -> <io> () = print(\"x\")\n")
-	p.fails([]string{"run", "main.clk", "--json"}, "no clank.lock", `"code": "E507"`)
+	p.fails([]string{"--json", "run", "main.clk"}, "no clank.lock", `"code": "E507"`)
 	p.fails([]string{"pkg", "install", "--locked"}, "E507")
 	p.fails([]string{"pkg", "list"}, "E507")
 }
