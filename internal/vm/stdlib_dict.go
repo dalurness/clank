@@ -84,15 +84,7 @@ var dictBuiltins = map[string]NativeFunc{
 		return ValDict(d), nil
 	}),
 	"dict.map-vals": withDict("dict.map-vals", func(vm *VM, d *Dict, rest []Value) (Value, error) {
-		result := &Dict{}
-		for _, e := range d.entries() {
-			v, err := vm.callBuiltinFn(rest[0], []Value{e.value})
-			if err != nil {
-				return Value{}, err
-			}
-			result = result.set(e.key, v)
-		}
-		return ValDict(result), nil
+		return vm.mapDict(d, func(v Value) (Value, error) { return vm.callBuiltinFn(rest[0], []Value{v}) })
 	}),
 	"dict.filter": withDict("dict.filter", func(vm *VM, d *Dict, rest []Value) (Value, error) {
 		result := &Dict{}
@@ -106,6 +98,35 @@ var dictBuiltins = map[string]NativeFunc{
 			}
 		}
 		return ValDict(result), nil
+	}),
+	// How dicts take part in show, eq and clone once a program implements
+	// one of them, so that the values' own impls are used.
+	"show$Dict": withDict("show", func(vm *VM, d *Dict, _ []Value) (Value, error) {
+		shown, err := vm.dispatchMethodSync("show", []Value{ValList(d.pairs())})
+		if err != nil {
+			return Value{}, err
+		}
+		return ValStr("dict.of(" + ValueToString(shown) + ")"), nil
+	}),
+	"eq$Dict": withDict("eq", func(vm *VM, d *Dict, rest []Value) (Value, error) {
+		other, err := vm.dictArg("eq", rest[0])
+		if err != nil || d.len != other.len {
+			return ValBool(false), err
+		}
+		for _, e := range d.entries() {
+			v, ok := other.get(e.key)
+			if !ok {
+				return ValBool(false), nil
+			}
+			same, err := vm.dispatchMethodSync("eq", []Value{e.value, v})
+			if err != nil || same.Tag != TagBOOL || !same.BoolVal {
+				return ValBool(false), err
+			}
+		}
+		return ValBool(true), nil
+	}),
+	"clone$Dict": withDict("clone", func(vm *VM, d *Dict, _ []Value) (Value, error) {
+		return vm.mapDict(d, func(v Value) (Value, error) { return vm.dispatchMethodSync("clone", []Value{v}) })
 	}),
 	"col.count-by": func(vm *VM, args []Value) (Value, error) {
 		items, err := vm.listArg("col.count-by", args[0])
@@ -127,6 +148,18 @@ var dictBuiltins = map[string]NativeFunc{
 		}
 		return ValDict(counts), nil
 	},
+}
+
+func (vm *VM) mapDict(d *Dict, fn func(Value) (Value, error)) (Value, error) {
+	result := &Dict{}
+	for _, e := range d.entries() {
+		v, err := fn(e.value)
+		if err != nil {
+			return Value{}, err
+		}
+		result = result.set(e.key, v)
+	}
+	return ValDict(result), nil
 }
 
 // withDict checks that a builtin's first argument is a dict.

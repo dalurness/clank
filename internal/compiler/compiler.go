@@ -137,6 +137,7 @@ var vmBuiltins = map[string]int{
 	"path.dir": 428, "path.ext": 429, "path.join": 430, "par-map": 431,
 	"fs.append": 432, "fs.mv": 433, "fs.cp": 434, "fs.stat": 435,
 	"fs.walk": 436, "json.del": 437, "json.type": 438, "json.pretty": 439,
+	"show$Dict": 440, "eq$Dict": 441, "clone$Dict": 442,
 }
 
 // ── Code Emitter ──
@@ -1735,6 +1736,7 @@ func (c *Compiler) finalizeBuiltinImpls() {
 		{"cmp", "List", "cmp$List"},
 		{"show", "Tuple", "show$Tuple"}, {"eq", "Tuple", "eq$Tuple"}, {"clone", "Tuple", "clone$Tuple"},
 		{"cmp", "Tuple", "cmp$Tuple"},
+		{"show", "Dict", "show$Dict"}, {"eq", "Dict", "eq$Dict"}, {"clone", "Dict", "clone$Dict"},
 		{"clone", "Ref", "clone$Ref"}, {"clone", "TVar", "clone$TVar"},
 	} {
 		registerCompositeBuiltin(entry.method, entry.typeTag, entry.builtin)

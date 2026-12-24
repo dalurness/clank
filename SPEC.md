@@ -368,7 +368,7 @@ keys, give `json.as` a dict with one example entry:
 
 | Module | Functions | Purpose |
 |--------|-----------|---------|
-| `fs` | `fs.read`, `fs.write`, `fs.exists`, `fs.ls`, `fs.mkdir`, `fs.rm`, `fs.append`, `fs.mv`, `fs.cp`, `fs.stat`, `fs.walk` | File I/O. `fs.cp` copies a directory with its contents; `fs.stat` returns `{size: Int, modified: Int, dir: Bool}` with the time in unix seconds; `fs.walk` lists every file below a directory |
+| `fs` | `fs.read`, `fs.write`, `fs.exists`, `fs.ls`, `fs.mkdir`, `fs.rm`, `fs.append`, `fs.mv`, `fs.cp`, `fs.stat`, `fs.walk` | File I/O. `fs.cp` copies a directory with its contents, and symbolic links in it as links; `fs.stat` returns `{size: Int, modified: Int, dir: Bool}` with the time in unix seconds; `fs.walk` lists every file below a directory |
 | `path` | `path.base`, `path.dir`, `path.ext`, `path.join(a, b)` | File paths, with the system's separator |
 | `json` | `json.enc`, `json.dec`, `json.get`, `json.set`, `json.keys`, `json.del`, `json.merge`, `json.type`, `json.pretty`, `json.as`, `json.or` | JSON encode/decode; `json.as(raw, template)` is the typed decode: the template value doubles as the schema (`json.as(json.dec(body), {name: "", age: 0, nick: Some("")})` returns `{name: Str, age: Int, nick: Option[Str]}`; mismatches raise with a path like `user.roles[1]: expected Str, got Int`). `json.or` is the lenient variant: missing/mismatched fields take the template's defaults |
 | `env` | `env.get`, `env.set`, `env.has`, `env.all` | Environment variables |
@@ -403,7 +403,7 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 | `select-wait` | `[(source, a -> <e> b)] -> <e, async> b` | Block until first ready arm; source is a `Receiver` (handler gets value), `Future` (handler gets result), or `Int` timeout in ms (handler gets `()`). Raises `"channel closed"` if every channel arm closes with no timeout arm |
 | `close-sender` | `Sender[a] -> <async> ()` | Close sender half (wakes blocked senders/receivers) |
 | `close-receiver` | `Receiver[a] -> <async> ()` | Close receiver half |
-| `par-map` | `([a], Int, a -> <e> b) -> <e, async> [b]` | Map with at most that many calls running at once; keeps the order, and a raise cancels the rest |
+| `par-map` | `([a], Int, a -> <e> b) -> <e, async> [b]` | Map with at most that many calls running at once; keeps the order, and a raise cancels the rest (`shield` holds that off) |
 | `sleep` | `Int -> <async> ()` | Sleep milliseconds (interruptible) |
 | `task-group` | `(() -> <e> a) -> <e, async> a` | Structured concurrency (cancels children on failure) |
 | `shield` | `(() -> <e> a) -> <e, async> a` | Cancellation protection |

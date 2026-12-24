@@ -51,18 +51,24 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 		l, ok := s.applyTypeSubst(argTypes[0]).(TList)
 		return l.Element, ok
 	}
-	if key := s.badDictKey(name, argTypes); key != nil {
-		*errors = append(*errors, TypeError{
-			Code:     "E304",
-			Message:  fmt.Sprintf("%s: dict keys are Str or Int, got %s", name, showTypeWith(key, make(map[int]string))),
-			Location: call.Loc,
-		})
+	switch name {
+	case "dict.get", "dict.get-or", "dict.has", "dict.set", "dict.del", "dict.update":
+		// Int and Rat unify, so the dict's own type doesn't show a Rat key.
+		if len(argTypes) > 1 {
+			s.noteDict(dictOf(argTypes[1], TAny), call.Loc)
+		}
 	}
 	switch {
 	case name == "http.req" && len(argTypes) == 1:
 		s.checkRequest(argTypes[0], call.Args[0], errors)
 	case name == "col.sort-by" && len(argTypes) == 2:
-		if f, ok := s.applyTypeSubst(argTypes[1]).(TFn); ok && containsFn(f.Result) {
+		f, ok := s.applyTypeSubst(argTypes[1]).(TFn)
+		if !ok || !hasNoOrder(f.Result) {
+			return
+		}
+		if _, fn := f.Result.(TFn); !fn {
+			s.reportUnordered(name, f.Result, call.Args[1], errors)
+		} else {
 			*errors = append(*errors, TypeError{
 				Code:     "E205",
 				Message:  "col.sort-by takes a function from an item to its sort key, as in col.sort-by(xs, fn(x) => x.age); to compare two items use col.sortby",
@@ -71,13 +77,13 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 		}
 	case orderedBuiltins[name]:
 		for i, t := range argTypes {
-			if t = s.applyTypeSubst(t); containsFn(t) {
+			if t = s.applyTypeSubst(t); hasNoOrder(t) {
 				s.reportUnordered(name, t, call.Args[i], errors)
 				return
 			}
 		}
 	case orderedListBuiltins[name]:
-		if t, ok := elem(); ok && containsFn(t) {
+		if t, ok := elem(); ok && hasNoOrder(t) {
 			s.reportUnordered(name, t, call.Args[0], errors)
 		}
 	case name == "col.sortby" && len(argTypes) == 2:
@@ -110,48 +116,50 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 	}
 }
 
-// badDictKey returns the key type of a dict builtin's arguments if it is
-// known to be something other than Str or Int.
-func (s *checkerState) badDictKey(name string, argTypes []Type) Type {
-	var keys []Type
-	switch name {
-	case "dict.of":
-		if len(argTypes) > 0 {
-			if l, ok := s.applyTypeSubst(argTypes[0]).(TList); ok {
-				if pair, ok := l.Element.(TTuple); ok && len(pair.Elements) == 2 {
-					keys = pair.Elements[:1]
-				}
-			}
-		}
-	case "dict.get", "dict.get-or", "dict.has", "dict.set", "dict.del", "dict.update":
-		if len(argTypes) > 1 {
-			keys = argTypes[1:2]
-		}
-	case "col.count-by":
-		if len(argTypes) > 1 {
-			if f, ok := s.applyTypeSubst(argTypes[1]).(TFn); ok {
-				keys = []Type{f.Result}
-			}
-		}
+// dictUse is a type with a dict in it, and the code it came up in.
+type dictUse struct {
+	t   Type
+	loc token.Loc
+}
+
+func (s *checkerState) noteDict(t Type, loc token.Loc) {
+	if containsType(s.applyTypeSubst(t), isDict) {
+		s.dicts = append(s.dicts, dictUse{t, loc})
 	}
-	for _, key := range keys {
-		key = s.applyTypeSubst(key)
-		if b, ok := key.(TBorrow); ok {
-			key = b.Inner
-		}
-		switch t := key.(type) {
-		case TVar:
-		case TGeneric:
-			if t.Name == "Option" || t.Name == "Dict" || s.knownTypes[t.Name] {
-				return key
+}
+
+// checkDictKeys reports dicts whose keys turned out to be something other
+// than Str or Int, each such type where it first comes up.
+func (s *checkerState) checkDictKeys() {
+	reported := map[string]bool{}
+	for _, use := range s.dicts {
+		containsType(s.applyTypeSubst(use.t), func(t Type) bool {
+			if !isDict(t) || s.canBeDictKey(t.(TGeneric).Args[0]) {
+				return false
 			}
-		default:
-			if key != TStr && key != TInt {
-				return key
+			key := showTypeWith(t.(TGeneric).Args[0], make(map[int]string))
+			if !reported[key] {
+				reported[key] = true
+				s.lateErrors = append(s.lateErrors, TypeError{
+					Code: "E304", Message: "dict keys are Str or Int, got " + key, Location: use.loc,
+				})
 			}
-		}
+			return false
+		})
 	}
-	return nil
+}
+
+func (s *checkerState) canBeDictKey(key Type) bool {
+	switch key := key.(type) {
+	case TBorrow:
+		return s.canBeDictKey(key.Inner)
+	case TVar:
+		return true
+	case TGeneric:
+		// A name that isn't a type is a type parameter.
+		return key.Name != "Option" && key.Name != "Ordering" && key.Name != "Dict" && !s.knownTypes[key.Name]
+	}
+	return key == TStr || key == TInt
 }
 
 // dictAsPairs is the type a for loop sees when it goes over a value of
@@ -220,31 +228,38 @@ func (s *checkerState) checkRequest(t Type, at ast.Expr, errors *[]TypeError) {
 func (s *checkerState) reportUnordered(name string, t Type, at ast.Expr, errors *[]TypeError) {
 	*errors = append(*errors, TypeError{
 		Code:     "E205",
-		Message:  fmt.Sprintf("%s cannot order values of type %s: functions have no ordering", name, showTypeWith(t, make(map[int]string))),
+		Message:  fmt.Sprintf("%s cannot order values of type %s: functions and dicts have no ordering", name, showTypeWith(t, make(map[int]string))),
 		Location: at.ExprLoc(),
 	})
 }
 
-func containsFn(t Type) bool {
-	switch t := t.(type) {
-	case TFn:
+// hasNoOrder reports whether values of a type can never be ordered because
+// there is a function or a dict in it.
+func hasNoOrder(t Type) bool {
+	return containsType(t, func(t Type) bool {
+		_, fn := t.(TFn)
+		return fn || isDict(t)
+	})
+}
+
+// containsType reports whether found holds for a type or one inside it, not
+// looking into functions.
+func containsType(t Type, found func(Type) bool) bool {
+	if found(t) {
 		return true
+	}
+	in := func(t Type) bool { return containsType(t, found) }
+	switch t := t.(type) {
 	case TList:
-		return containsFn(t.Element)
+		return in(t.Element)
 	case TTuple:
-		for _, e := range t.Elements {
-			if containsFn(e) {
-				return true
-			}
-		}
+		return slices.ContainsFunc(t.Elements, in)
+	case TGeneric:
+		return slices.ContainsFunc(t.Args, in)
 	case TRecord:
-		for _, f := range t.Fields {
-			if containsFn(f.Type) {
-				return true
-			}
-		}
+		return slices.ContainsFunc(t.Fields, func(f RecordField) bool { return in(f.Type) })
 	case TBorrow:
-		return containsFn(t.Inner)
+		return in(t.Inner)
 	}
 	return false
 }
@@ -438,6 +453,10 @@ func (s *checkerState) checkHasFields(e ast.ExprFieldAccess, t Type, registry ma
 	case TTuple:
 		hint = "; take a tuple apart with a pattern"
 	case TGeneric:
+		if isDict(t) {
+			hint = "; look up a key with dict.get(d, \"" + e.Field + "\")"
+			break
+		}
 		if _, isVariant := registry[t.Name]; !isVariant {
 			return
 		}

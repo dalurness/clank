@@ -8,7 +8,7 @@ import "strings"
 var builtinArity = parseArities(
 	"check-cancel cli.args dt.now dt.unix dt.unix-ms dict.new env.all io.stdin-lines is-cancelled iter.empty retry srv.new task-yield",
 
-	`dict.keys dict.len dict.of dict.pairs dict.vals eprint fs.stat fs.walk hash.sha256 http.req json.pretty json.type
+	`dict.keys dict.len dict.of dict.pairs dict.vals eprint show$Dict clone$Dict fs.stat fs.walk hash.sha256 http.req json.pretty json.type
 	math.round path.base path.dir path.ext str.b64 str.unb64 str.url-dec str.url-enc
 	assert atomically await channel cli.parse cli.req close-receiver close-sender
 	col.enum col.flat col.max col.min col.prod col.rev col.sort col.sum col.uniq col.unzip
@@ -27,7 +27,7 @@ var builtinArity = parseArities(
 	tvar-new tvar-read tvar-take`,
 
 	`col.count-by col.sort-by dict.del dict.filter dict.get dict.has dict.map-vals dict.merge
-	fs.append fs.cp fs.mv json.del math.pow path.join rand.int str.fixed
+	fs.append fs.cp fs.mv eq$Dict json.del math.pow path.join rand.int str.fixed
 	add assert-eq cat cli.def cli.flag cli.get cli.pos
 	col.all col.any col.chunk col.count col.drop col.find col.flatmap col.group col.intersperse
 	col.nth col.rep col.sortby col.take col.win col.zip concat cons csv.encf csv.opts div

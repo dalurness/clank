@@ -31,7 +31,15 @@ var fileBuiltins = map[string]NativeFunc{
 		if _, err := os.Lstat(from); err != nil || !crossesDevices(renameErr) {
 			return Value{}, renameErr
 		}
-		if err := copyTree(from, to); err != nil {
+		// Finish the copy beside the destination, then rename it, so that
+		// this replaces what a rename would and nothing on a failure.
+		copied := fmt.Sprintf("%s.%d.tmp", filepath.Clean(to), os.Getpid())
+		if err := copyEntry(from, copied); err != nil {
+			os.RemoveAll(copied)
+			return Value{}, err
+		}
+		if err := os.Rename(copied, to); err != nil {
+			os.RemoveAll(copied)
 			return Value{}, err
 		}
 		return ValUnit(), os.RemoveAll(from)
@@ -102,7 +110,9 @@ func copyTree(from, to string) error {
 	if inside, err := isWithin(to, from); err != nil || inside {
 		return errors.Join(err, fmt.Errorf("cannot copy %s into itself", from))
 	}
-	if err := os.MkdirAll(to, 0o755); err != nil {
+	_, err = os.Stat(to)
+	created := err != nil
+	if err := os.MkdirAll(to, 0o700|info.Mode().Perm()); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(from)
@@ -110,34 +120,46 @@ func copyTree(from, to string) error {
 		return err
 	}
 	for _, e := range entries {
-		from, to := filepath.Join(from, e.Name()), filepath.Join(to, e.Name())
-		if e.Type()&fs.ModeSymlink != 0 {
-			// Copied as a link: following one could go round in circles.
-			target, err := os.Readlink(from)
-			if err != nil {
-				return err
-			}
-			if old, err := os.Lstat(to); err == nil && !old.IsDir() {
-				os.Remove(to)
-			}
-			if err := os.Symlink(target, to); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := copyTree(from, to); err != nil {
+		if err := copyEntry(filepath.Join(from, e.Name()), filepath.Join(to, e.Name())); err != nil {
 			return err
 		}
+	}
+	if created {
+		return os.Chmod(to, info.Mode().Perm())
 	}
 	return nil
 }
 
+// copyEntry is copyTree, except that a symbolic link is copied as a link:
+// following those inside a directory could go round in circles.
+func copyEntry(from, to string) error {
+	info, err := os.Lstat(from)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&fs.ModeSymlink == 0 {
+		return copyTree(from, to)
+	}
+	target, err := os.Readlink(from)
+	if err != nil {
+		return err
+	}
+	if old, err := os.Lstat(to); err == nil && !old.IsDir() {
+		if err := os.Remove(to); err != nil {
+			return err
+		}
+	}
+	return os.Symlink(target, to)
+}
+
+// isWithin reports whether path is dir or below it, whatever links lead
+// there. The path need not exist yet.
 func isWithin(path, dir string) (bool, error) {
-	path, err := filepath.Abs(path)
+	path, err := realPath(path)
 	if err != nil {
 		return false, err
 	}
-	if dir, err = filepath.Abs(dir); err != nil {
+	if dir, err = realPath(dir); err != nil {
 		return false, err
 	}
 	rel, err := filepath.Rel(dir, path)
@@ -145,6 +167,23 @@ func isWithin(path, dir string) (bool, error) {
 		return false, nil // on different drives
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)), nil
+}
+
+// realPath is the absolute path without links, as far as the path exists.
+func realPath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real, nil
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path, nil
+	}
+	real, err := realPath(parent)
+	return filepath.Join(real, filepath.Base(path)), err
 }
 
 func copyFile(from, to string, info fs.FileInfo) error {
@@ -155,6 +194,9 @@ func copyFile(from, to string, info fs.FileInfo) error {
 		if existing.IsDir() {
 			return fmt.Errorf("%s is a directory; name the file to write in it", to)
 		}
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", from)
 	}
 	in, err := os.Open(from)
 	if err != nil {

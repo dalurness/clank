@@ -71,6 +71,9 @@ type checkerState struct {
 	partlyHandled map[string]string
 	// lambdaParams holds the parameter types of the lambdas being checked.
 	lambdaParams []Type
+	// dicts are the dict types met so far; their keys are checked once all
+	// types are known.
+	dicts []dictUse
 	// sigLoc is the definition whose signature is being read.
 	sigLoc       token.Loc
 	effectScopes []*effectScope
@@ -1537,6 +1540,7 @@ func resolveType(te ast.TypeExpr, s *checkerState) Type {
 		for i, a := range t.Args {
 			args[i] = resolveType(a, s)
 		}
+		s.noteDict(TGeneric{Name: t.Name, Args: args}, s.sigLoc)
 		return TGeneric{Name: t.Name, Args: args}
 	case ast.TypeRecord:
 		fields := make([]RecordField, len(t.Fields))
@@ -2029,7 +2033,7 @@ func containsBorrowInData(t Type) bool {
 func isAffineType(t Type, affineTypes map[string]bool) bool {
 	switch t := t.(type) {
 	case TGeneric:
-		return affineTypes[t.Name]
+		return affineTypes[t.Name] || isDict(t) && isAffineType(t.Args[1], affineTypes)
 	case TList:
 		return isAffineType(t.Element, affineTypes)
 	case TTuple:
@@ -2147,6 +2151,9 @@ func (a *affineCtx) isTypeCloneable(t Type) bool {
 	// some fields/elements are unresolved (e.g. empty list [])
 	if g, ok := t.(TGeneric); ok && g.Name == "?" {
 		return true
+	}
+	if isDict(t) {
+		return a.isTypeCloneable(t.(TGeneric).Args[1])
 	}
 	switch t := t.(type) {
 	case TList:
@@ -2600,6 +2607,17 @@ func (s *checkerState) resolveConstraintInfo(expr ast.Expr, env *typeEnv) *fnCon
 // ── Infer expression type ──
 
 func (s *checkerState) inferExpr(
+	expr ast.Expr, env *typeEnv, errors *[]TypeError,
+	registry map[string][]string, aff *affineCtx,
+) Type {
+	t := s.inferExprType(expr, env, errors, registry, aff)
+	if app, ok := expr.(ast.ExprApply); ok {
+		s.noteDict(t, app.Loc)
+	}
+	return t
+}
+
+func (s *checkerState) inferExprType(
 	expr ast.Expr, env *typeEnv, errors *[]TypeError,
 	registry map[string][]string, aff *affineCtx,
 ) Type {
@@ -3782,6 +3800,11 @@ func registerPolyBuiltin(env *typeEnv, name string, varCount int, buildType func
 
 // optionOf is the type of an Option holding t.
 func optionOf(t Type) Type { return TGeneric{Name: "Option", Args: []Type{t}} }
+
+func isDict(t Type) bool {
+	d, ok := t.(TGeneric)
+	return ok && d.Name == "Dict" && len(d.Args) == 2
+}
 
 func dictOf(key, value Type) Type { return TGeneric{Name: "Dict", Args: []Type{key, value}} }
 
@@ -5263,6 +5286,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			own[d.Name] = true
 		}
 	}
+	s.checkDictKeys()
 	reported := map[string]bool{}
 	for _, e := range s.lateErrors {
 		if key := fmt.Sprint(e.Location, e.Message); !reported[key] {

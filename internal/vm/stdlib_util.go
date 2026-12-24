@@ -233,27 +233,46 @@ func (vm *VM) parMap(items []Value, limit int, fn Value) (Value, error) {
 		return Value{}, err
 	}
 	root := vm.root()
-	ctx, cancel := context.WithCancel(vm.ctx)
-	defer cancel()
 	results := make([]Value, len(items))
-	next := make(chan int)
-	var tasks []*taskState
-	var workers sync.WaitGroup
-	var once sync.Once
+	tasks := make([]*taskState, min(limit, len(items)))
+	stopped := make(chan struct{})
 	var failure error
-	for range min(limit, len(items)) {
-		root.mu.Lock()
-		root.asyncMode = true
-		task := &taskState{
+	var once sync.Once
+	// stop cancels the tasks, as task-group does, for the first failure or
+	// when this task itself is cancelled.
+	stop := func(err error) {
+		once.Do(func() {
+			failure = err
+			root.mu.Lock()
+			for _, t := range tasks {
+				t.cancelFlag = true
+				if t.shieldDepth == 0 {
+					t.cancel()
+				}
+			}
+			root.mu.Unlock()
+			close(stopped)
+		})
+	}
+	root.mu.Lock()
+	root.asyncMode = true
+	for i := range tasks {
+		ctx, cancel := context.WithCancel(vm.ctx)
+		tasks[i] = &taskState{
 			id: root.nextTaskID, status: "running", parentID: vm.currentTaskID,
 			resultCh: make(chan taskResult, 1), ctx: ctx, cancel: cancel,
 			currentWord: &compiler.BytecodeWord{Name: "par-map", WordID: -1, Code: []byte{compiler.OpNOP}},
 			topFrame:    &CallFrame{Locals: []Value{ValUnit()}},
 		}
 		root.nextTaskID++
-		root.tasks[task.id] = task
-		root.mu.Unlock()
-		tasks = append(tasks, task)
+		root.tasks[tasks[i].id] = tasks[i]
+	}
+	root.mu.Unlock()
+	defer context.AfterFunc(vm.ctx, func() { stop(vm.ctx.Err()) })()
+
+	next := make(chan int)
+	var workers sync.WaitGroup
+	for _, task := range tasks {
 		child := vm.spawnTaskVM(task)
 		workers.Add(1)
 		go func() {
@@ -261,8 +280,7 @@ func (vm *VM) parMap(items []Value, limit int, fn Value) (Value, error) {
 			for i := range next {
 				v, err := child.callBuiltinFn(fn, []Value{items[i]})
 				if err != nil {
-					once.Do(func() { failure = err })
-					cancel()
+					stop(err)
 					return
 				}
 				results[i] = v
@@ -273,18 +291,11 @@ feed:
 	for i := range items {
 		select {
 		case next <- i:
-		case <-ctx.Done():
+		case <-stopped:
 			break feed
 		}
 	}
 	close(next)
-	if failed := ctx.Err() != nil; failed {
-		root.mu.Lock()
-		for _, t := range tasks {
-			t.cancelFlag = true
-		}
-		root.mu.Unlock()
-	}
 	workers.Wait()
 	root.mu.Lock()
 	for _, t := range tasks {
@@ -295,14 +306,15 @@ feed:
 	if ex := root.exit.Load(); ex != nil {
 		return Value{}, ex
 	}
+	if vm.ctx.Err() != nil {
+		return Value{}, vm.trap("E011", "task cancelled")
+	}
+	once.Do(func() {}) // no stop from here on; makes failure safe to read
 	if failure != nil {
 		if vm.doRaise(raisedMessage(failure)) {
 			return Value{}, errTransfer
 		}
 		return Value{}, failure
-	}
-	if vm.ctx.Err() != nil {
-		return Value{}, vm.trap("E011", "task cancelled")
 	}
 	return ValList(results), nil
 }

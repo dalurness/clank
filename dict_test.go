@@ -61,6 +61,10 @@ func TestLibraryCallsRejectedByTheChecker(t *testing.T) {
 		{`col.count-by([1], fn(x) => [x])`, "dict keys are Str or Int, got [Int]"},
 		{`dict.set(dict.of([("a", 1)]), "b", "x")`, "expected Int, got Str"},
 		{`len(dict.of([("a", 1)]))`, "dict.len"},
+		{`let f = fn(k) => dict.set(dict.new(), k, 1) in show(f(true))`, "dict keys are Str or Int, got Bool"},
+		{`let f = fn(d: Dict<Rat, Int>) => 1 in f(dict.new())`, "dict keys are Str or Int, got Rat"},
+		{`dict.of([("a", 1)]).a`, "dict.get(d, \"a\")"},
+		{`dict.new() < dict.of([("a", 1)])`, "dicts have no ordering"},
 		{`http.req({url: "x", header: []})`, "unknown field 'header'"},
 		{`http.req({method: "GET"})`, "'url' is missing"},
 		{`http.req({url: "x", timeout: "5"})`, "field 'timeout' has type Str, expected Int"},
@@ -157,6 +161,88 @@ main : () -> <io, async> () = {
   print(handle show(await(spawn(fn() => if true then raise("eight") else 1))) { return x -> x, raise e resume _ -> e })
 }
 `, "[60, 2, 20]\nseven\neight")
+}
+
+func TestParMapCancellation(t *testing.T) {
+	for _, c := range []struct{ name, body, want string }{
+		{"a shielded call finishes", `print(handle show(par-map([1, 2], 2, fn(x) => if x == 1 then { sleep(50) raise("bad") }
+    else shield(fn() => { sleep(200) print("committed") x }))) { return x -> x, raise e resume _ -> e })`, "committed\nbad"},
+		{"a computing call sees the cancellation", `print(handle show(par-map([1, 2], 2, fn(x) => if x == 1 then { sleep(50) raise("bad") }
+    else wait-cancelled())) { return x -> x, raise e resume _ -> e })`, "bad"},
+		{"spawned tasks outlive it", `print(show(map(par-map([10, 20], 2, fn(x) => spawn(fn() => { sleep(30) x })), fn(t) => await(t))))`, "[10, 20]"},
+		{"a handler cannot catch its own cancellation", `print(handle show(task-group(fn() => {
+    let a = spawn(fn() => handle { par-map([1], 1, fn(x) => sleep(5000)) print("not cancelled") } { return x -> x, raise e resume _ -> print("caught ${e}") })
+    let b = spawn(fn() => { sleep(30) raise("sibling") })
+    await(b)
+    1
+  })) { return x -> x, raise e resume _ -> e })`, "sibling"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			expectOutput(t, `
+wait-cancelled : () -> <async> Int = if is-cancelled() then 0 else wait-cancelled()
+main : () -> <io, async> () = {
+  `+c.body+`
+}
+`, c.want)
+		})
+	}
+}
+
+func TestDictUsesItsValuesImpls(t *testing.T) {
+	expectOutput(t, `
+type P = P(Int, Int) deriving (Clone)
+impl Show for P { show = fn(p) => "PP" }
+impl Eq for P { eq = fn(a, b) => match (a, b) { (P(x, _), P(y, _)) => x == y } }
+main : () -> <io> () = {
+  let d = dict.of([("a", P(1, 2))])
+  print(show(d))
+  print("${d == dict.of([("a", P(1, 3))])} ${d == dict.of([("a", P(2, 2))])} ${clone &d == d}")
+}
+`, "dict.of([(a, PP)])\ntrue false true")
+}
+
+func TestDictOfAffineValuesIsAffine(t *testing.T) {
+	path := writeTmpFile(t, "prog.clk", `
+affine type File = File(Int)
+main : () -> <io> () = {
+  let d = dict.of([("a", File(1))])
+  let a = dict.get(d, "a")
+  let b = dict.get(d, "a")
+  print("twice")
+}
+`)
+	out, errOut, code := runClank(t, "check", path)
+	if code == 0 || !strings.Contains(out+errOut, "E600") {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+}
+
+func TestCopyingAcrossLinks(t *testing.T) {
+	dir := t.TempDir()
+	at := func(name string) string { return filepath.ToSlash(filepath.Join(dir, name)) }
+	if err := os.MkdirAll(at("d/sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(at("d/sub"), at("link")); err != nil {
+		t.Skip("no symbolic links here:", err)
+	}
+	if err := os.Symlink(at("d"), at("d/sub/loop")); err != nil {
+		t.Fatal(err)
+	}
+	expectOutput(t, fmt.Sprintf(`
+main : () -> <io, exn> () = {
+  print(handle { fs.cp("%[1]s/d", "%[1]s/link") "copied" } { return x -> x, raise e resume _ -> "refused" })
+  fs.cp("%[1]s/d", "%[1]s/e")
+}
+`, filepath.ToSlash(dir)), "refused")
+	if info, err := os.Lstat(at("e/sub/loop")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the link inside was not copied as a link: %v %v", info, err)
+	}
+	if want, _ := os.Stat(at("d/sub")); want != nil {
+		if got, err := os.Stat(at("e/sub")); err != nil || got.Mode() != want.Mode() {
+			t.Fatalf("mode of the copied directory: %v %v, want %v", got, err, want.Mode())
+		}
+	}
 }
 
 // Printed lines come out as they are printed, in step with stderr.

@@ -3077,6 +3077,10 @@ func (vm *VM) opTaskAwait() error {
 		task.resultCh <- <-task.resultCh // others may be waiting too
 	}
 
+	if vm.ctx.Err() != nil {
+		return vm.trap("E011", "task cancelled")
+	}
+
 	// Read final status
 	root.mu.Lock()
 	status = task.status
