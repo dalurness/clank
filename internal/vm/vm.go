@@ -858,7 +858,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		vm.push(ValRecord(newFields, newOrder))
 
 	case compiler.OpUNION_NEW:
-		variantTag := int(vm.readU8(code))
+		variantTag := int(vm.readU16(code))
 		arity := int(vm.readU8(code))
 		fields := make([]Value, arity)
 		for i := arity - 1; i >= 0; i-- {

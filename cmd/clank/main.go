@@ -821,7 +821,7 @@ type runEnvelope struct {
 // cmdRun compiles and executes via the bytecode VM.
 func cmdRun(program *ast.Program, programArgs []string, jsonOut bool) int {
 	mod := compiler.CompileProgram(program)
-	if mod.EntryWordID == nil {
+	if mod.Err == nil && mod.EntryWordID == nil {
 		if jsonOut {
 			emitJSON(runEnvelope{OK: true, Stdout: []string{}})
 		}

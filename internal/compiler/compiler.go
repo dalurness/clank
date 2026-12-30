@@ -783,7 +783,7 @@ func (c *Compiler) compileExpr(expr ast.Expr, e *codeEmitter, scope *localScope,
 		if slot, ok := scope.get(x.Name); ok {
 			e.emitLocalGet(slot)
 		} else if vi, ok := c.variantInfos[x.Name]; ok && vi.arity == 0 {
-			e.emitU8(OpUNION_NEW, vi.tag)
+			e.emitU16(OpUNION_NEW, vi.tag)
 			e.code = append(e.code, 0) // arity = 0
 		} else if arity := c.operationArity(x); arity > 0 {
 			c.compileLambda(etaExpand(x, arity), e, scope)
@@ -952,7 +952,7 @@ func (c *Compiler) compileApply(expr ast.ExprApply, e *codeEmitter, scope *local
 			for _, arg := range expr.Args {
 				c.compileExpr(arg, e, scope, false)
 			}
-			e.emitU8(OpUNION_NEW, vi.tag)
+			e.emitU16(OpUNION_NEW, vi.tag)
 			e.u8("number of variant fields", vi.arity)
 			return
 		}
@@ -1955,7 +1955,7 @@ func (c *Compiler) compileDerivedClone(v ast.Variant) {
 			e.u16("number of distinct strings and names", cloneIdx)
 			e.code = append(e.code, 1)
 		}
-		e.emitU8(OpUNION_NEW, vi.tag)
+		e.emitU16(OpUNION_NEW, vi.tag)
 		e.u8("number of variant fields", len(v.Fields))
 	}
 	e.emit(OpRET)
@@ -1993,7 +1993,7 @@ func (c *Compiler) compileDerivedOrd(variants []ast.Variant) {
 		e.emitLocalGet(bTagSlot)
 		e.emit(OpLT)
 		notLt := e.emitJumpPlaceholder(OpJMP_UNLESS)
-		e.emitU8(OpUNION_NEW, c.variantInfos["Lt"].tag)
+		e.emitU16(OpUNION_NEW, c.variantInfos["Lt"].tag)
 		e.code = append(e.code, 0)
 		doneJumps = append(doneJumps, e.emitJumpPlaceholder(OpJMP))
 		e.patchJump(notLt)
@@ -2002,13 +2002,13 @@ func (c *Compiler) compileDerivedOrd(variants []ast.Variant) {
 		e.emitLocalGet(bTagSlot)
 		e.emit(OpGT)
 		notGt := e.emitJumpPlaceholder(OpJMP_UNLESS)
-		e.emitU8(OpUNION_NEW, c.variantInfos["Gt"].tag)
+		e.emitU16(OpUNION_NEW, c.variantInfos["Gt"].tag)
 		e.code = append(e.code, 0)
 		doneJumps = append(doneJumps, e.emitJumpPlaceholder(OpJMP))
 		e.patchJump(notGt)
 
 		if len(v.Fields) == 0 {
-			e.emitU8(OpUNION_NEW, c.variantInfos["Eq_"].tag)
+			e.emitU16(OpUNION_NEW, c.variantInfos["Eq_"].tag)
 			e.code = append(e.code, 0)
 		} else {
 			resultSlot := scope.allocate("result")
@@ -2052,7 +2052,7 @@ func (c *Compiler) compileDerivedDefault(v ast.Variant) {
 	e := &codeEmitter{}
 	e.emit(OpDROP)
 	vi := c.variantInfos[v.Name]
-	e.emitU8(OpUNION_NEW, vi.tag)
+	e.emitU16(OpUNION_NEW, vi.tag)
 	e.code = append(e.code, 0)
 	e.emit(OpRET)
 	c.words = append(c.words, BytecodeWord{

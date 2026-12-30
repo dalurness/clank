@@ -324,7 +324,7 @@ func evalRunMode(program *ast.Program, baseDir string, bareExpr, jsonOut bool, s
 	var result *vm.Value
 	var stdout []string
 	var err error
-	if mod.EntryWordID != nil {
+	if mod.Err != nil || mod.EntryWordID != nil {
 		result, stdout, err = vm.Execute(mod)
 	}
 	var exit *vm.ExitError

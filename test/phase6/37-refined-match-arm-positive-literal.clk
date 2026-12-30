@@ -2,9 +2,9 @@
 # Expected output:
 # big
 
-big-check : (x: Int{v > 5}) -> <> String = "big"
+big-check : (x: Int{v > 5}) -> <> Str = "big"
 
-classify : (x: Int) -> <> String =
+classify : (x: Int) -> <> Str =
   match x {
     10 => big-check(x)
     _ => "small"
