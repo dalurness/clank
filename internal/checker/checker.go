@@ -2898,6 +2898,41 @@ func (s *checkerState) inferList(e ast.ExprList, env *typeEnv, errors *[]TypeErr
 	return TList{Element: s.mergeFnEffects(elemType, elemTypes...)}
 }
 
+// inferLetValue infers the value of a let and checks it against the type
+// written there, if any, which is then the type of the variable.
+func (s *checkerState) inferLetValue(e ast.ExprLet, env *typeEnv, errors *[]TypeError,
+	registry map[string][]string, aff *affineCtx) Type {
+	if e.Type == nil {
+		return s.inferExpr(e.Value, env, errors, registry, aff)
+	}
+	if _, refined := e.Type.(ast.TypeRefined); refined {
+		*errors = append(*errors, TypeError{
+			Code:     "E318",
+			Message:  "a let has no refinement: write only its type; signatures take refinements",
+			Location: e.Loc,
+		})
+	}
+	s.checkTypeNames(e.Type, map[string]bool{})
+	declared := resolveTypeWithVars(s.records.typ(e.Type, nil), s.sigTypeParams, s)
+	if lam, ok := e.Value.(ast.ExprLambda); ok {
+		s.lambdaHint = s.lambdaParamHint(lam, declared, "")
+	}
+	got := s.inferExpr(e.Value, env, errors, registry, aff)
+	ra, aRecord := s.applyRowSubst(got).(TRecord)
+	rd, dRecord := s.applyRowSubst(declared).(TRecord)
+	if aRecord && dRecord {
+		s.unifyRecords(rd, ra, errors, e.Value.ExprLoc())
+	} else if !s.unifyTypes(got, declared) {
+		want, have := s.showT2(declared, got)
+		*errors = append(*errors, TypeError{
+			Code:     "E304",
+			Message:  fmt.Sprintf("let %s: expected %s, got %s", e.Name, want, have+s.dictHint(declared, got)),
+			Location: e.Value.ExprLoc(),
+		})
+	}
+	return declared
+}
+
 // waitArm is the type of one arm of select-wait: what it waits for differs
 // between arms, and so does the value its function takes.
 func waitArm(t Type) Type {
@@ -2975,7 +3010,7 @@ func (s *checkerState) inferExprType(
 				Location: e.Loc,
 			})
 		}
-		valType := s.inferExpr(e.Value, env, errors, registry, aff)
+		valType := s.inferLetValue(e, env, errors, registry, aff)
 		if containsBorrowInData(valType) {
 			*errors = append(*errors, TypeError{
 				Code:     "E603",
@@ -4092,7 +4127,7 @@ func (s *checkerState) checkConstructor(p ast.PatVariant, own, subject Type) {
 		if t.Name == ownType.Name || len(s.variants[t.Name]) == 0 {
 			return
 		}
-	case TPrimitive:
+	case TPrimitive, TTuple, TList, TRecord:
 	default:
 		return
 	}
@@ -4104,7 +4139,64 @@ func (s *checkerState) checkConstructor(p ast.PatVariant, own, subject Type) {
 	})
 }
 
+// checkShape reports a tuple, list, record or literal pattern that no value of
+// the subject's type can match.
+func (s *checkerState) checkShape(pat ast.Pattern, subject Type) {
+	if subject == nil {
+		return
+	}
+	subject = s.applyTypeSubst(s.applyRowSubst(subject))
+	if b, ok := subject.(TBorrow); ok {
+		subject = b.Inner
+	}
+	switch t := subject.(type) {
+	case TPrimitive, TTuple, TList, TRecord, TFn:
+	case TGeneric:
+		if len(s.variants[t.Name]) == 0 {
+			return
+		}
+	default:
+		return
+	}
+	what, fits := "", true
+	switch p := pat.(type) {
+	case ast.PatTuple:
+		t, ok := subject.(TTuple)
+		what, fits = fmt.Sprintf("a tuple of %d", len(p.Elements)), ok && len(t.Elements) == len(p.Elements)
+	case ast.PatList:
+		what = "a list"
+		_, fits = subject.(TList)
+	case ast.PatRecord:
+		what = "a record"
+		_, fits = subject.(TRecord)
+	case ast.PatLiteral:
+		var own Type
+		switch p.Value.(type) {
+		case ast.LitInt:
+			own = TInt
+		case ast.LitRat:
+			own = TRat
+		case ast.LitStr:
+			own = TStr
+		case ast.LitBool:
+			own = TBool
+		default:
+			own = TUnit
+		}
+		what = s.showType(own)
+		fits = typeEqual(own, subject) || numCompatible(own, subject)
+	}
+	if !fits {
+		s.lateErrors = append(s.lateErrors, TypeError{
+			Code:     "E304",
+			Message:  fmt.Sprintf("pattern: expected %s, got a pattern for %s", s.showType(subject), what),
+			Location: pat.PatLoc(),
+		})
+	}
+}
+
 func (s *checkerState) bindPatternVars(pat ast.Pattern, env *typeEnv, aff *affineCtx, subjectType Type) {
+	s.checkShape(pat, subjectType)
 	switch p := pat.(type) {
 	case ast.PatOr:
 		s.bindAlternatives(p, env, aff, subjectType)

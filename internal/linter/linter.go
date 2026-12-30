@@ -159,6 +159,7 @@ func collectRefs(expr ast.Expr, refs map[string]bool) {
 	case ast.ExprLiteral:
 		// no refs
 	case ast.ExprLet:
+		collectTypeRefs(e.Type, refs)
 		collectRefs(e.Value, refs)
 		if e.Body != nil {
 			collectRefs(e.Body, refs)

@@ -349,6 +349,7 @@ type ExprVar struct {
 
 type ExprLet struct {
 	Name  string
+	Type  TypeExpr // nil if not written
 	Value Expr
 	Body  Expr // nil if no body
 	Loc   token.Loc

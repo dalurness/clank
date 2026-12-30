@@ -1057,8 +1057,10 @@ func (p *parser) parseLet() ast.Expr {
 		return ast.ExprLetPattern{Pattern: pattern, Value: value, Body: body, Loc: loc}
 	}
 	name := p.expect(token.Ident).Value
+	var ty ast.TypeExpr
 	if p.at(token.Delim, ":") {
-		p.fail("let takes no type, as the type is inferred: let " + name + " = ...")
+		p.advance()
+		ty = p.parseTypeExpr()
 	}
 	p.expect(token.Op, "=")
 	value := p.parseExpr()
@@ -1067,16 +1069,26 @@ func (p *parser) parseLet() ast.Expr {
 		p.advance()
 		body = p.parseExpr()
 	}
-	return ast.ExprLet{Name: name, Value: value, Body: body, Loc: loc}
+	return ast.ExprLet{Name: name, Type: ty, Value: value, Body: body, Loc: loc}
 }
 
-// plainName reads the name that what gives a value, and explains that a
-// pattern can't stand there.
-func (p *parser) plainName(what string) string {
-	if p.at(token.Delim, "(") || p.at(token.Delim, "[") || p.at(token.Delim, "{") {
-		p.fail(what + " takes a plain name here, not a pattern: name the value and take it apart in the body, as in let (a, b) = pair")
+// parseBinder parses what a lambda parameter or fold's accumulator is bound
+// to. A pattern gives a name that no program can write, for the body to take
+// apart first; see takeApart.
+func (p *parser) parseBinder(unnamed string) (string, ast.Pattern) {
+	if p.at(token.Ident) && !p.patternAhead() {
+		return p.advance().Value, nil
 	}
-	return p.expect(token.Ident).Value
+	return unnamed, p.parsePattern()
+}
+
+// takeApart makes body match the value of name against pattern first.
+func takeApart(name string, pattern ast.Pattern, body ast.Expr) ast.Expr {
+	if pattern == nil {
+		return body
+	}
+	loc := pattern.PatLoc()
+	return ast.ExprLetPattern{Pattern: pattern, Value: ast.ExprVar{Name: name, Loc: loc}, Body: body, Loc: loc}
 }
 
 // patternAhead reports whether the upcoming name starts a longer pattern, as
@@ -1284,9 +1296,11 @@ func (p *parser) parseFor() ast.Expr {
 	}
 
 	var fold *ast.FoldClause
+	var accPattern ast.Pattern
 	if p.at(token.Ident) && p.peek().Value == "fold" {
 		p.advance()
-		acc := p.plainName("fold")
+		acc, pattern := p.parseBinder("$acc")
+		accPattern = pattern
 		p.expect(token.Op, "=")
 		init := p.parsePipeExpr()
 		fold = &ast.FoldClause{Acc: acc, Init: init}
@@ -1294,6 +1308,9 @@ func (p *parser) parseFor() ast.Expr {
 
 	p.expect(token.Keyword, "do")
 	body := p.parseForBody()
+	if fold != nil {
+		body = takeApart(fold.Acc, accPattern, body)
+	}
 
 	return ast.ExprFor{Bind: bind, Collection: collection, Guard: guard, Fold: fold, Body: body, Loc: loc}
 }
@@ -1718,9 +1735,11 @@ func (p *parser) parseAtom() ast.Expr {
 		p.advance()
 		p.expect(token.Delim, "(")
 		var params []ast.Param
+		var patterns []ast.Pattern
 		if !p.at(token.Delim, ")") {
 			for {
-				name := p.plainName("fn")
+				name, pattern := p.parseBinder(fmt.Sprintf("$%d", len(params)))
+				patterns = append(patterns, pattern)
 				var ty ast.TypeExpr
 				if p.at(token.Delim, ":") {
 					p.advance()
@@ -1736,6 +1755,9 @@ func (p *parser) parseAtom() ast.Expr {
 		p.expect(token.Delim, ")")
 		p.expect(token.Op, "=>")
 		body := p.parseLambdaBody()
+		for i := len(params) - 1; i >= 0; i-- {
+			body = takeApart(params[i].Name, patterns[i], body)
+		}
 		return ast.ExprLambda{Params: params, Body: body, Loc: t.Loc}
 	}
 
