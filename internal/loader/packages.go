@@ -674,41 +674,6 @@ func (s *locals) has(name string) bool {
 	return false
 }
 
-func patternNames(p ast.Pattern) []string {
-	var out []string
-	switch p := p.(type) {
-	case ast.PatVar:
-		out = append(out, p.Name)
-	case ast.PatVariant:
-		for _, a := range p.Args {
-			out = append(out, patternNames(a)...)
-		}
-	case ast.PatTuple:
-		for _, e := range p.Elements {
-			out = append(out, patternNames(e)...)
-		}
-	case ast.PatList:
-		for _, e := range p.Elements {
-			out = append(out, patternNames(e)...)
-		}
-		if p.Rest != "" {
-			out = append(out, p.Rest)
-		}
-	case ast.PatRecord:
-		for _, f := range p.Fields {
-			if f.Pattern == nil {
-				out = append(out, f.Name)
-			} else {
-				out = append(out, patternNames(f.Pattern)...)
-			}
-		}
-		if p.Rest != "" {
-			out = append(out, p.Rest)
-		}
-	}
-	return out
-}
-
 func paramNames(params []ast.Param) []string {
 	names := make([]string, len(params))
 	for i, p := range params {
@@ -766,7 +731,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 	case ast.ExprLetPattern:
 		e.Value = b.expr(e.Value, s)
 		e.Pattern = b.pattern(e.Pattern)
-		e.Body = b.expr(e.Body, s.bind(patternNames(e.Pattern)...))
+		e.Body = b.expr(e.Body, s.bind(ast.PatternVars(e.Pattern)...))
 		return e
 	case ast.ExprIf:
 		e.Cond, e.Then, e.Else = b.expr(e.Cond, s), b.expr(e.Then, s), b.expr(e.Else, s)
@@ -775,7 +740,8 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 		e.Subject = b.expr(e.Subject, s)
 		arms := make([]ast.MatchArm, len(e.Arms))
 		for i, a := range e.Arms {
-			arms[i] = ast.MatchArm{Pattern: b.pattern(a.Pattern), Body: b.expr(a.Body, s.bind(patternNames(a.Pattern)...))}
+			inner := s.bind(ast.PatternVars(a.Pattern)...)
+			arms[i] = ast.MatchArm{Pattern: b.pattern(a.Pattern), Guard: b.expr(a.Guard, inner), Body: b.expr(a.Body, inner)}
 		}
 		e.Arms = arms
 		return e
@@ -807,7 +773,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 				}
 			case ast.ExprLetPattern:
 				if let.Body == nil {
-					s = s.bind(patternNames(let.Pattern)...)
+					s = s.bind(ast.PatternVars(let.Pattern)...)
 				}
 			}
 		}
@@ -860,7 +826,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 	case ast.ExprFor:
 		e.Collection = b.expr(e.Collection, s)
 		e.Bind = b.pattern(e.Bind)
-		inner := s.bind(patternNames(e.Bind)...)
+		inner := s.bind(ast.PatternVars(e.Bind)...)
 		e.Guard = b.expr(e.Guard, inner)
 		if e.Fold != nil {
 			fold := *e.Fold

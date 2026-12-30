@@ -584,6 +584,9 @@ func (b *binder) pattern(pat ast.Pattern) ast.Pattern {
 	case ast.PatVariant:
 		p.Name, p.Args = b.member(p.Name), list(p.Args)
 		return p
+	case ast.PatOr:
+		p.Alts = list(p.Alts)
+		return p
 	case ast.PatTuple:
 		p.Elements = list(p.Elements)
 		return p

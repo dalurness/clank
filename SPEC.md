@@ -72,14 +72,19 @@ atom        = literal | ident | lambda | '(' expr ')' | tuple | list | record
             | block | match-expr | if-expr ;
 lambda      = 'fn' '(' params ')' '=>' expr ;
 let-expr    = 'let' pattern '=' expr ['in' expr] ;  (* 'in' is optional in match arms and lambdas — the next expression becomes the body *)
-if-expr     = 'if' expr 'then' expr 'else' expr ;
-match-expr  = 'match' expr '{' { pattern '=>' expr [','] } '}' ;  (* comma between arms optional, like handle arms *)
+if-expr     = 'if' expr 'then' expr ['else' expr] ;
+match-expr  = 'match' expr '{' { pattern ['if' expr] '=>' expr [','] } '}' ;  (* comma between arms optional, like handle arms *)
 block       = '{' expr { expr } '}' ;
 handle-expr = 'handle' expr '{' handler-arms '}' ;
 handler-arms = handler-arm { ',' handler-arm } ;
 handler-arm  = 'return' ident '->' expr
              | op-name ident* 'resume' ident '->' expr ;
 for-expr    = 'for' pattern 'in' expr ['if' expr] ['fold' ident '=' expr] 'do' expr ;
+
+pattern     = single-pat { '|' single-pat } ;
+single-pat  = '_' | ident | literal | ident '(' patterns ')' | '(' patterns ')'
+            | '[' patterns ']' | '{' field-pat { ',' field-pat } ['|' ident] '}' ;
+field-pat   = ident [':' single-pat] ;  (* here '|' names the remaining fields; write alternatives as {kind: (A | B)} *)
 ```
 
 All operators desugar to function calls: `a + b` → `add(a, b)`, `a |> f(b)` → `f(a, b)`, `a ++ b` → `concat(a, b)` (works on strings and lists).
@@ -87,6 +92,19 @@ All operators desugar to function calls: `a + b` → `add(a, b)`, `a |> f(b)` �
 **Unary minus** negates a numeric expression: `-x`, `-3.14`, `-(a + b)`. Use it directly — `0 - x` is unnecessary.
 
 **Multi-statement expressions:** Lambdas, `if`/`else` branches, `for...do` bodies, and handler arms each accept a single expression. Use `{ ... }` blocks to sequence multiple expressions, or chain `let` bindings (each `let` scopes over the next expression). For example: `fn(x) => { let y = x + 1  print(show(y))  y }` or `if cond then { print("yes")  42 } else 0`. Blocks are distinguished from records by lookahead: `{ ident: ... }` is a record, everything else is a block.
+
+**`if` without `else`** gives `()`, so its `then` branch must too (error
+**E302** otherwise; `discard f(x)` ignores a value). An `else` belongs to the
+nearest `if`. `then` takes one expression, so a further line indented like a
+part of it is a parse error, not code that always runs: use braces.
+
+```clank
+main : () -> <io> () = {
+  let names = cli.args()
+  if len(names) == 0 then print("no names given")
+  for n in names do if str.len(n) > 8 then { print(n)  print("is long") }
+}
+```
 
 ## 3. Type System
 
@@ -324,13 +342,37 @@ match xs {
 At most one `..` per pattern; `..` alone discards the remainder, `..name`
 binds it as a list. Elements after the `..` match from the end of the list.
 
+**Conditions and alternatives.** `pattern if condition => ...` runs the arm
+only when the condition, which sees the pattern's variables, is true;
+otherwise the next arm is tried. `p | q` matches what either pattern matches,
+also inside another pattern. All alternatives must bind the same names at the
+same types (**E316**). The first alternative that matches is the one used: a
+false condition moves on to the next arm, not to the next alternative.
+
+```clank
+size : (n: Int) -> <> Str =
+  match n {
+    0 | 1 => "tiny"
+    x if x > 100 => "big: ${x}"
+    _ => "normal"
+  }
+
+value : (r: Result<Int, Int>) -> <> Int = match r { Ok(n) | Err(n) => n }
+```
+
+**Patterns in `let`.** `let` takes any pattern that fits every value of its
+type: `let (a, b) = p`, `let {name, age} = user`, and `let Entry(id, _) = e`
+when `Entry` is the only constructor of its type. A lone constructor name, as
+in `let None = x`, is error **E317**.
+
 A constructor in a pattern must belong to the matched value's type.
 
 **Matches must be exhaustive.** A value no arm covers is error **E308**,
 which names an example (`missing None`, `missing Some(false)`, `missing
 [_, _]`). Nested patterns are checked too. Lists need a `[..rest]`-style arm
 for the lengths the fixed-length arms leave out; Int, Rat and Str literals
-always need a `_` or variable arm. The same applies to a refutable pattern in
+always need a `_` or variable arm. An arm with a condition covers nothing,
+since the condition may be false. The same applies to a refutable pattern in
 `let` and `for`, except that a list pattern in `for`
 (`for [name, age] in csv.dec(text) do ...`) is accepted: only the data can say
 how long each list is, and a row of another length stops the program with

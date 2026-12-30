@@ -33,7 +33,7 @@ func scanIdent(source string, pos int) string {
 // subject to unqualified expansion. This includes:
 //   - let/type/effect/alias bindings (let x = ...)
 //   - top-level function definitions (name : type = ...)
-//   - match arm bindings (name => ...)
+//   - match arm bindings (name => ..., name if ... => ...)
 //   - lambda parameters (fn(name, ...) => ...)
 func collectDefinedNames(source string) map[string]bool {
 	names := make(map[string]bool)
@@ -118,7 +118,8 @@ func collectDefinedNames(source string) map[string]bool {
 				for p < len(source) && (source[p] == ' ' || source[p] == '\t') {
 					p++
 				}
-				if p+1 < len(source) && source[p] == '=' && source[p+1] == '>' {
+				if p+1 < len(source) && source[p] == '=' && source[p+1] == '>' ||
+					p < len(source) && isIdentStart(source[p]) && scanIdent(source, p) == "if" {
 					names[ident] = true
 				}
 			}

@@ -71,15 +71,19 @@ func Desugar(expr ast.Expr) ast.Expr {
 		}
 	case ast.ExprIf:
 		return ast.ExprIf{
-			Cond: Desugar(e.Cond),
-			Then: Desugar(e.Then),
-			Else: Desugar(e.Else),
-			Loc:  e.Loc,
+			Cond:   Desugar(e.Cond),
+			Then:   Desugar(e.Then),
+			Else:   Desugar(e.Else),
+			NoElse: e.NoElse,
+			Loc:    e.Loc,
 		}
 	case ast.ExprMatch:
 		arms := make([]ast.MatchArm, len(e.Arms))
 		for i, a := range e.Arms {
 			arms[i] = ast.MatchArm{Pattern: a.Pattern, Body: Desugar(a.Body)}
+			if a.Guard != nil {
+				arms[i].Guard = Desugar(a.Guard)
+			}
 		}
 		return ast.ExprMatch{Subject: Desugar(e.Subject), Arms: arms, Loc: e.Loc}
 	case ast.ExprLambda:

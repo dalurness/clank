@@ -1047,7 +1047,7 @@ func (p *parser) parsePipeExpr() ast.Expr {
 func (p *parser) parseLet() ast.Expr {
 	loc := p.advance().Loc
 	// Pattern destructuring
-	if p.at(token.Delim, "{") || p.at(token.Delim, "(") {
+	if !p.at(token.Ident) || p.constructorAhead() {
 		pattern := p.parsePattern()
 		p.expect(token.Op, "=")
 		value := p.parseExpr()
@@ -1069,16 +1069,71 @@ func (p *parser) parseLet() ast.Expr {
 	return ast.ExprLet{Name: name, Value: value, Body: body, Loc: loc}
 }
 
+// constructorAhead reports whether the upcoming name takes arguments, as in
+// `let Entry(r) = e`.
+func (p *parser) constructorAhead() bool {
+	next := p.pos + 1
+	return next < len(p.tokens) && p.tokens[next].Tag == token.Delim && p.tokens[next].Value == "("
+}
+
 // ── If/then/else ──
 
 func (p *parser) parseIf() ast.Expr {
+	start := p.pos
 	loc := p.advance().Loc
 	cond := p.parseExpr()
 	p.expect(token.Keyword, "then")
+	thenPos := p.pos
 	then := p.parseExpr()
-	p.expect(token.Keyword, "else")
+	if !p.at(token.Keyword, "else") {
+		p.checkThenIsOneExpr(start, thenPos, then)
+		unit := ast.ExprLiteral{Value: ast.LitUnit{}, Loc: loc}
+		return ast.ExprIf{Cond: cond, Then: then, Else: unit, NoElse: true, Loc: loc}
+	}
+	p.advance()
 	else_ := p.parseExpr()
 	return ast.ExprIf{Cond: cond, Then: then, Else: else_, Loc: loc}
+}
+
+// checkThenIsOneExpr refuses code after an if without else that reads as
+// part of the 'then' branch but would run always:
+//
+//	if verbose then
+//	  print("a")
+//	  print("b")
+//
+// start is the position of 'if', thenPos that of the branch.
+func (p *parser) checkThenIsOneExpr(start, thenPos int, then ast.Expr) {
+	const useBraces = "'then' takes one expression; put several in braces: if ... then { ... }"
+	bodyless := false
+	switch let := then.(type) {
+	case ast.ExprLet:
+		bodyless = let.Body == nil
+	case ast.ExprLetPattern:
+		bodyless = let.Body == nil
+	}
+	if bodyless {
+		p.fail(useBraces)
+	}
+	next := p.peek()
+	if next.Tag == token.EOF || next.Loc.Line == p.tokens[p.pos-1].Loc.Line {
+		return
+	}
+	if next.Tag == token.Delim && next.Value != "(" && next.Value != "[" && next.Value != "{" {
+		return
+	}
+	head := start // the first token on the line with the 'if'
+	for head > 0 && p.tokens[head-1].Loc.Line == p.tokens[start].Loc.Line {
+		head--
+	}
+	if next.Loc.Col <= p.tokens[head].Loc.Col {
+		return
+	}
+	branch := p.tokens[thenPos].Loc
+	aligned := branch.Line > p.tokens[thenPos-1].Loc.Line && next.Loc.Col >= branch.Col
+	if aligned || head == start || p.tokens[head].Tag == token.Keyword && p.tokens[head].Value == "else" {
+		p.fail(useBraces)
+	}
 }
 
 // ── Match expression ──
@@ -1090,9 +1145,14 @@ func (p *parser) parseMatch() ast.Expr {
 	var arms []ast.MatchArm
 	for !p.at(token.Delim, "}") {
 		pattern := p.parsePattern()
+		var guard ast.Expr
+		if p.at(token.Keyword, "if") {
+			p.advance()
+			guard = p.parsePipeExpr()
+		}
 		p.expect(token.Op, "=>")
 		body := p.parseMatchArmBody()
-		arms = append(arms, ast.MatchArm{Pattern: pattern, Body: body})
+		arms = append(arms, ast.MatchArm{Pattern: pattern, Guard: guard, Body: body})
 		// Arms may be separated by an optional comma, same as handle arms.
 		if p.at(token.Delim, ",") {
 			p.advance()
@@ -1298,7 +1358,33 @@ func parseIntLiteral(t token.Token) int64 {
 	return v
 }
 
+// parsePattern parses a pattern and its alternatives: p | q | r.
 func (p *parser) parsePattern() ast.Pattern {
+	first := p.parseSinglePattern()
+	if !p.at(token.Delim, "|") {
+		return first
+	}
+	alts := []ast.Pattern{first}
+	for p.at(token.Delim, "|") {
+		p.advance()
+		alts = append(alts, p.parseSinglePattern())
+	}
+	return ast.PatOr{Alts: alts, Loc: first.PatLoc()}
+}
+
+// parseRecordRest parses the name after `|` in a record pattern, which holds
+// the remaining fields. afterValue is set when the field in front of it has a
+// pattern, where the `|` may have been meant for an alternative.
+func (p *parser) parseRecordRest(afterValue bool) string {
+	p.expect(token.Delim, "|")
+	t := p.peek()
+	if afterValue && (t.Tag != token.Ident || t.Value[0] >= 'A' && t.Value[0] <= 'Z') {
+		p.fail("'|' in a record pattern names the remaining fields; put alternatives for a field in parentheses: {kind: (A | B)}")
+	}
+	return p.expect(token.Ident).Value
+}
+
+func (p *parser) parseSinglePattern() ast.Pattern {
 	t := p.peek()
 
 	// Wildcard: _
@@ -1390,21 +1476,14 @@ func (p *parser) parsePattern() ast.Pattern {
 		if !p.at(token.Delim, "}") {
 			for {
 				if p.at(token.Delim, "|") {
-					p.advance()
-					restTok := p.peek()
-					if restTok.Tag == token.Ident && restTok.Value == "_" {
-						p.advance()
-						rest = "_"
-					} else {
-						rest = p.expect(token.Ident).Value
-					}
+					rest = p.parseRecordRest(false)
 					break
 				}
 				name := p.expect(token.Ident).Value
 				var pat ast.Pattern
 				if p.at(token.Delim, ":") {
 					p.advance()
-					pat = p.parsePattern()
+					pat = p.parseSinglePattern()
 				}
 				fields = append(fields, ast.PatField{Name: name, Pattern: pat})
 				if !p.at(token.Delim, ",") {
@@ -1413,14 +1492,7 @@ func (p *parser) parsePattern() ast.Pattern {
 				p.advance()
 			}
 			if rest == "" && p.at(token.Delim, "|") {
-				p.advance()
-				restTok := p.peek()
-				if restTok.Tag == token.Ident && restTok.Value == "_" {
-					p.advance()
-					rest = "_"
-				} else {
-					rest = p.expect(token.Ident).Value
-				}
+				rest = p.parseRecordRest(fields[len(fields)-1].Pattern != nil)
 			}
 		}
 		p.expect(token.Delim, "}")
