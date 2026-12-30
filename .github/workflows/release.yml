@@ -20,11 +20,11 @@ jobs:
             goos: linux
             goarch: arm64
             ext: ''
-          - os: macos-latest
+          - os: ubuntu-latest
             goos: darwin
             goarch: amd64
             ext: ''
-          - os: macos-latest
+          - os: ubuntu-latest
             goos: darwin
             goarch: arm64
             ext: ''
