@@ -33,7 +33,6 @@ const (
 	KindClosure      = "closure"
 	KindContinuation = "continuation"
 	KindFuture       = "future"
-	KindTVar         = "tvar"
 	KindIterator     = "iterator"
 	KindRef          = "ref"
 	KindSender       = "sender"
@@ -71,7 +70,6 @@ type HeapObject struct {
 	Channel     *Channel          // sender, receiver
 	Iter        *IteratorState    // iterator
 	Ref         *RefCell          // ref
-	TVar        *TVar             // tvar
 	SelectArms  []SelectArm       // select-set
 	Server      *HttpServerState  // server
 	NativeFn    NativeFunc        // native-fn
@@ -122,17 +120,6 @@ func (c *Channel) SignalClose() {
 type SelectArm struct {
 	Source  Value
 	Handler Value
-}
-
-// TVar is an STM transactional variable.
-type TVar struct {
-	mu          sync.Mutex
-	ID          int
-	Version     int
-	Val         Value
-	Occupied    bool
-	HandleCount int
-	Closed      bool
 }
 
 // HttpServerState holds an HTTP server's runtime state.
@@ -245,10 +232,6 @@ func ValContinuation(cont *ContinuationData) Value {
 
 func ValFuture(taskID int) Value {
 	return Value{Tag: TagHEAP, Heap: &HeapObject{Kind: KindFuture, TaskID: taskID}}
-}
-
-func ValTVarVal(tv *TVar) Value {
-	return Value{Tag: TagHEAP, Heap: &HeapObject{Kind: KindTVar, TVar: tv}}
 }
 
 func ValIter(iter *IteratorState) Value {

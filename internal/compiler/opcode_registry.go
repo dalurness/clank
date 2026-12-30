@@ -6,7 +6,7 @@ import "fmt"
 type OpcodeEntry struct {
 	Name  string
 	Value byte
-	Group string // functional group (e.g. "stack", "arithmetic", "stm")
+	Group string // functional group (e.g. "stack", "arithmetic", "ref")
 }
 
 // OpcodeRegistry returns the authoritative list of all allocated opcodes.
@@ -146,13 +146,6 @@ func OpcodeRegistry() []OpcodeEntry {
 		{"ITER_NEW", OpITER_NEW, "iterator"},
 		{"ITER_NEXT", OpITER_NEXT, "iterator"},
 		{"ITER_CLOSE", OpITER_CLOSE, "iterator"},
-
-		// STM (0xC0-0xC4)
-		{"TVAR_NEW", OpTVAR_NEW, "stm"},
-		{"TVAR_READ", OpTVAR_READ, "stm"},
-		{"TVAR_WRITE", OpTVAR_WRITE, "stm"},
-		{"TVAR_TAKE", OpTVAR_TAKE, "stm"},
-		{"TVAR_PUT", OpTVAR_PUT, "stm"},
 
 		// Ref (0xD0-0xD5)
 		{"REF_NEW", OpREF_NEW, "ref"},

@@ -144,12 +144,6 @@ const (
 	OpITER_NEXT  byte = 0xB2
 	OpITER_CLOSE byte = 0xB3
 
-	// STM
-	OpTVAR_NEW   byte = 0xC0
-	OpTVAR_READ  byte = 0xC1
-	OpTVAR_WRITE byte = 0xC2
-	OpTVAR_TAKE  byte = 0xC3
-	OpTVAR_PUT   byte = 0xC4
 
 	// Ref
 	OpREF_NEW    byte = 0xD0

@@ -10,7 +10,7 @@ func TestTransformPrettyQualified(t *testing.T) {
 		{"str.len x", "string.length x"},
 		{"str.slc x 0 3", "string.slice x 0 3"},
 		{"fs.read path", "filesystem.read path"},
-		{"col.rev xs", "collection.reverse xs"},
+		{"col.uniq xs", "collection.unique xs"},
 		{"dict.del m k", "dict.delete m k"},
 		{"set.inter a b", "set.intersection a b"},
 		{"http.req url", "http.request url"},
@@ -40,7 +40,7 @@ func TestTransformTerseQualified(t *testing.T) {
 	}{
 		{"string.length x", "str.len x"},
 		{"filesystem.read path", "fs.read path"},
-		{"collection.reverse xs", "col.rev xs"},
+		{"collection.unique xs", "col.uniq xs"},
 		{"datetime.format t pat", "dt.fmt t pat"},
 		{"regex.match pat s", "rx.match pat s"},
 	}

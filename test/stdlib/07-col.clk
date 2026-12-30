@@ -17,7 +17,7 @@
 
 main : () -> <io> () =
   # rev
-  let _ = print(show(col.rev([1, 2, 3])))
+  let _ = print(show(rev([1, 2, 3])))
 
   # sort
   let _ = print(show(col.sort([3, 1, 2])))

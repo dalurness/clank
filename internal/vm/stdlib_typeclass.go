@@ -299,16 +299,6 @@ func (vm *VM) builtinCloneRef() error {
 	return nil
 }
 
-func (vm *VM) builtinCloneTVar() error {
-	v, _ := vm.pop()
-	if v.Tag != TagHEAP || v.Heap.Kind != KindTVar {
-		return vm.trap("E002", "clone$TVar: expected TVar")
-	}
-	v.Heap.TVar.HandleCount++
-	vm.push(ValTVarVal(v.Heap.TVar))
-	return nil
-}
-
 func sortedKeys(fields map[string]Value) []string {
 	keys := make([]string, 0, len(fields))
 	for k := range fields {
