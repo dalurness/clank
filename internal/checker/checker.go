@@ -83,6 +83,7 @@ type checkerState struct {
 	// widened and exnSources belong to inferred exn effects, see widen.
 	widened    map[int]bool
 	exnSources map[int][]int
+	notWidened map[int]bool // what isWidened found since the last widen
 	// sigTypeParams are the type parameters of the definition being checked.
 	sigTypeParams map[string]Type
 	effectScopes  []*effectScope
@@ -571,7 +572,7 @@ func (s *checkerState) applyTypeSubst(t Type) Type {
 		}
 		return t
 	case TFn:
-		return TFn{Param: s.applyTypeSubst(t.Param), Result: s.applyTypeSubst(t.Result), Effects: mapRaised(t.Effects, s.applyTypeSubst)}
+		return TFn{Param: s.applyTypeSubst(t.Param), Result: s.applyTypeSubst(t.Result), Effects: mapRaised(s.settleRaised(t.Effects), s.applyTypeSubst)}
 	case TList:
 		return TList{Element: s.applyTypeSubst(t.Element)}
 	case TTuple:
@@ -2836,7 +2837,7 @@ func (s *checkerState) inferExprType(
 			}
 			t := s.instantiateScheme(scheme)
 			if env.isLocal(e.Name) {
-				return t
+				return s.ownRaises(t)
 			}
 			return s.freshenRowVars(t, nil)
 		}
@@ -2849,7 +2850,7 @@ func (s *checkerState) inferExprType(
 			aff.consume(e.Name, e.Loc, errors)
 		}
 		if env.isLocal(e.Name) {
-			return t
+			return s.ownRaises(t)
 		}
 		return s.freshenRowVars(t, nil)
 
@@ -3070,6 +3071,11 @@ func (s *checkerState) inferExprType(
 					s.lambdaHint = s.lambdaParamHint(lam, paramTypes[i], builtin)
 				}
 				argType := s.inferExpr(e.Args[i], env, errors, registry, aff)
+				if builtin == "ref-new" || builtin == "tvar-new" {
+					s.widenAll(argType)
+				} else if builtinCallee(e.Args[i], env) == "spawn" {
+					argType = s.spawnAsValue()
+				}
 				if i == 0 && strings.HasPrefix(builtin, "__for_") {
 					argType = s.dictAsPairs(argType)
 				}
@@ -4156,6 +4162,7 @@ func registerBuiltins(env *typeEnv) {
 	// or failed task raises, but that is part of what <async> means: recv-opt
 	// is the variant that cannot fail.
 	thunk := func(result Type, e Effect) Type { return TFn{Param: TUnit, Result: result, Effects: []Effect{e}} }
+	// Used as a value, spawn is typed by spawnAsValue.
 	registerPolyBuiltin(env, "spawn", 1, func(v []Type) Type {
 		e := EVar{ID: FreshVar()}
 		return NewTFn(thunk(v[0], e), TAny, ENamed{"async"}, e)
@@ -4676,6 +4683,13 @@ func expandEffects(effects []ast.EffectRef, aliases map[string]*effectAliasEntry
 			}
 			seen[ref.Name] = true
 			substituted := substituteEffectRefs(alias.effects, alias.params, ref.Args)
+			if dropLargeTypes(substituted) && errors != nil {
+				*errors = append(*errors, TypeError{
+					Code:     "E315",
+					Message:  fmt.Sprintf("effect alias '%s' is too large with its type arguments written out", ref.Name),
+					Location: loc,
+				})
+			}
 			for _, eff := range substituted {
 				expand(eff)
 			}
@@ -5574,6 +5588,7 @@ var linkedPrefix = regexp.MustCompile("[^\\s'\"`<>()\\[\\]{},|&]*::")
 var mismatches = []*regexp.Regexp{
 	regexp.MustCompile(`expected (.+), got (.+)$`),
 	regexp.MustCompile(`(?:returns|has type|got) (.+), expected (.+)$`),
+	regexp.MustCompile(`declares exn\[(.+)\], but this raises (.+?) — `),
 	regexp.MustCompile(`types: (.+) vs (.+)$`),
 	regexp.MustCompile(`type (.+) doesn't match accumulator type (.+)$`),
 }

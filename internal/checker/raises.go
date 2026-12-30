@@ -38,6 +38,7 @@ func (s *checkerState) widen(inferred int) {
 		s.widened = map[int]bool{}
 	}
 	s.widened[inferred] = true
+	s.notWidened = nil
 }
 
 // isWidened also looks at the exn effects that an inferred one was made from.
@@ -45,7 +46,73 @@ func (s *checkerState) isWidened(inferred int) bool {
 	if inferred <= 0 {
 		return false
 	}
-	return s.widened[inferred] || slices.ContainsFunc(s.exnSources[inferred], s.isWidened)
+	if s.notWidened[inferred] {
+		return false
+	}
+	if s.widened[inferred] || slices.ContainsFunc(s.exnSources[inferred], s.isWidened) {
+		return true
+	}
+	if s.notWidened == nil {
+		s.notWidened = map[int]bool{}
+	}
+	s.notWidened[inferred] = true
+	return false
+}
+
+// settleRaised writes the widened exn effects of a row as plain ones.
+func (s *checkerState) settleRaised(row []Effect) []Effect {
+	for i, e := range row {
+		if exn, ok := e.(EExn); ok && s.isWidened(exn.Inferred) {
+			row = slices.Clone(row)
+			row[i] = ENamed{Name: "exn"}
+		}
+	}
+	return row
+}
+
+// ownRaises gives one use of a function its own inferred exn effects, so that
+// widening them there leaves other uses alone.
+func (s *checkerState) ownRaises(t Type) Type {
+	fn, ok := s.applyTypeSubst(t).(TFn)
+	if !ok {
+		return t
+	}
+	for i, e := range fn.Effects {
+		if exn, ok := e.(EExn); ok && exn.Inferred > 0 {
+			fn.Effects = slices.Clone(fn.Effects)
+			fn.Effects[i] = s.inferExn(exn.Raised, []raise{{inferred: exn.Inferred}})
+		}
+	}
+	fn.Result = s.ownRaises(fn.Result)
+	return fn
+}
+
+// widenAll widens every inferred exn effect in the type of a value put in a
+// mutable cell: what is written there later may raise something else.
+func (s *checkerState) widenAll(t Type) {
+	switch t := s.applyTypeSubst(t).(type) {
+	case TFn:
+		for _, e := range s.resolveEffectRow(t.Effects) {
+			if exn, ok := e.(EExn); ok && exn.Inferred > 0 {
+				s.widen(exn.Inferred)
+			}
+		}
+		s.widenAll(t.Result)
+	case TList:
+		s.widenAll(t.Element)
+	case TTuple:
+		for _, e := range t.Elements {
+			s.widenAll(e)
+		}
+	case TRecord:
+		for _, f := range t.Fields {
+			s.widenAll(f.Type)
+		}
+	case TGeneric:
+		for _, a := range t.Args {
+			s.widenAll(a)
+		}
+	}
 }
 
 // inferExn makes the exn effect of code that has the given raises.
@@ -211,6 +278,13 @@ func (s *checkerState) failsAsText(row []Effect) []Effect {
 	return row
 }
 
+// spawnAsValue is the type of spawn where it is passed to a function. What
+// its tasks raise is then not in any row, as for await.
+func (s *checkerState) spawnAsValue() Type {
+	e := EVar{ID: FreshVar()}
+	return NewTFn(TFn{Param: TUnit, Result: s.freshTypeVar(), Effects: []Effect{ENamed{Name: "exn"}, e}}, TAny, ENamed{Name: "async"}, e)
+}
+
 // checkRaised compares what a body raises with the T of a declared exn[T].
 func (s *checkerState) checkRaised(who string, sc *effectScope, declared Type, errors *[]TypeError) {
 	want := s.applyTypeSubst(declared)
@@ -232,6 +306,9 @@ func (s *checkerState) checkRaised(who string, sc *effectScope, declared Type, e
 			}
 			g, w := s.showT2(got, want)
 			message = fmt.Sprintf("%s declares exn[%s], but this raises %s — handle it, or declare plain exn, which allows any type", who, w, g)
+			if s.isSigParam(want) {
+				message += fmt.Sprintf(" (%s is a type parameter here, so the caller decides what it is)", w)
+			}
 		}
 		if !seen[message] {
 			seen[message] = true

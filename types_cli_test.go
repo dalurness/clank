@@ -123,6 +123,7 @@ func TestRecordTypeErrors(t *testing.T) {
 		"in a lambda":         {`f : () -> <> [Int] = map([1], fn(x: ledgr.A) => 1)`, []string{"E300", "ledgr.A"}},
 		"Result with one":     {`f : () -> <> Result<Int> = Ok(1)`, []string{"E314", "Result<value, error>"}},
 		"doubling":            {doubling, []string{"E315", "too large"}},
+		"doubling arguments":  {"type P<T> = {a: T, b: T}\nf : (x: " + strings.Repeat("P<", 40) + "Int" + strings.Repeat(">", 40) + ") -> <> Int = 1", []string{"E315", "too large"}},
 		"field twice":         {`type U = {n: Int, n: Str}`, []string{"E309", "two fields named 'n'"}},
 		"as a constructor":    {"type U = {n: Int}\nu : () -> <> U = U({n: 1})", []string{"E300", "'U' names a record type"}},
 		"alias in itself":     {"effect alias A = <exn[() -> <B> Int]>\neffect alias B = <io, A>\nf : () -> <A> Int = 1", []string{"E315", "effect alias 'A'"}},
@@ -276,6 +277,12 @@ pub f : (u:ledger.Account)-><io,exn[User]> Int = 1
 
 // These ran before exn[T] and Result came in.
 func TestOlderProgramsKeepTheirMeaning(t *testing.T) {
+	// Checking this must not take twice as long with every function.
+	deep := "main : () -> <io, exn> () = {\n  let f0 = fn(s: Str) => fs.read(s)\n  let f1 = f0\n"
+	for i := 2; i < 60; i++ {
+		deep += fmt.Sprintf("  let f%d = fn(s: Str) => { let a = f%d(s)  f%d(a) }\n", i, i-1, i-2)
+	}
+	deep += "  print(\"x\")\n}\n"
 	for name, c := range map[string]struct{ src, want string }{
 		"own order of Ok and Err": {`
 type Status = Err | Warn | Ok deriving (Show, Eq, Ord)
@@ -305,6 +312,27 @@ main : () -> <io, exn> () = {
   print(handle w("/nope") { raise e resume _ -> show(e) })
 }
 `, "mine\n3\nmine\n4"},
+		"tasks started through map": {`
+main : () -> <io, async> () = handle { let ts = map([fn() => raise(3)], spawn) for t in ts do await(t) () } { return _ -> (), raise e resume _ -> print("e" ++ e) }
+`, "e3"},
+		"a function put in a ref later": {`
+type E = E(Int)
+main : () -> <io> () = {
+  let r = ref-new(fn(s: Str) => raise("unset"))
+  let go = fn(s: Str) => handle { let f = ref-read(r)  f(s) } { raise e resume _ -> match e { E(n) => show(n)  o => "other" } }
+  ref-write(r, fn(s) => raise(E(3)))
+  print(go("x"))
+}
+`, "3"},
+		"one use of a function among others": {`
+use-it : (f: (Str) -> <io, exn[Str]> Str) -> <io> Str = handle f("/q") { raise e resume _ -> e }
+main : () -> <io> () = {
+  let f = fn(s: Str) => raise("no " ++ s)
+  let d = dict.set(dict.of([("a", f)]), "b", fn(s: Str) => raise(3))
+  print(use-it(f))
+}
+`, "no /q"},
+		"functions built on each other": {deep, "x"},
 		"an error only the caller knows": {`
 type E1 = E1(Int)
 f : (h: () -> <E> Int) -> <E> Str = handle { if h() > 100 then raise("too big") else "fine" } {

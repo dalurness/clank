@@ -34,6 +34,50 @@ type recordTypes struct {
 // and the checker sees them written out.
 const maxRecordUses = 5000
 
+// maxTypeSize limits a type with its type arguments put in. They can double
+// in the same way.
+const maxTypeSize = 20000
+
+// typeSize counts the parts of a type, and stops at limit.
+func typeSize(te ast.TypeExpr, limit int) int {
+	n := 0
+	var typ func(ast.TypeExpr) ast.TypeExpr
+	typ = func(t ast.TypeExpr) ast.TypeExpr {
+		if n++; n > limit {
+			return t
+		}
+		return ast.MapType(t, typ, func(row []ast.EffectRef) []ast.EffectRef {
+			for _, e := range row {
+				if e.Raises != nil {
+					typ(e.Raises)
+				}
+				for _, a := range e.Args {
+					typ(a)
+				}
+			}
+			return row
+		})
+	}
+	typ(te)
+	return n
+}
+
+// dropLargeTypes takes the types over maxTypeSize out of a row.
+func dropLargeTypes(row []ast.EffectRef) bool {
+	dropped := false
+	for i, e := range row {
+		if e.Raises != nil && typeSize(e.Raises, maxTypeSize) > maxTypeSize {
+			row[i].Raises, dropped = nil, true
+		}
+		for j, a := range e.Args {
+			if typeSize(a, maxTypeSize) > maxTypeSize {
+				row[i].Args[j], dropped = ast.TypeName{Name: "Any"}, true
+			}
+		}
+	}
+	return dropped
+}
+
 // newRecordTypes collects the program's record types and reports those that
 // can't be expanded.
 func newRecordTypes(s *checkerState, program *ast.Program, errors *[]TypeError) *recordTypes {
@@ -149,7 +193,7 @@ func (r *recordTypes) name(te ast.TypeExpr, name string, args []ast.TypeExpr, lo
 		r.broken[r.inDecl] = true
 		if !r.tooLarge {
 			r.tooLarge = true
-			r.report("E315", r.decls[r.inDecl].Loc, "record type '%s' is too large with the record types in it written out; give one of them a constructor, as in `type %s = %s({...})`", r.inDecl, name, name)
+			r.report("E315", r.decls[r.inDecl].Loc, "record type '%s' is too large with the record types in it written out; give it a constructor, as in `type %s = %s({...})`", r.inDecl, r.inDecl, r.inDecl)
 		}
 		return unknown
 	}
@@ -160,6 +204,13 @@ func (r *recordTypes) name(te ast.TypeExpr, name string, args []ast.TypeExpr, lo
 	r.open = append(r.open, name)
 	record := r.typ(d.Record, bound)
 	r.open = r.open[:len(r.open)-1]
+	if typeSize(record, maxTypeSize) > maxTypeSize {
+		if !r.tooLarge {
+			r.tooLarge = true
+			r.report("E315", loc, "record type '%s' is too large with its type arguments written out; give it a constructor, as in `type %s = %s({...})`", name, name, name)
+		}
+		return unknown
+	}
 	if rec, ok := record.(ast.TypeRecord); ok {
 		rec.Loc = loc
 		return rec
