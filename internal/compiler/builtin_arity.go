@@ -25,7 +25,7 @@ var builtinArity = parseArities(
 	shield show sleep snd spawn srv.stop str.chars str.chr str.int str.len str.lines str.lo
 	str.ord str.rat str.rev str.trim str.up str.words tail task-group trim try-recv`,
 
-	`col.count-by col.sort-by dict.del dict.filter dict.get dict.has dict.map-vals dict.merge
+	`with-timeout col.count-by col.sort-by dict.del dict.filter dict.get dict.has dict.map-vals dict.merge
 	fs.append fs.cp fs.mv eq$Dict json.del math.pow path.join rand.int str.fixed
 	add assert-eq cat cli.def cli.flag cli.get cli.pos
 	col.all col.any col.chunk col.count col.drop col.find col.group col.intersperse

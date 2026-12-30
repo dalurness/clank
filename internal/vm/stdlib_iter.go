@@ -136,15 +136,11 @@ func (vm *VM) builtinIterDrop() error {
 		return err
 	}
 	n := numVal(nVal)
-	dropped := false
 	vm.push(vm.newIter(func(vm *VM) *Value {
-		if !dropped {
-			for i := 0; i < n; i++ {
-				if vm.iterNext(srcIter, srcVal) == nil {
-					return nil
-				}
+		for ; n > 0; n-- {
+			if vm.iterNext(srcIter, srcVal) == nil {
+				return nil
 			}
-			dropped = true
 		}
 		return vm.iterNext(srcIter, srcVal)
 	}))
@@ -281,7 +277,7 @@ func (vm *VM) builtinIterChain() error {
 	vm.push(vm.newIter(func(vm *VM) *Value {
 		if !firstDone {
 			v := vm.iterNext(srcIter1, srcVal1)
-			if v != nil {
+			if v != nil || vm.iterErr != nil {
 				return v
 			}
 			firstDone = true
@@ -302,13 +298,17 @@ func (vm *VM) builtinIterZip() error {
 	if err != nil {
 		return err
 	}
+	var v1 *Value // kept if the second source is cut off by a cancellation
 	vm.push(vm.newIter(func(vm *VM) *Value {
-		v1 := vm.iterNext(srcIter1, srcVal1)
+		if v1 == nil {
+			v1 = vm.iterNext(srcIter1, srcVal1)
+		}
 		v2 := vm.iterNext(srcIter2, srcVal2)
 		if v1 == nil || v2 == nil {
 			return nil
 		}
 		t := ValTuple([]Value{*v1, *v2})
+		v1 = nil
 		return &t
 	}))
 	return nil
@@ -374,19 +374,20 @@ func (vm *VM) builtinIterChunk() error {
 	if n <= 0 {
 		return vm.trap("E002", "iter.chunk: chunk size must be > 0")
 	}
+	var chunk []Value // kept if the source is cut off by a cancellation
 	vm.push(vm.newIter(func(vm *VM) *Value {
-		var chunk []Value
-		for i := 0; i < n; i++ {
+		for len(chunk) < n {
 			v := vm.iterNext(srcIter, srcVal)
 			if v == nil {
 				break
 			}
 			chunk = append(chunk, *v)
 		}
-		if len(chunk) == 0 {
+		if len(chunk) == 0 || vm.iterErr != nil {
 			return nil
 		}
 		result := ValList(chunk)
+		chunk = nil
 		return &result
 	}))
 	return nil
@@ -478,6 +479,9 @@ func (vm *VM) builtinIterCycle() error {
 			if v != nil {
 				collected = append(collected, *v)
 				return v
+			}
+			if vm.iterErr != nil {
+				return nil
 			}
 			collecting = false
 			if len(collected) == 0 {

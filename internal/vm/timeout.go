@@ -1,0 +1,176 @@
+package vm
+
+import (
+	"context"
+	"math"
+	"sync/atomic"
+	"time"
+)
+
+// timeLimit is the limit of one with-timeout call. The tasks started inside
+// it share it. A VM whose limit has expired stops at its next instruction,
+// whatever it is doing, and no handler can catch that.
+//
+// A shield body has a limit of its own that never expires. When the body is
+// done, that limit is put inside the one the shield held off, so tasks the
+// body started are subject to it from then on.
+type timeLimit struct {
+	outer atomic.Pointer[timeLimit] // the limit this one is inside, if any
+	state atomic.Int32
+	// inUse: a task or stream started inside may outlive the call, so its
+	// context has to stay alive.
+	inUse atomic.Bool
+}
+
+// The states of a timeLimit. Only a running one changes.
+const (
+	limitRunning = iota
+	limitExpired
+	limitMet
+)
+
+// end moves a running limit to state and reports whether it was running.
+func (l *timeLimit) end(state int32) bool {
+	return l.state.CompareAndSwap(limitRunning, state)
+}
+
+// outOfTime reports whether this limit or one around it has expired.
+func (l *timeLimit) outOfTime() bool {
+	for ; l != nil; l = l.outer.Load() {
+		if l.state.Load() == limitExpired {
+			return true
+		}
+	}
+	return false
+}
+
+// use notes that something bound to the context of this limit may go on
+// after the call it was started in.
+func (l *timeLimit) use() {
+	for ; l != nil; l = l.outer.Load() {
+		l.inUse.Store(true)
+	}
+}
+
+// withTimeout runs fn for at most ms milliseconds: Some(result), or None.
+func (vm *VM) withTimeout(ms int, fn Value) (Value, error) {
+	if ms <= 0 {
+		return vm.none()
+	}
+	outerCtx, outer := vm.ctx, vm.limit
+	ctx, cancel := context.WithCancel(outerCtx)
+	limit := &timeLimit{}
+	limit.outer.Store(outer)
+	timer := time.AfterFunc(time.Duration(min(ms, math.MaxInt64/int(time.Millisecond)))*time.Millisecond, func() {
+		if limit.end(limitExpired) {
+			cancel()
+		}
+	})
+	undo := vm.markStacks()
+	vm.ctx, vm.limit = ctx, limit
+	result, err := vm.callBuiltinFn(fn, nil)
+	vm.ctx, vm.limit = outerCtx, outer
+	timer.Stop()
+	inTime := limit.end(limitMet)
+	if inTime && !limit.inUse.Load() {
+		cancel()
+	}
+
+	switch {
+	case err == errTransfer || vm.halted || vm.root().exit.Load() != nil:
+		return result, err
+	case err != nil && err == vm.shieldErr:
+		return result, err // failed on its own, not for lack of time
+	case outer.outOfTime():
+		return result, vm.trap("E011", "task cancelled")
+	case !inTime:
+		undo()
+		return vm.none()
+	case err != nil:
+		return result, err
+	}
+	return vm.some(result)
+}
+
+// markStacks returns a function that puts the stacks back to where they are
+// now, for a builtin whose callback was cut off.
+func (vm *VM) markStacks() func() {
+	data, calls, handlers, groups := len(vm.dataStack), len(vm.callStack), len(vm.handlerStack), len(vm.activeGroups)
+	word, ip := vm.currentWord, vm.ip
+	return func() {
+		vm.dataStack = vm.dataStack[:data]
+		vm.callStack = vm.callStack[:calls]
+		vm.handlerStack = vm.handlerStack[:handlers]
+		vm.activeGroups = vm.activeGroups[:groups]
+		vm.currentWord, vm.ip = word, ip
+	}
+}
+
+// callShielded runs fn so that neither cancelling this task nor a time limit
+// around it interrupts fn or the tasks it starts, until fn is done.
+func (vm *VM) callShielded(fn Value) (Value, error) {
+	outerCtx, outer := vm.ctx, vm.limit
+	ctx, cancel := context.WithCancel(context.WithoutCancel(outerCtx))
+	limit := &timeLimit{}
+	vm.ctx, vm.limit = ctx, limit
+	result, err := vm.callBuiltinFn(fn, nil)
+	vm.ctx, vm.limit = outerCtx, outer
+	limit.outer.Store(outer)
+	if limit.inUse.Load() {
+		outer.use()
+		context.AfterFunc(outerCtx, cancel)
+	} else {
+		cancel()
+	}
+	if err != nil && err != errTransfer {
+		vm.shieldErr = err
+	}
+	return result, err
+}
+
+// stoppedBy reports whether a task that ended with err was told to stop, so
+// that its failure is not news.
+func (vm *VM) stoppedBy(err error) bool {
+	return err != vm.shieldErr && (vm.ctx.Err() != nil || vm.limit.outOfTime())
+}
+
+// lockIterator waits until no other task is pulling from iter.
+func (vm *VM) lockIterator(iter *IteratorState) error {
+	if iter.mu.TryLock() {
+		return nil
+	}
+	locked := make(chan struct{})
+	ctx := vm.ctx
+	go func() {
+		iter.mu.Lock()
+		select {
+		case locked <- struct{}{}:
+		case <-ctx.Done():
+			iter.mu.Unlock()
+		}
+	}()
+	select {
+	case <-locked:
+		return nil
+	case <-ctx.Done():
+		return vm.trap("E011", "task cancelled")
+	}
+}
+
+// runCommand waits for run, which runs a command made with ctx. Cancelling
+// ctx kills the command, but programs it started may keep its output open:
+// those are not waited for.
+func runCommand(ctx context.Context, run func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- run() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+	}
+	return context.Canceled
+}

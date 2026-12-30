@@ -189,6 +189,13 @@ var utilBuiltins = map[string]NativeFunc{
 		return ValList(sorted), nil
 	},
 
+	"with-timeout": func(vm *VM, args []Value) (Value, error) {
+		ms, err := vm.intArg("with-timeout", args[0])
+		if err != nil {
+			return Value{}, err
+		}
+		return vm.withTimeout(ms, args[1])
+	},
 	"par-map": func(vm *VM, args []Value) (Value, error) {
 		items, err := vm.listArg("par-map", args[0])
 		if err != nil {
@@ -260,7 +267,7 @@ func (vm *VM) parMap(items []Value, limit int, fn Value) (Value, error) {
 		ctx, cancel := context.WithCancel(vm.ctx)
 		tasks[i] = &taskState{
 			id: root.nextTaskID, status: "running", parentID: vm.currentTaskID,
-			resultCh: make(chan taskResult, 1), ctx: ctx, cancel: cancel,
+			resultCh: make(chan taskResult, 1), ctx: ctx, cancel: cancel, limit: vm.limit,
 			currentWord: &compiler.BytecodeWord{Name: "par-map", WordID: -1, Code: []byte{compiler.OpNOP}},
 			topFrame:    &CallFrame{Locals: []Value{ValUnit()}},
 		}
@@ -268,7 +275,8 @@ func (vm *VM) parMap(items []Value, limit int, fn Value) (Value, error) {
 		root.tasks[tasks[i].id] = tasks[i]
 	}
 	root.mu.Unlock()
-	defer context.AfterFunc(vm.ctx, func() { stop(vm.ctx.Err()) })()
+	ctx := vm.ctx // it may be another one when the function runs
+	defer context.AfterFunc(ctx, func() { stop(ctx.Err()) })()
 
 	next := make(chan int)
 	var workers sync.WaitGroup
