@@ -277,6 +277,11 @@ func (l *linker) loadPackage(dep *pkg.ResolvedDep) (*loadedPackage, error) {
 		})
 	}
 	for _, f := range files {
+		// Filled by declareTypes; files that import f hold on to it.
+		f.types = map[symbol]string{}
+		l.typeNames[f.path] = f.types
+	}
+	for _, f := range files {
 		if err := l.resolveUses(f); err != nil {
 			return nil, err
 		}
@@ -470,15 +475,12 @@ func (l *linker) resolveUses(f *sourceFile) error {
 // renamed types are bound directly to their linked names and leave the use
 // declaration; what remains in it is handled by the checker and compiler.
 func (l *linker) bindImports(f *sourceFile) ([]ast.TopLevel, error) {
-	b := &binder{names: map[string]string{}, qualifiers: map[string]qualifier{}, scope: f.scope()}
+	b := &binder{names: map[string]string{}, scope: f.scope()}
 	for _, u := range f.uses {
 		for _, imp := range u.use.Imports {
 			if linked, isFunc := u.funcs[imp.Name]; isFunc && !u.use.Qualified {
 				b.names[localName(imp)] = linked
 			}
-		}
-		if u.use.Qualified {
-			b.qualifiers[qualifierName(u.use)] = qualifier{u.origin, u.pubs, u.funcs, u.types}
 		}
 	}
 	// The file's own definitions win over imported names.
@@ -577,6 +579,7 @@ func sameDeclaration(a, b ast.TopLevel) bool {
 	case ast.TopTypeDecl:
 		y, ok := b.(ast.TopTypeDecl)
 		return ok && x.Name == y.Name && x.Affine == y.Affine && len(x.TypeParams) == len(y.TypeParams) &&
+			sameSyntax(reflect.ValueOf(&x.Record).Elem(), reflect.ValueOf(&y.Record).Elem(), x.TypeParams, y.TypeParams) &&
 			sameSyntax(reflect.ValueOf(x.Variants), reflect.ValueOf(y.Variants), x.TypeParams, y.TypeParams)
 	case ast.TopEffectDecl:
 		y, ok := b.(ast.TopEffectDecl)
@@ -639,10 +642,9 @@ type qualifier struct {
 // binder rewrites references to imported functions. Local variables shadow
 // imports, so it tracks what is in scope.
 type binder struct {
-	names      map[string]string    // bare name → linked name
-	qualifiers map[string]qualifier // `name.` prefix → what it refers to
-	scope      *typeScope           // type-like names in this file
-	err        error                // first problem found
+	names map[string]string // bare name → linked name
+	scope *typeScope        // type-like names in this file
+	err   error             // first problem found
 
 	hidden      map[string]bool // functions that exist but can't be used here
 	hiddenLabel string
@@ -742,7 +744,7 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 		return e
 	case ast.ExprFieldAccess:
 		if v, ok := e.Object.(ast.ExprVar); ok && !s.has(v.Name) {
-			if q, ok := b.qualifiers[v.Name]; ok {
+			if q, ok := b.scope.modules[v.Name]; ok {
 				if linked, ok := q.funcs[e.Field]; ok {
 					return ast.ExprVar{Name: linked, Loc: e.Loc}
 				}

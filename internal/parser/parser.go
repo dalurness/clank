@@ -144,9 +144,7 @@ func (p *parser) parseProgram() *ast.Program {
 			topLevels = append(topLevels, p.parseUseDecl())
 		case p.at(token.Keyword, "pub"):
 			topLevels = append(topLevels, p.parsePubDecl()...)
-		case p.at(token.Keyword, "affine"):
-			topLevels = append(topLevels, p.parseAffineTypeDecl(false))
-		case p.at(token.Keyword, "type"):
+		case p.at(token.Keyword, "affine"), p.at(token.Keyword, "type"):
 			topLevels = append(topLevels, p.parseTypeDecl(false))
 		case p.at(token.Keyword, "effect"):
 			topLevels = append(topLevels, p.parseEffectDecl(false))
@@ -235,9 +233,7 @@ func (p *parser) parseUseDecl() ast.TopLevel {
 func (p *parser) parsePubDecl() []ast.TopLevel {
 	p.expect(token.Keyword, "pub")
 	switch {
-	case p.at(token.Keyword, "affine"):
-		return []ast.TopLevel{p.parseAffineTypeDecl(true)}
-	case p.at(token.Keyword, "type"):
+	case p.at(token.Keyword, "affine"), p.at(token.Keyword, "type"):
 		return []ast.TopLevel{p.parseTypeDecl(true)}
 	case p.at(token.Keyword, "effect"):
 		return []ast.TopLevel{p.parseEffectDecl(true)}
@@ -294,29 +290,48 @@ func (p *parser) parseTestDecl() ast.TopLevel {
 }
 
 
-// ── Affine type declaration ──
-
-func (p *parser) parseAffineTypeDecl(pub bool) ast.TopLevel {
-	loc := p.expect(token.Keyword, "affine").Loc
-	p.expect(token.Keyword, "type")
-	name := p.expect(token.Ident).Value
-	typeParams := p.parseOptionalTypeParams()
-	p.expect(token.Op, "=")
-	variants := p.parseVariants()
-	deriving := p.parseOptionalDeriving()
-	return ast.TopTypeDecl{Name: name, TypeParams: typeParams, Variants: variants, Affine: true, Deriving: deriving, Pub: pub, Loc: loc}
-}
-
 // ── Type declaration ──
 
 func (p *parser) parseTypeDecl(pub bool) ast.TopLevel {
-	loc := p.expect(token.Keyword, "type").Loc
-	name := p.expect(token.Ident).Value
-	typeParams := p.parseOptionalTypeParams()
+	loc := p.peek().Loc
+	affine := p.at(token.Keyword, "affine")
+	if affine {
+		p.advance()
+	}
+	p.expect(token.Keyword, "type")
+	d := ast.TopTypeDecl{Name: p.expect(token.Ident).Value, Affine: affine, Pub: pub, Loc: loc}
+	d.TypeParams = p.parseOptionalTypeParams()
 	p.expect(token.Op, "=")
-	variants := p.parseVariants()
-	deriving := p.parseOptionalDeriving()
-	return ast.TopTypeDecl{Name: name, TypeParams: typeParams, Variants: variants, Affine: false, Deriving: deriving, Pub: pub, Loc: loc}
+	if p.at(token.Delim, "{") {
+		d.Record = p.parseRecordDecl(d)
+		return d
+	}
+	if p.at(token.Delim, "[") || p.at(token.Delim, "(") {
+		p.fail(fmt.Sprintf("'type' names a record, `type %s = {...}`, or lists constructors, `type %s = Make%s(...)`; it can't name another type", d.Name, d.Name, d.Name))
+	}
+	d.Variants = p.parseVariants()
+	d.Deriving = p.parseOptionalDeriving()
+	return d
+}
+
+// parseRecordDecl parses the record that `type Name = {...}` names.
+func (p *parser) parseRecordDecl(d ast.TopTypeDecl) ast.TypeExpr {
+	wrapped := fmt.Sprintf("`type %s = %s({...})`", d.Name, d.Name)
+	if d.Affine {
+		p.fail("a record type can't be affine; give it a constructor: `affine " + strings.Trim(wrapped, "`") + "`")
+	}
+	start := p.pos
+	record := p.parseBaseTypeExpr().(ast.TypeRecord)
+	switch {
+	case record.RowVar != "":
+		p.pos = start
+		p.fail(fmt.Sprintf("a named record type lists all its fields; write the open record `{... | %s}` in the signature that needs it", record.RowVar))
+	case p.at(token.Delim, "|"):
+		p.fail("a record can't be one of several alternatives; give each a constructor, as in `type Shape = Circle({r: Int}) | Square({side: Int})`")
+	case p.at(token.Keyword, "deriving"):
+		p.fail("a record type takes no 'deriving': a record can be shown, compared and cloned whenever its fields can")
+	}
+	return record
 }
 
 func (p *parser) parseOptionalTypeParams() []string {
@@ -487,12 +502,24 @@ type effectAnn struct {
 }
 
 func (p *parser) parseEffectRef() ast.EffectRef {
-	name := p.expect(token.Ident).Value
-	var args []string
+	name := p.typeName()
+	var args []ast.TypeExpr
+	if name == "exn" && (p.at(token.Delim, "[") || p.at(token.Op, "<")) {
+		closing, tag := "]", token.Delim
+		if p.advance().Value == "<" {
+			closing, tag = ">", token.Op
+		}
+		raises := p.parseTypeExpr()
+		p.expect(tag, closing)
+		return ast.EffectRef{Name: name, Raises: raises}
+	}
+	if p.at(token.Delim, "[") {
+		p.fail(fmt.Sprintf("only exn takes a type in brackets, as in exn[Str]; write '%s'", name))
+	}
 	if p.at(token.Op, "<") {
 		p.advance()
 		for {
-			args = append(args, p.expect(token.Ident).Value)
+			args = append(args, p.parseTypeExpr())
 			if !p.at(token.Delim, ",") {
 				break
 			}
@@ -531,6 +558,17 @@ func (p *parser) parseEffectAnn() effectAnn {
 }
 
 // ── Type expression ──
+
+// typeName parses the name of a type, effect or interface, which may be
+// written through the module it comes from: `ledger.Account`.
+func (p *parser) typeName() string {
+	name := p.expect(token.Ident).Value
+	for p.at(token.Delim, ".") {
+		p.advance()
+		name += "." + p.expect(token.Ident).Value
+	}
+	return name
+}
 
 func (p *parser) parseTypeExpr() ast.TypeExpr {
 	base := p.parseBaseTypeExpr()
@@ -663,7 +701,7 @@ func (p *parser) parseBaseTypeExpr() ast.TypeExpr {
 
 	// Named type
 	if p.at(token.Ident) {
-		name := p.advance().Value
+		name := p.typeName()
 
 		// Pick/Omit builtins
 		if (name == "Pick" || name == "Omit") && p.at(token.Op, "<") {
@@ -746,7 +784,7 @@ func (p *parser) tryParseConstraints() []ast.Constraint {
 
 func (p *parser) parseConstraint() ast.Constraint {
 	loc := p.peek().Loc
-	iface := p.expect(token.Ident).Value
+	iface := p.typeName()
 	var typeArgs []ast.TypeExpr
 	if p.at(token.Op, "<") {
 		p.advance()
@@ -849,7 +887,7 @@ func (p *parser) parseImplTypeExpr() ast.TypeExpr {
 	}
 
 	if p.at(token.Ident) {
-		name := p.advance().Value
+		name := p.typeName()
 		if p.at(token.Op, "<") {
 			p.advance()
 			args := []ast.TypeExpr{p.parseTypeExpr()}
@@ -871,7 +909,7 @@ func (p *parser) parseImplTypeExpr() ast.TypeExpr {
 
 func (p *parser) parseImplBlock(pub bool) ast.TopLevel {
 	loc := p.expect(token.Keyword, "impl").Loc
-	iface := p.expect(token.Ident).Value
+	iface := p.typeName()
 	var typeArgs []ast.TypeExpr
 	if p.at(token.Op, "<") {
 		p.advance()

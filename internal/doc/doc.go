@@ -51,6 +51,8 @@ func ShowType(t checker.Type) string {
 				switch e := e.(type) {
 				case checker.ENamed:
 					names[i] = e.Name
+				case checker.EExn:
+					names[i] = "exn[" + ShowType(e.Raised) + "]"
 				case checker.EVar:
 					names[i] = fmt.Sprintf("e%d", e.ID)
 				}
@@ -121,7 +123,7 @@ func ShowTypeExpr(te ast.TypeExpr) string {
 		if len(te.Effects) > 0 {
 			names := make([]string, len(te.Effects))
 			for i, e := range te.Effects {
-				names[i] = e.Name
+				names[i] = showEffect(e)
 			}
 			effs = " <" + strings.Join(names, ", ") + ">"
 		}
@@ -148,6 +150,20 @@ func ShowTypeExpr(te ast.TypeExpr) string {
 	return "?"
 }
 
+func showEffect(e ast.EffectRef) string {
+	if e.Raises != nil {
+		return e.Name + "[" + ShowTypeExpr(e.Raises) + "]"
+	}
+	if len(e.Args) > 0 {
+		args := make([]string, len(e.Args))
+		for i, a := range e.Args {
+			args[i] = ShowTypeExpr(a)
+		}
+		return e.Name + "<" + strings.Join(args, ", ") + ">"
+	}
+	return e.Name
+}
+
 // SigToString converts a TypeSig to a human-readable string.
 func SigToString(sig ast.TypeSig) string {
 	params := make([]string, len(sig.Params))
@@ -158,7 +174,7 @@ func SigToString(sig ast.TypeSig) string {
 	if len(sig.Effects) > 0 {
 		names := make([]string, len(sig.Effects))
 		for i, e := range sig.Effects {
-			names[i] = e.Name
+			names[i] = showEffect(e)
 		}
 		effs = " <" + strings.Join(names, ", ") + ">"
 	}
@@ -636,7 +652,7 @@ func ExtractProgramEntries(program ast.Program, file string) []DocEntry {
 			}
 			effects := make([]string, len(tl.Sig.Effects))
 			for i, e := range tl.Sig.Effects {
-				effects[i] = e.Name
+				effects[i] = showEffect(e)
 			}
 			pub := tl.Pub
 			entries = append(entries, DocEntry{
@@ -667,6 +683,9 @@ func ExtractProgramEntries(program ast.Program, file string) []DocEntry {
 				} else {
 					variants[i] = v.Name
 				}
+			}
+			if tl.Record != nil {
+				variants = []string{ShowTypeExpr(tl.Record)}
 			}
 			sig += " = " + strings.Join(variants, " | ")
 			pub := tl.Pub

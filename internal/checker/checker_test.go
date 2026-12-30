@@ -30,7 +30,7 @@ func TestEffectAliasArityZeroParams(t *testing.T) {
 				Name: "run",
 				Sig: ast.TypeSig{
 					Params:     nil,
-					Effects:    []ast.EffectRef{{Name: "IO", Args: []string{"state"}}},
+					Effects:    []ast.EffectRef{{Name: "IO", Args: []ast.TypeExpr{ast.TypeName{Name: "state"}}}},
 					ReturnType: ast.TypeName{Name: "Int"},
 				},
 				Body: ast.ExprLiteral{Value: ast.LitInt{Value: 42}, Loc: loc},
@@ -88,7 +88,7 @@ func TestEffectAliasArityTooManyArgs(t *testing.T) {
 				Name: "run",
 				Sig: ast.TypeSig{
 					Params:     nil,
-					Effects:    []ast.EffectRef{{Name: "Stateful", Args: []string{"state", "io"}}},
+					Effects:    []ast.EffectRef{{Name: "Stateful", Args: []ast.TypeExpr{ast.TypeName{Name: "state"}, ast.TypeName{Name: "io"}}}},
 					ReturnType: ast.TypeName{Name: "Int"},
 				},
 				Body: ast.ExprLiteral{Value: ast.LitInt{Value: 42}, Loc: loc},
