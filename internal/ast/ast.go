@@ -87,6 +87,54 @@ type PatList struct {
 	Loc       token.Loc
 }
 
+// PatOr matches when one of its alternatives does: 1 | 2, Ok(x) | Err(x).
+// Alternatives are tried in order and bind the same names.
+type PatOr struct {
+	Alts []Pattern
+	Loc  token.Loc
+}
+
+// PatternVars returns the names a pattern binds, in source order. The
+// alternatives of a PatOr bind the same names, so only the first counts.
+func PatternVars(pat Pattern) []string {
+	var out []string
+	add := func(name string) {
+		if name != "" && name != "_" {
+			out = append(out, name)
+		}
+	}
+	switch p := pat.(type) {
+	case PatVar:
+		add(p.Name)
+	case PatVariant:
+		for _, a := range p.Args {
+			out = append(out, PatternVars(a)...)
+		}
+	case PatTuple:
+		for _, el := range p.Elements {
+			out = append(out, PatternVars(el)...)
+		}
+	case PatList:
+		for _, el := range p.Elements {
+			out = append(out, PatternVars(el)...)
+		}
+		add(p.Rest)
+	case PatRecord:
+		for _, f := range p.Fields {
+			if f.Pattern == nil {
+				add(f.Name)
+			} else {
+				out = append(out, PatternVars(f.Pattern)...)
+			}
+		}
+		add(p.Rest)
+	case PatOr:
+		out = PatternVars(p.Alts[0])
+	}
+	return out
+}
+
+func (p PatOr) patternNode()       {}
 func (p PatVar) patternNode()      {}
 func (p PatLiteral) patternNode()  {}
 func (p PatVariant) patternNode()  {}
@@ -95,6 +143,7 @@ func (p PatRecord) patternNode()   {}
 func (p PatWildcard) patternNode() {}
 func (p PatList) patternNode()     {}
 
+func (p PatOr) PatLoc() token.Loc       { return p.Loc }
 func (p PatVar) PatLoc() token.Loc      { return p.Loc }
 func (p PatLiteral) PatLoc() token.Loc  { return p.Loc }
 func (p PatVariant) PatLoc() token.Loc  { return p.Loc }
@@ -247,6 +296,7 @@ type Expr interface {
 // MatchArm is a single arm in a match expression.
 type MatchArm struct {
 	Pattern Pattern
+	Guard   Expr // nil if the arm has no `if`
 	Body    Expr
 }
 
@@ -257,7 +307,6 @@ type HandlerArm struct {
 	ResumeName string // empty if not captured
 	Body       Expr
 }
-
 
 // Param is a function parameter with optional type annotation.
 type Param struct {
@@ -316,7 +365,9 @@ type ExprIf struct {
 	Cond Expr
 	Then Expr
 	Else Expr
-	Loc  token.Loc
+	// NoElse marks an if written without else; Else is then ().
+	NoElse bool
+	Loc    token.Loc
 }
 
 type ExprMatch struct {
@@ -442,7 +493,7 @@ func (ExprApply) exprNode()        {}
 func (ExprPipeline) exprNode()     {}
 func (ExprInfix) exprNode()        {}
 func (ExprUnary) exprNode()        {}
-func (ExprBlock) exprNode()           {}
+func (ExprBlock) exprNode()        {}
 func (ExprHandle) exprNode()       {}
 func (ExprPerform) exprNode()      {}
 func (ExprList) exprNode()         {}
@@ -467,7 +518,7 @@ func (e ExprApply) ExprLoc() token.Loc        { return e.Loc }
 func (e ExprPipeline) ExprLoc() token.Loc     { return e.Loc }
 func (e ExprInfix) ExprLoc() token.Loc        { return e.Loc }
 func (e ExprUnary) ExprLoc() token.Loc        { return e.Loc }
-func (e ExprBlock) ExprLoc() token.Loc           { return e.Loc }
+func (e ExprBlock) ExprLoc() token.Loc        { return e.Loc }
 func (e ExprHandle) ExprLoc() token.Loc       { return e.Loc }
 func (e ExprPerform) ExprLoc() token.Loc      { return e.Loc }
 func (e ExprList) ExprLoc() token.Loc         { return e.Loc }

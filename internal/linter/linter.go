@@ -164,6 +164,7 @@ func collectRefs(expr ast.Expr, refs map[string]bool) {
 			collectRefs(e.Body, refs)
 		}
 	case ast.ExprLetPattern:
+		collectPatternRefs(e.Pattern, refs)
 		collectRefs(e.Value, refs)
 		if e.Body != nil {
 			collectRefs(e.Body, refs)
@@ -176,6 +177,9 @@ func collectRefs(expr ast.Expr, refs map[string]bool) {
 		collectRefs(e.Subject, refs)
 		for _, arm := range e.Arms {
 			collectPatternRefs(arm.Pattern, refs)
+			if arm.Guard != nil {
+				collectRefs(arm.Guard, refs)
+			}
 			collectRefs(arm.Body, refs)
 		}
 	case ast.ExprLambda:
@@ -201,6 +205,7 @@ func collectRefs(expr ast.Expr, refs map[string]bool) {
 			collectRefs(expr, refs)
 		}
 	case ast.ExprFor:
+		collectPatternRefs(e.Bind, refs)
 		collectRefs(e.Collection, refs)
 		if e.Guard != nil {
 			collectRefs(e.Guard, refs)
@@ -270,6 +275,16 @@ func collectPatternRefs(pat ast.Pattern, refs map[string]bool) {
 		for _, el := range p.Elements {
 			collectPatternRefs(el, refs)
 		}
+	case ast.PatRecord:
+		for _, f := range p.Fields {
+			if f.Pattern != nil {
+				collectPatternRefs(f.Pattern, refs)
+			}
+		}
+	case ast.PatOr:
+		for _, alt := range p.Alts {
+			collectPatternRefs(alt, refs)
+		}
 	}
 }
 
@@ -305,7 +320,10 @@ func checkUnusedVars(expr ast.Expr, diags *[]LintDiagnostic) {
 	case ast.ExprMatch:
 		checkUnusedVars(e.Subject, diags)
 		for _, arm := range e.Arms {
-			checkUnusedVarsInPattern(arm.Pattern, arm.Body, diags)
+			checkUnusedVarsInPattern(arm, diags)
+			if arm.Guard != nil {
+				checkUnusedVars(arm.Guard, diags)
+			}
 			checkUnusedVars(arm.Body, diags)
 		}
 	case ast.ExprLambda:
@@ -395,9 +413,12 @@ func checkUnusedVars(expr ast.Expr, diags *[]LintDiagnostic) {
 	}
 }
 
-func checkUnusedVarsInPattern(pat ast.Pattern, body ast.Expr, diags *[]LintDiagnostic) {
+func checkUnusedVarsInPattern(arm ast.MatchArm, diags *[]LintDiagnostic) {
 	refs := make(map[string]bool)
-	collectRefs(body, refs)
+	collectRefs(arm.Body, refs)
+	if arm.Guard != nil {
+		collectRefs(arm.Guard, refs)
+	}
 
 	var walkPat func(p ast.Pattern)
 	walkPat = func(p ast.Pattern) {
@@ -422,9 +443,11 @@ func checkUnusedVarsInPattern(pat ast.Pattern, body ast.Expr, diags *[]LintDiagn
 			for _, el := range pp.Elements {
 				walkPat(el)
 			}
+		case ast.PatOr:
+			walkPat(pp.Alts[0]) // the others bind the same names
 		}
 	}
-	walkPat(pat)
+	walkPat(arm.Pattern)
 }
 
 // ── W101: unused imports ──
@@ -619,6 +642,9 @@ func checkShadowedBindings(expr ast.Expr, scope map[string]bool, diags *[]LintDi
 		for _, arm := range e.Arms {
 			armScope := copySet(scope)
 			addPatternBindings(arm.Pattern, armScope)
+			if arm.Guard != nil {
+				checkShadowedBindings(arm.Guard, armScope, diags)
+			}
 			checkShadowedBindings(arm.Body, armScope, diags)
 		}
 	case ast.ExprLambda:
@@ -705,26 +731,8 @@ func checkShadowedBindings(expr ast.Expr, scope map[string]bool, diags *[]LintDi
 }
 
 func addPatternBindings(pat ast.Pattern, scope map[string]bool) {
-	switch p := pat.(type) {
-	case ast.PatVar:
-		if p.Name != "_" {
-			scope[p.Name] = true
-		}
-	case ast.PatVariant:
-		for _, a := range p.Args {
-			addPatternBindings(a, scope)
-		}
-	case ast.PatTuple:
-		for _, el := range p.Elements {
-			addPatternBindings(el, scope)
-		}
-	case ast.PatList:
-		for _, el := range p.Elements {
-			addPatternBindings(el, scope)
-		}
-		if p.HasRest && p.Rest != "" && p.Rest != "_" {
-			scope[p.Rest] = true
-		}
+	for _, name := range ast.PatternVars(pat) {
+		scope[name] = true
 	}
 }
 
@@ -770,9 +778,10 @@ func checkUnreachableArms(expr ast.Expr, diags *[]LintDiagnostic) {
 					Location: arm.Pattern.PatLoc(),
 				})
 			}
-			switch arm.Pattern.(type) {
-			case ast.PatWildcard, ast.PatVar:
-				catchAllSeen = true
+			if arm.Guard == nil {
+				catchAllSeen = catchAllSeen || isCatchAll(arm.Pattern)
+			} else {
+				checkUnreachableArms(arm.Guard, diags)
 			}
 			checkUnreachableArms(arm.Body, diags)
 		}
@@ -850,6 +859,20 @@ func checkUnreachableArms(expr ast.Expr, diags *[]LintDiagnostic) {
 	}
 }
 
+func isCatchAll(pat ast.Pattern) bool {
+	switch p := pat.(type) {
+	case ast.PatWildcard, ast.PatVar:
+		return true
+	case ast.PatOr:
+		for _, alt := range p.Alts {
+			if isCatchAll(alt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ── W105: empty effect handlers ──
 
 func checkEmptyHandlers(expr ast.Expr, diags *[]LintDiagnostic) {
@@ -889,6 +912,9 @@ func checkEmptyHandlers(expr ast.Expr, diags *[]LintDiagnostic) {
 	case ast.ExprMatch:
 		checkEmptyHandlers(e.Subject, diags)
 		for _, arm := range e.Arms {
+			if arm.Guard != nil {
+				checkEmptyHandlers(arm.Guard, diags)
+			}
 			checkEmptyHandlers(arm.Body, diags)
 		}
 	case ast.ExprLambda:

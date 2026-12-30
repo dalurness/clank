@@ -438,6 +438,8 @@ func endsInLoop(e ast.Expr) bool {
 	switch e := e.(type) {
 	case ast.ExprLet:
 		return e.Body != nil && endsInLoop(e.Body)
+	case ast.ExprMatch: // what `let Entry(xs) = e` becomes
+		return len(e.Arms) == 1 && endsInLoop(e.Arms[0].Body)
 	case ast.ExprApply:
 		v, ok := e.Fn.(ast.ExprVar)
 		return ok && v.Name == "__for_each"

@@ -1230,7 +1230,12 @@ func (c *Compiler) findFreeVars(expr ast.Expr, bound map[string]bool, scope *loc
 			collect(x.Subject, localBound)
 			for _, arm := range x.Arms {
 				armBound := copySet(localBound)
-				collectPatternVarNames(arm.Pattern, armBound)
+				for _, name := range ast.PatternVars(arm.Pattern) {
+					armBound[name] = true
+				}
+				if arm.Guard != nil {
+					collect(arm.Guard, armBound)
+				}
 				collect(arm.Body, armBound)
 			}
 		case ast.ExprList:
@@ -1278,39 +1283,6 @@ func (c *Compiler) findFreeVars(expr ast.Expr, bound map[string]bool, scope *loc
 		}
 	}
 	collect(expr, bound)
-}
-
-func collectPatternVarNames(pat ast.Pattern, bound map[string]bool) {
-	switch p := pat.(type) {
-	case ast.PatVar:
-		bound[p.Name] = true
-	case ast.PatVariant:
-		for _, a := range p.Args {
-			collectPatternVarNames(a, bound)
-		}
-	case ast.PatTuple:
-		for _, el := range p.Elements {
-			collectPatternVarNames(el, bound)
-		}
-	case ast.PatRecord:
-		for _, pf := range p.Fields {
-			if pf.Pattern != nil {
-				collectPatternVarNames(pf.Pattern, bound)
-			} else {
-				bound[pf.Name] = true
-			}
-		}
-		if p.Rest != "" && p.Rest != "_" {
-			bound[p.Rest] = true
-		}
-	case ast.PatList:
-		for _, el := range p.Elements {
-			collectPatternVarNames(el, bound)
-		}
-		if p.HasRest && p.Rest != "" && p.Rest != "_" {
-			bound[p.Rest] = true
-		}
-	}
 }
 
 func (c *Compiler) flushLambdaBodies() {
@@ -1368,6 +1340,10 @@ func (c *Compiler) compileMatch(expr ast.ExprMatch, e *codeEmitter, scope *local
 		}
 		armScope := scope.child()
 		failPatches = c.compilePatternTest(arm.Pattern, subjectSlot, e, armScope)
+		if arm.Guard != nil {
+			c.compileExpr(arm.Guard, e, armScope, false)
+			failPatches = append(failPatches, e.emitJumpPlaceholder(OpJMP_UNLESS))
+		}
 		c.compileExpr(arm.Body, e, armScope, tail)
 		if len(failPatches) == 0 {
 			break // matches everything, so later arms are unreachable
@@ -1483,8 +1459,49 @@ func (c *Compiler) compilePatternTest(pat ast.Pattern, subjectSlot int, e *codeE
 		}
 		patches = append(patches, e.emitJumpPlaceholder(OpJMP_UNLESS))
 		patches = append(patches, c.compileListParts(p, subjectSlot, e, scope)...)
+
+	case ast.PatOr:
+		// Each alternative binds in a scope of its own; the one that matches
+		// copies its variables to slots they all share.
+		names := ast.PatternVars(p)
+		shared := make([]int, len(names))
+		for i, name := range names {
+			shared[i] = scope.allocate(name)
+		}
+		var matched []int
+		for _, alt := range p.Alts {
+			for _, patch := range patches {
+				e.patchJump(patch)
+			}
+			altScope := scope.child()
+			patches = c.compilePatternTest(alt, subjectSlot, e, altScope)
+			for i, name := range names {
+				slot, _ := altScope.get(name)
+				e.emitLocalGet(slot)
+				e.emitLocalSet(shared[i])
+			}
+			if len(patches) == 0 {
+				break // matches everything, so later alternatives are unreachable
+			}
+			matched = append(matched, e.emitJumpPlaceholder(OpJMP))
+		}
+		if len(patches) > 0 {
+			patches = []int{c.mergeJumps(patches, e)}
+		}
+		for _, patch := range matched {
+			e.patchJump(patch)
+		}
 	}
 	return patches
+}
+
+// mergeJumps lands the given jumps here and returns one jump that continues
+// for all of them.
+func (c *Compiler) mergeJumps(patches []int, e *codeEmitter) int {
+	for _, patch := range patches {
+		e.patchJump(patch)
+	}
+	return e.emitJumpPlaceholder(OpJMP)
 }
 
 // testProjected loads a projected sub-value (variant field, tuple element,

@@ -541,7 +541,9 @@ func (s *checkerState) checkReturnBranches(body ast.Expr, retPred string, errors
 		if ok {
 			s.pathConditions = append(s.pathConditions, neg)
 		}
-		s.checkReturnBranches(b.Else, retPred, errors)
+		if !b.NoElse {
+			s.checkReturnBranches(b.Else, retPred, errors)
+		}
 		s.restoreRefinementState(preRef)
 		return
 	case ast.ExprMatch:
@@ -553,6 +555,9 @@ func (s *checkerState) checkReturnBranches(body ast.Expr, retPred string, errors
 				if patPred, ok := patternToPredicate(arm.Pattern, subjectStr); ok {
 					s.pathConditions = append(s.pathConditions, patPred)
 				}
+			}
+			if pos, _, ok := extractConditionPredicate(arm.Guard); ok {
+				s.pathConditions = append(s.pathConditions, pos)
 			}
 			s.checkReturnBranches(arm.Body, retPred, errors)
 		}
@@ -2861,6 +2866,13 @@ func (s *checkerState) inferExprType(
 		return s.freshenRowVars(t, nil)
 
 	case ast.ExprLet:
+		if typeName := s.typeOfConstructor(e.Name); typeName != "" {
+			*errors = append(*errors, TypeError{
+				Code:     "E317",
+				Message:  fmt.Sprintf("'%s' is a constructor of %s, so let cannot use it as a variable name; to test a value for it, use match", e.Name, typeName),
+				Location: e.Loc,
+			})
+		}
 		valType := s.inferExpr(e.Value, env, errors, registry, aff)
 		if containsBorrowInData(valType) {
 			*errors = append(*errors, TypeError{
@@ -2938,6 +2950,15 @@ func (s *checkerState) inferExprType(
 
 		aff.checkBranchConsistency(preBranch, []map[string]bool{thenConsumed, elseConsumed}, e.Loc, errors)
 
+		if e.NoElse && !typeEqual(thenType, TUnit) && !endsInLoop(e.Then) {
+			got := s.showType(thenType)
+			*errors = append(*errors, TypeError{
+				Code:     "E302",
+				Message:  fmt.Sprintf("an if without else gives (), but its 'then' branch gives %s; add an else branch, or put 'discard' in front of the value to ignore it", got),
+				Location: e.Loc,
+			})
+			return thenType
+		}
 		if s.dynamicBranches[e.Loc] {
 			return TAny
 		}
@@ -3301,6 +3322,9 @@ func (s *checkerState) inferExprType(
 				if patPred, ok := patternToPredicate(arm.Pattern, subjectPredStr); ok {
 					s.pathConditions = append(s.pathConditions, patPred)
 				}
+			}
+			if arm.Guard != nil {
+				s.checkGuard(arm.Guard, armEnv, errors, registry, aff)
 			}
 			armType := s.inferExpr(arm.Body, armEnv, errors, registry, aff)
 			// Check pattern-bound affine vars consumed
@@ -3829,7 +3853,105 @@ func (s *checkerState) inferExprType(
 	return TAny
 }
 
+func isTypeVar(t Type) bool {
+	_, ok := t.(TVar)
+	return ok
+}
+
+// typeOfConstructor returns the variant type that declares a constructor, or
+// "" if the name is none.
+func (s *checkerState) typeOfConstructor(name string) string {
+	if name == "" || name[0] < 'A' || name[0] > 'Z' {
+		return ""
+	}
+	owner := ""
+	for typeName, variants := range s.variants {
+		for _, v := range variants {
+			if v == name && (owner == "" || typeName < owner) {
+				owner = typeName
+			}
+		}
+	}
+	return owner
+}
+
+// checkGuard checks the condition of a match arm and assumes it for the
+// arm's body.
+func (s *checkerState) checkGuard(guard ast.Expr, env *typeEnv, errors *[]TypeError, registry map[string][]string, aff *affineCtx) {
+	before := aff.snapshot()
+	t := s.applyTypeSubst(s.inferExpr(guard, env, errors, registry, aff))
+	if !typeEqual(t, TBool) {
+		*errors = append(*errors, TypeError{
+			Code:     "E301",
+			Message:  fmt.Sprintf("the condition of a match arm must be Bool, got %s", s.showType(t)),
+			Location: guard.ExprLoc(),
+		})
+	}
+	moved := aff.consumedSince(before)
+	names := make([]string, 0, len(moved))
+	for name := range moved {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		*errors = append(*errors, TypeError{
+			Code:     "E604",
+			Message:  fmt.Sprintf("the condition of a match arm cannot use up affine variable '%s', since the other arms run when it is false; borrow it with &%s", name, name),
+			Location: aff.consumed[name],
+		})
+	}
+	aff.restore(before)
+	if pos, _, ok := extractConditionPredicate(guard); ok {
+		s.pathConditions = append(s.pathConditions, pos)
+	}
+}
+
 // ── Pattern binding ──
+
+// bindAlternatives binds the variables of `p | q`. Every alternative must
+// bind the same names at the same types, whichever of them matches.
+func (s *checkerState) bindAlternatives(p ast.PatOr, env *typeEnv, aff *affineCtx, subjectType Type) {
+	s.bindPatternVars(p.Alts[0], env, aff, subjectType)
+	first := make(map[string]bool)
+	for _, name := range ast.PatternVars(p.Alts[0]) {
+		first[name] = true
+	}
+	fail := func(alt ast.Pattern, message string) {
+		s.lateErrors = append(s.lateErrors, TypeError{Code: "E316", Message: message, Location: alt.PatLoc()})
+	}
+	for _, alt := range p.Alts[1:] {
+		altEnv := env.extend()
+		s.bindPatternVars(alt, altEnv, aff, subjectType)
+		bound := make(map[string]bool)
+		for _, name := range ast.PatternVars(alt) {
+			bound[name] = true
+			if !first[name] {
+				fail(alt, fmt.Sprintf("alternatives must bind the same names, but only some of them bind '%s'", name))
+				continue
+			}
+			want, _ := env.get(name)
+			got, _ := altEnv.get(name)
+			want, got = s.applyTypeSubst(want), s.applyTypeSubst(got)
+			if !typeEqual(want, got) {
+				a, b := s.showT2(want, got)
+				fail(alt, fmt.Sprintf("alternatives bind '%s' to different types: %s vs %s", name, a, b))
+			} else if isAnyType(got) {
+				env.set(name, got)
+			} else if !isTypeVar(want) && !isTypeVar(got) {
+				// Whichever alternative matches, a function in the variable
+				// may have the effects of either.
+				env.set(name, s.mergeFnEffects(want, got))
+			} else {
+				s.unifyTypes(want, got)
+			}
+		}
+		for _, name := range ast.PatternVars(p.Alts[0]) {
+			if !bound[name] {
+				fail(alt, fmt.Sprintf("alternatives must bind the same names, but only some of them bind '%s'", name))
+			}
+		}
+	}
+}
 
 // checkConstructor reports a pattern whose constructor belongs to another
 // type than the subject. Such an arm could never match.
@@ -3861,6 +3983,8 @@ func (s *checkerState) checkConstructor(p ast.PatVariant, own, subject Type) {
 
 func (s *checkerState) bindPatternVars(pat ast.Pattern, env *typeEnv, aff *affineCtx, subjectType Type) {
 	switch p := pat.(type) {
+	case ast.PatOr:
+		s.bindAlternatives(p, env, aff, subjectType)
 	case ast.PatVar:
 		t := subjectType
 		if t == nil {

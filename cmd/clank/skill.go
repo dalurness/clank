@@ -99,6 +99,11 @@ Gotchas:
 - ` + "`range(a, b)`" + ` and ` + "`iter.range(a, b)`" + ` include ` + "`b`" + `
 - List patterns: ` + "`match xs { [] => ... [x, ..rest] => ... }`" + `; also
   ` + "`[a, b]`" + ` (exact), ` + "`[.., last]`" + `, ` + "`[first, ..mid, last]`" + `; one ` + "`..`" + ` max
+- Match arms take conditions and alternatives: ` + "`x if x > 9 => ...`" + `,
+  ` + "`Ok(n) | Err(n) => ...`" + `. An arm with a condition doesn't make a match exhaustive
+- ` + "`let Entry(id, _) = e`" + ` works when the type has one constructor; else use ` + "`match`" + `
+- ` + "`if c then f()`" + ` needs no ` + "`else`" + ` when ` + "`f()`" + ` gives ` + "`()`" + `. ` + "`then`" + `, ` + "`else`" + ` and
+  ` + "`do`" + ` take one expression: put several in ` + "`{ ... }`" + `
 - Type parameters and effect variables are uppercase:
   ` + "`keep : (xs: [A], f: (A) -> <E> Bool) -> <E> [A]`" + `
 - Effect operations take exactly one parameter (use a tuple for more)

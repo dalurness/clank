@@ -47,9 +47,14 @@ func checkMatchExhaustiveness(
 	if g, ok := subjectType.(TGeneric); ok {
 		mc.subject = g.Name
 	}
-	rows := make([][]ast.Pattern, len(expr.Arms))
-	for i, arm := range expr.Arms {
-		rows[i] = []ast.Pattern{arm.Pattern}
+	var rows [][]ast.Pattern
+	guarded := false
+	for _, arm := range expr.Arms {
+		if arm.Guard != nil {
+			guarded = true // the guard may be false, so the arm covers nothing
+			continue
+		}
+		rows = append(rows, []ast.Pattern{arm.Pattern})
 	}
 	if v, ok := expr.Subject.(ast.ExprVar); ok && v.Name == "__for_elem" {
 		// `for [name, age] in csv.rows(text)`: only the data can say how long
@@ -68,7 +73,9 @@ func checkMatchExhaustiveness(
 		examples[0] = "a wildcard '_' arm for every other value"
 	}
 	hint := "add an arm for it, or a wildcard '_'"
-	if len(expr.Arms) == 1 {
+	if guarded {
+		hint = "an arm with 'if' covers nothing, since its condition may be false; add an arm without one, or a wildcard '_'"
+	} else if len(expr.Arms) == 1 {
 		hint = "a single pattern must fit every value; use match with more arms or a wildcard '_'"
 	} else if strings.HasPrefix(examples[0], "a wildcard") {
 		hint = "literal patterns never cover a whole type"
@@ -94,6 +101,7 @@ func (mc *matchChecker) missingRows(rows [][]ast.Pattern, n int, all bool) [][]s
 		return nil
 	}
 
+	rows = mc.splitAlternatives(rows)
 	kind := columnKind(rows)
 	subject := mc.subject
 	mc.subject = "" // applies to the outermost column only
@@ -283,6 +291,30 @@ func (mc *matchChecker) missingRows(rows [][]ast.Pattern, n int, all bool) [][]s
 	return missing
 }
 
+// splitAlternatives gives each alternative at the head of a row a row of its
+// own.
+func (mc *matchChecker) splitAlternatives(rows [][]ast.Pattern) [][]ast.Pattern {
+	var out [][]ast.Pattern
+	var add func(head ast.Pattern, rest []ast.Pattern)
+	add = func(head ast.Pattern, rest []ast.Pattern) {
+		if or, ok := head.(ast.PatOr); ok {
+			mc.steps += len(or.Alts)
+			for _, alt := range or.Alts {
+				add(alt, rest)
+			}
+			return
+		}
+		out = append(out, append([]ast.Pattern{head}, rest...))
+	}
+	for _, row := range rows {
+		if mc.steps > maxMatchSteps {
+			return nil
+		}
+		add(row[0], row[1:])
+	}
+	return out
+}
+
 // variantsFor picks the variant type the constructors in the first column
 // belong to: the subject's own type if it declares them, else any type that
 // does, preferring one whose variants are all named. known is false when no
@@ -395,6 +427,13 @@ func withoutListPatterns(pat ast.Pattern) ast.Pattern {
 	switch p := pat.(type) {
 	case ast.PatList:
 		return ast.PatWildcard{Loc: p.Loc}
+	case ast.PatOr:
+		alts := make([]ast.Pattern, len(p.Alts))
+		for i, alt := range p.Alts {
+			alts[i] = withoutListPatterns(alt)
+		}
+		p.Alts = alts
+		return p
 	case ast.PatTuple:
 		elems := make([]ast.Pattern, len(p.Elements))
 		for i, el := range p.Elements {
