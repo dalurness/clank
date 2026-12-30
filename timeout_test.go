@@ -68,6 +68,58 @@ func TestWithTimeout(t *testing.T) {
     recv(rx)
   })
   print(show(v))`, "10"},
+		{"waiting for a task started outside", `
+  let t = spawn(fn() => { sleep(400) 7 })
+  let r = with-timeout(50, fn() => await(t))
+  print(show((r, await(t))))`, "(None, 7)"},
+		{"a slow library call", `print(show(with-timeout(50, fn() => iter.count(iter.range(1, 2000000000)))))`, "None"},
+		{"an iterator goes on after a pull ran out of time", `
+  let (tx, rx) = channel(3)
+  let it = iter-recv(rx)
+  let r = with-timeout(50, fn() => iter.first(it))
+  send(tx, 1)
+  print(show((r, iter.first(it))))`, "(None, Some(1))"},
+		{"an iterator another task is pulling", `
+  let (tx, rx) = channel(3)
+  let it = iter-recv(rx)
+  let t = spawn(fn() => iter.first(it))
+  sleep(30)
+  let r = with-timeout(50, fn() => iter.first(it))
+  send(tx, 1)
+  print(show((r, await(t))))`, "(None, Some(1))"},
+		{"a busy ref in a shield", `
+  let r = ref-new(1)
+  let t = spawn(fn() => ref-modify(r, fn(n) => { sleep(300) n + 1 }))
+  sleep(30)
+  print(show(await(spawn(fn() => shield(fn() => with-timeout(50, fn() => ref-write(r, 9)))))))
+  await(t)
+  print(show(ref-read(r)))`, "None\n2"},
+		{"tasks from a shield stop once it is done", `
+  let hits = ref-new(0)
+  let r = with-timeout(60, fn() => {
+    shield(fn() => spawn(fn() => { sleep(200) ref-write(hits, 1) }))
+    sleep(20000)
+  })
+  sleep(300)
+  print(show((r, ref-read(hits))))`, "(None, 0)"},
+		{"a shield covers the tasks it waits for", `
+  let done = ref-new(0)
+  let r = with-timeout(50, fn() => shield(fn() => { par-map([1, 2], 2, fn(n) => { sleep(150) ref-modify(done, fn(d) => d + n) }) await(spawn(fn() => sleep(20))) }))
+  print(show((r, ref-read(done))))`, "(None, 3)"},
+		{"a failure in a shield still fails the group", `
+  print(handle show(task-group(fn() => {
+    spawn(fn() => shield(fn() => { sleep(60) raise("disk full") () }))
+    sleep(20)
+    5
+  })) { return x -> x, raise e resume _ -> e })`, "disk full"},
+		{"a failure before the limit still fails the group", `
+  print(handle show(task-group(fn() => with-timeout(60, fn() => { spawn(fn() => raise("disk full")) sleep(20000) }))) { return x -> x, raise e resume _ -> e })`, "disk full"},
+		{"requests a server is handling go on", `
+  let s = srv.new() |> srv.get("/", fn(_) => { sleep(200) srv.res(200, "hi") }) |> srv.start(18944)
+  let page = spawn(fn() => http.get("http://127.0.0.1:18944/"))
+  let r = with-timeout(80, fn() => sleep(20000))
+  print(show((r, await(page).body)))
+  srv.stop(s)`, "(None, hi)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			start := time.Now()

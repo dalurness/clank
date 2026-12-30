@@ -98,9 +98,6 @@ func (vm *VM) takeTurn(r *RefCell) error {
 	refTurns.Unlock()
 
 	cancelled := vm.ctx.Done()
-	if vm.shielded() {
-		cancelled = nil
-	}
 	var giveUp <-chan time.Time
 	for {
 		select {
@@ -133,14 +130,6 @@ func (vm *VM) setTurn(r *RefCell) {
 	r.changer = vm
 	vm.waitsFor = nil
 	refTurns.Unlock()
-}
-
-func (vm *VM) shielded() bool {
-	root := vm.root()
-	root.mu.Lock()
-	defer root.mu.Unlock()
-	t, ok := root.tasks[vm.currentTaskID]
-	return ok && t.shieldDepth > 0
 }
 
 // popRef pops the ref an operation works on.

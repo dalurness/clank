@@ -275,7 +275,8 @@ func (vm *VM) parMap(items []Value, limit int, fn Value) (Value, error) {
 		root.tasks[tasks[i].id] = tasks[i]
 	}
 	root.mu.Unlock()
-	defer context.AfterFunc(vm.ctx, func() { stop(vm.ctx.Err()) })()
+	ctx := vm.ctx // it may be another one when the function runs
+	defer context.AfterFunc(ctx, func() { stop(ctx.Err()) })()
 
 	next := make(chan int)
 	var workers sync.WaitGroup

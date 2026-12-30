@@ -46,13 +46,42 @@ func (vm *VM) builtinFsStreamLines() error {
 	return nil
 }
 
+// lineReader returns a function that reads the next line, or nil at the end.
+// Reading can block for good, so a task that is cancelled stops waiting for
+// it and leaves the line to whoever reads next.
+func lineReader(scanner *bufio.Scanner) func(vm *VM) *Value {
+	var pending chan *Value
+	return func(vm *VM) *Value {
+		if pending == nil {
+			ch := make(chan *Value, 1)
+			pending = ch
+			go func() {
+				if !scanner.Scan() {
+					ch <- nil
+					return
+				}
+				v := ValStr(scanner.Text())
+				ch <- &v
+			}()
+		}
+		select {
+		case v := <-pending:
+			pending = nil
+			return v
+		case <-vm.ctx.Done():
+			vm.iterErr = vm.trap("E011", "task cancelled")
+			return nil
+		}
+	}
+}
+
 // http.stream-lines(url) -> Iterator[Str]
 func (vm *VM) builtinHttpStreamLines() error {
 	url, err := vm.popStr()
 	if err != nil {
 		return err
 	}
-	vm.outlives()
+	vm.limit.use()
 	req, reqErr := http.NewRequestWithContext(vm.ctx, "GET", url, nil)
 	if reqErr != nil {
 		return vm.raiseOrTrap("E904", fmt.Sprintf("http.stream-lines: %v", reqErr))
@@ -72,18 +101,15 @@ func (vm *VM) builtinHttpStreamLines() error {
 		}
 		return vm.raiseOrTrap("E904", fmt.Sprintf("http.stream-lines: %v", doErr))
 	}
-	scanner := bufio.NewScanner(resp.Body)
+	next := lineReader(bufio.NewScanner(resp.Body))
 	done := false
 	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
-		if scanner.Scan() {
-			v := ValStr(scanner.Text())
-			return &v
-		}
-		done = true
-		return nil
+		v := next(vm)
+		done = v == nil && vm.iterErr == nil
+		return v
 	}, func() {
 		done = true
 		resp.Body.Close()
@@ -104,7 +130,7 @@ func (vm *VM) builtinProcStream() error {
 	} else {
 		cmd = exec.CommandContext(vm.ctx, "sh", "-c", cmdStr)
 	}
-	vm.outlives()
+	vm.limit.use()
 	stdout, pipeErr := cmd.StdoutPipe()
 	if pipeErr != nil {
 		return vm.raiseOrTrap("E903", fmt.Sprintf("proc.stream: %v", pipeErr))
@@ -112,20 +138,15 @@ func (vm *VM) builtinProcStream() error {
 	if startErr := cmd.Start(); startErr != nil {
 		return vm.raiseOrTrap("E903", fmt.Sprintf("proc.stream: %v", startErr))
 	}
-	// Programs that cmd started may keep the pipe open after it was killed.
-	stopWatching := context.AfterFunc(vm.ctx, func() { stdout.Close() })
-	scanner := bufio.NewScanner(stdout)
+	next := lineReader(bufio.NewScanner(stdout))
 	done := false
 	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
-		if scanner.Scan() {
-			v := ValStr(scanner.Text())
-			return &v
-		}
-		done = true
-		return nil
+		v := next(vm)
+		done = v == nil && vm.iterErr == nil
+		return v
 	}, func() {
 		if !done {
 			// short-circuited mid-stream: stop the process, don't wait for it
@@ -134,7 +155,6 @@ func (vm *VM) builtinProcStream() error {
 				cmd.Process.Kill()
 			}
 		}
-		stopWatching()
 		cmd.Wait()
 	}))
 	return nil
@@ -143,26 +163,19 @@ func (vm *VM) builtinProcStream() error {
 // io.stdin-lines() -> Iterator[Str]
 // Reads lines from stdin as a lazy iterator.
 func (vm *VM) builtinStdinLines() error {
-	scanner := bufio.NewScanner(os.Stdin)
-	root := vm.root()
-	// Allow test override
-	var reader io.Reader
-	if root.testStdin != nil {
-		reader = root.testStdin
-		scanner = bufio.NewScanner(reader)
+	var reader io.Reader = os.Stdin
+	if testStdin := vm.root().testStdin; testStdin != nil {
+		reader = testStdin
 	}
+	next := lineReader(bufio.NewScanner(reader))
 	done := false
 	vm.push(vm.newIter(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
-		if scanner.Scan() {
-			v := ValStr(scanner.Text())
-			return &v
-		}
-		done = true
-		return nil
+		v := next(vm)
+		done = v == nil && vm.iterErr == nil
+		return v
 	}))
 	return nil
 }
-

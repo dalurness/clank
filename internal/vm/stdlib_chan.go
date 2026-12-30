@@ -81,12 +81,8 @@ func (vm *VM) receiverToIter(rx Value) Value {
 			return nil
 		}
 		v, err := vm.chanRecvOptPtr(ch)
-		if v == nil || err != nil {
-			// On cancellation, end the iteration; the cancellation trap
-			// surfaces at the next explicit check.
-			done = true
-			return nil
-		}
+		vm.iterErr = err // cancelled: others can go on receiving
+		done = v == nil && err == nil
 		return v
 	})
 }
