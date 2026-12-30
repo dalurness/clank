@@ -387,7 +387,7 @@ keys, give `json.as` a dict with one example entry:
 | `rx` | `rx.ok`, `rx.find`, `rx.replace`, `rx.split`, `rx.groups`, `rx.groups-all` | Regex (`rx.groups(s, pat)` returns `[whole, g1, g2, ...]` of the first match, `[]` if none — pairs well with list patterns) |
 | `math` | `math.abs`, `math.min`, `math.max`, `math.floor`, `math.ceil`, `math.round`, `math.sqrt`, `math.pow` | Math |
 | `rand`, `hash` | `rand.int(lo, hi)` (both included), `hash.sha256` (hex) | Random numbers, hashing |
-| `col` | `col.rev`, `col.sort`, `col.sortby`, `col.sort-by`, `col.uniq`, `col.zip`, `col.unzip`, `col.flat`, `col.flatmap`, `col.take`, `col.drop`, `col.nth`, `col.find`, `col.any`, `col.all`, `col.count`, `col.enum`, `col.chunk`, `col.win`, `col.intersperse`, `col.rep`, `col.sum`, `col.prod`, `col.min`, `col.max`, `col.group`, `col.count-by`, `col.scan` | Collection operations. `col.sort-by(xs, fn(x) => x.age)` sorts by a key, `col.sortby` with a comparator |
+| `col` | `col.sort`, `col.sortby`, `col.sort-by`, `col.uniq`, `col.unzip`, `col.flat`, `col.take`, `col.drop`, `col.nth`, `col.find`, `col.any`, `col.all`, `col.count`, `col.enum`, `col.chunk`, `col.win`, `col.intersperse`, `col.rep`, `col.sum`, `col.prod`, `col.min`, `col.max`, `col.group`, `col.count-by`, `col.scan` | Collection operations, next to the list functions above (`rev`, `zip`, `flat-map`). `col.sort-by(xs, fn(x) => x.age)` sorts by a key, `col.sortby` with a comparator |
 | `iter` | `iter.of`, `iter.range`, `iter.collect`, `iter.map`, `iter.filter`, `iter.take`, `iter.drop`, `iter.fold`, `iter.count`, `iter.sum`, `iter.any`, `iter.all`, `iter.find`, `iter.each`, `iter.drain`, `iter.enumerate`, `iter.chain`, `iter.zip`, `iter.take-while`, `iter.drop-while`, `iter.flatmap`, `iter.first`, `iter.last`, `iter.join`, `iter.repeat`, `iter.once`, `iter.empty`, `iter.unfold`, `iter.scan`, `iter.dedup`, `iter.chunk`, `iter.window`, `iter.intersperse`, `iter.cycle`, `iter.nth`, `iter.min`, `iter.max`, `iter.generate` | Lazy iterators |
 | `dt` | `dt.now`, `dt.unix`, `dt.from`, `dt.to`, `dt.parse`, `dt.fmt`, `dt.add`, `dt.sub`, `dt.tz`, `dt.iso`, `dt.ms`, `dt.sec`, `dt.min`, `dt.hr`, `dt.day` | Date/time. Formats are written `YYYY-MM-DD HH:mm:ss` or `%Y-%m-%d %H:%M:%S` |
 | `csv` | `csv.dec`, `csv.enc`, `csv.decf`, `csv.encf`, `csv.hdr`, `csv.rows`, `csv.maps`, `csv.opts` | CSV encode/decode; `csv.opts({delim: ";"}, text)` parses with another separator. Rows must all have as many fields as the first; others raise |
@@ -419,9 +419,9 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 | `shield` | `(() -> <E> A) -> <E, async> A` | Cancellation protection |
 | `http.set-timeout` | `Int -> <io> ()` | Set HTTP timeout in ms (default: 30000) |
 
-### Mutable State (Refs & TVars)
+### Mutable State (Refs)
 
-Refs are mutable reference cells that tasks can share. Changes to a ref take turns, so `ref-modify(r, fn(n) => n + 1)` loses no update of another task, while a `ref-read` followed by a `ref-write` can. The function given to `ref-modify` runs once and must not wait for another task that changes the same ref; tasks that change several refs inside each other in different orders can stop with E027. Put values that change together in one ref, as a record or dict. TVars are transactional variables for STM.
+Refs are mutable reference cells that tasks can share. Changes to a ref take turns, so `ref-modify(r, fn(n) => n + 1)` loses no update of another task, while a `ref-read` followed by a `ref-write` can. The function given to `ref-modify` runs once and must not wait for another task that changes the same ref; tasks that change several refs inside each other in different orders can stop with E027. Put values that change together in one ref, as a record or dict.
 
 | Function | Signature | Purpose |
 |----------|-----------|---------|
@@ -432,14 +432,6 @@ Refs are mutable reference cells that tasks can share. Changes to a ref take tur
 | `ref-modify` | `(Ref<A>, A -> <E> A) -> <E> A` | Replace the value with what the function makes of it, return the new value; a raise in it leaves the value |
 | `ref-close` | `Ref<A> -> ()` | Close ref (affine cleanup) |
 | `ref-swap` | `(Ref<A>, A) -> A` | Swap value, return old |
-| `tvar-new` | `A -> TVar<A>` | Create transactional variable |
-| `tvar-read` | `TVar<A> -> A` | Read (inside `atomically`) |
-| `tvar-write` | `(TVar<A>, A) -> ()` | Write (inside `atomically`) |
-| `tvar-take` | `TVar<A> -> A` | Take value (empties cell) |
-| `tvar-put` | `(TVar<A>, A) -> ()` | Put value (cell must be empty) |
-| `atomically` | `(() -> <E> A) -> <E> A` | Run STM transaction |
-| `or-else` | `(() -> <E> A, () -> <F> A) -> <E, F> A` | Try first, fall back to second on `retry()` |
-| `retry` | `() -> A` | Abort current STM branch |
 
 ### Common Types
 

@@ -85,7 +85,7 @@ src : () -> <> Any = iter.map(iter.of([1, 2, 3]), fn(x) => if x == 3 then raise(
   let r = handle {
     handle iter.each(iter.chunk(src(), 5), fn(c) => raise("second")) { return _ -> 1, raise m resume _ -> 2 }
   } { return v -> v, raise m resume _ -> 3 }
-  print(show([10, 20, r, len(col.rev([1, 2]))]))`), "[10, 20, 2, 2]")
+  print(show([10, 20, r, len(col.uniq([1, 2]))]))`), "[10, 20, 2, 2]")
 	expectOutput(t, program(`
   print(handle {
     iter.each(iter.chunk(src(), 5), fn(c) => handle raise("in") { return _ -> print("a"), raise m resume _ -> print("b") })
@@ -162,32 +162,6 @@ main : () -> <io, exn, async> () = {
   print(show(mine))
 }
 `, "4504500\n9003000")
-}
-
-func TestOrElseAbandonsItsFirstBranch(t *testing.T) {
-	expectOutput(t, `
-main : () -> <io, async, exn> () = {
-  let v = handle or-else(fn() => { let a = retry() print("ran past retry") 1 }, fn() => 2) { return x -> x }
-  print(show(v))
-  let w = handle or-else(
-    fn() => handle retry() { return _ -> 0, raise _ resume _ -> 1 },
-    fn() => raise("alt")
-  ) { return x -> x, raise _ resume _ -> 77 }
-  print(show(w))
-}
-`, "2\n77")
-}
-
-func TestExitInsideOrElse(t *testing.T) {
-	stdout, _, code := checkAndRun(t, `
-main : () -> <io, async, exn> () = {
-  let v = or-else(fn() => { proc.exit(3) 1 }, fn() => { print("alternative") 2 })
-  print(show(v))
-}
-`)
-	if code != 3 || stdout != "" {
-		t.Fatalf("exit %d, stdout %q", code, stdout)
-	}
 }
 
 // Locals bound before an effect in a called function survive the resume.

@@ -1482,15 +1482,19 @@ func docSearch(query string, entries []doc.DocEntry, resolved doc.ResolveResult,
 func docShow(name string, entries []doc.DocEntry, jsonOut bool) int {
 	entry := doc.FindEntry(entries, name)
 	if entry == nil {
+		msg := checker.RemovedNameHint(name)
+		if msg == "" {
+			msg = fmt.Sprintf("no entry found for '%s'", name)
+		}
 		if jsonOut {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			enc.Encode(map[string]interface{}{
 				"ok":    false,
-				"error": fmt.Sprintf("no entry found for '%s'", name),
+				"error": msg,
 			})
 		} else {
-			fmt.Fprintf(os.Stderr, "no entry found for '%s'\n", name)
+			fmt.Fprintln(os.Stderr, msg)
 		}
 		return 1
 	}
