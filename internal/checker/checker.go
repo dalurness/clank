@@ -75,8 +75,10 @@ type checkerState struct {
 	// types are known.
 	dicts []dictUse
 	// sigLoc is the definition whose signature is being read.
-	sigLoc       token.Loc
-	effectScopes []*effectScope
+	sigLoc token.Loc
+	// sigTypeParams are the type parameters of the definition being checked.
+	sigTypeParams map[string]Type
+	effectScopes  []*effectScope
 
 	// lambdaHint carries the parameter types the callee expects from the
 	// application being checked to the lambda argument inferred next, which
@@ -198,17 +200,22 @@ func (s *checkerState) declaredEffectRow(effects, subtracted []ast.EffectRef, al
 	expanded := expandEffects(effects, aliases, &ignore, token.Loc{})
 	expandedSub := expandEffects(subtracted, aliases, &ignore, token.Loc{})
 	resolved := resolveEffectSubtraction(expanded, expandedSub, &ignore, token.Loc{})
+	unknown := map[string]bool{}
 	for _, r := range slices.Concat(effects, subtracted) {
 		if aliases[r.Name] == nil && !s.knownTypes[r.Name] && !BuiltinTypeNames[r.Name] && !s.importedNames[r.Name] && !s.isEffectRowVar(r.Name) {
 			s.lateErrors = append(s.lateErrors, TypeError{
 				Code:     "E402",
-				Message:  fmt.Sprintf("unknown effect '%s'; declare it with `effect`, import it, or use io, exn or async", r.Name),
+				Message:  fmt.Sprintf("unknown effect '%s'; %s", r.Name, unknownEffectHint(r.Name)),
 				Location: s.sigLoc,
 			})
+			unknown[r.Name] = true
 		}
 	}
 	var row []Effect
 	for _, r := range resolved {
+		if unknown[r.Name] {
+			continue // reported above; callers need no second error
+		}
 		if s.isEffectRowVar(r.Name) {
 			id, ok := s.namedEffectVars[r.Name]
 			if !ok {
@@ -221,6 +228,14 @@ func (s *checkerState) declaredEffectRow(effects, subtracted []ast.EffectRef, al
 		}
 	}
 	return row
+}
+
+// unknownEffectHint tells a misspelt effect from a lowercase effect variable.
+func unknownEffectHint(name string) string {
+	if name = ast.SourceName(name); len(name) == 1 {
+		return fmt.Sprintf("effect variables are uppercase: write <%s>", strings.ToUpper(name))
+	}
+	return "declare it with `effect`, import it, or use io, exn or async"
 }
 
 // ModuleTypeResolver resolves a module path to exported name → type.
@@ -990,9 +1005,10 @@ func (s *checkerState) unifyRecords(
 	for name, at := range aFields {
 		if bt, ok := bFields[name]; ok {
 			if !typeEqual(at, bt) && !numCompatible(at, bt) {
+				names := s.varNames()
 				*errors = append(*errors, TypeError{
 					Code:     "E302",
-					Message:  fmt.Sprintf(`field type mismatch for "%s": expected %s, got %s`, name, showType(at), showType(bt)),
+					Message:  fmt.Sprintf(`field type mismatch for "%s": expected %s, got %s`, name, showTypeWith(at, names), showTypeWith(bt, names)),
 					Location: loc,
 				})
 				return false
@@ -1460,42 +1476,68 @@ func (s *checkerState) isEffectRowVar(name string) bool {
 	return true
 }
 
+// checkTypeNames reports the lowercase names of a signature that are no type.
+// It adds them to params, so that calls and the body give no second error.
+func (s *checkerState) checkTypeNames(te ast.TypeExpr, params map[string]bool) {
+	s.walkTypeNames(te, func(name string, _ int, loc token.Loc) {
+		written := ast.SourceName(name)
+		if written == "" || written[0] < 'a' || written[0] > 'z' || s.knownTypes[name] || s.importedNames[name] {
+			return
+		}
+		upper := strings.ToUpper(written[:1]) + written[1:]
+		hint := "type parameters are uppercase: write " + upper
+		if BuiltinTypeNames[upper] || s.knownTypes[upper] {
+			hint = "did you mean " + upper + "?"
+		} else if len(written) > 1 {
+			hint = "types and type parameters start with an uppercase letter"
+		}
+		s.lateErrors = append(s.lateErrors, TypeError{
+			Code:     "E313",
+			Message:  fmt.Sprintf("unknown type '%s'; %s", written, hint),
+			Location: loc,
+		})
+		params[name] = true
+	})
+}
+
 func (s *checkerState) collectTypeParams(te ast.TypeExpr) map[string]bool {
 	params := make(map[string]bool)
-	s.walkTypeParams(te, params)
+	s.walkTypeNames(te, func(name string, args int, _ token.Loc) {
+		if args == 0 && s.isTypeParam(name) {
+			params[name] = true
+		}
+	})
 	return params
 }
 
-func (s *checkerState) walkTypeParams(te ast.TypeExpr, params map[string]bool) {
+// walkTypeNames calls visit for every name in te that stands for a type of its
+// own, with how many type arguments it has and the place it is written.
+func (s *checkerState) walkTypeNames(te ast.TypeExpr, visit func(name string, args int, loc token.Loc)) {
 	switch t := te.(type) {
 	case ast.TypeName:
-		if s.isTypeParam(t.Name) {
-			params[t.Name] = true
-		}
+		visit(t.Name, 0, t.Loc)
 	case ast.TypeList:
-		s.walkTypeParams(t.Element, params)
+		s.walkTypeNames(t.Element, visit)
 	case ast.TypeTuple:
 		for _, e := range t.Elements {
-			s.walkTypeParams(e, params)
+			s.walkTypeNames(e, visit)
 		}
 	case ast.TypeFn:
-		s.walkTypeParams(t.Param, params)
-		s.walkTypeParams(t.Result, params)
+		s.walkTypeNames(t.Param, visit)
+		s.walkTypeNames(t.Result, visit)
 	case ast.TypeGeneric:
-		if s.isTypeParam(t.Name) && len(t.Args) == 0 {
-			params[t.Name] = true
-		}
+		visit(t.Name, len(t.Args), t.Loc)
 		for _, a := range t.Args {
-			s.walkTypeParams(a, params)
+			s.walkTypeNames(a, visit)
 		}
 	case ast.TypeRecord:
 		for _, f := range t.Fields {
-			s.walkTypeParams(f.Type, params)
+			s.walkTypeNames(f.Type, visit)
 		}
 	case ast.TypeRefined:
-		s.walkTypeParams(t.Base, params)
+		s.walkTypeNames(t.Base, visit)
 	case ast.TypeBorrow:
-		s.walkTypeParams(t.Inner, params)
+		s.walkTypeNames(t.Inner, visit)
 	}
 }
 
@@ -1651,7 +1693,8 @@ func resolveTypeWithVars(te ast.TypeExpr, varMapping map[string]Type, s *checker
 			Effects: s.declaredEffectRow(t.Effects, t.Subtracted, s.effectAliases),
 		}
 	case ast.TypeGeneric:
-		if mapped, ok := varMapping[t.Name]; ok && len(t.Args) == 0 {
+		// With arguments, only an unknown type that was reported is mapped.
+		if mapped, ok := varMapping[t.Name]; ok && (len(t.Args) == 0 || !s.isTypeParam(t.Name)) {
 			return mapped
 		}
 		args := make([]Type, len(t.Args))
@@ -1684,13 +1727,12 @@ func resolveTypeWithVars(te ast.TypeExpr, varMapping map[string]Type, s *checker
 // ── Display types ──
 
 func showType(t Type) string {
-	return showTypeWith(t, nil)
+	return showTypeWith(t, make(map[int]string))
 }
 
-// showTypeWith renders a type; when varNames is non-nil, unresolved
-// typevars are renamed to a, b, c, ... in order of first appearance
-// (shared across all types shown with the same map) instead of the
-// internal t<id> form.
+// showTypeWith renders a type the way a signature would write it: variables
+// are named A, B, C, ... in order of first appearance, shared across all
+// types shown with the same map.
 func showTypeWith(t Type, varNames map[int]string) string {
 	switch t := t.(type) {
 	case TPrimitive:
@@ -1707,11 +1749,7 @@ func showTypeWith(t Type, varNames map[int]string) string {
 				case ENamed:
 					names[i] = e.Name
 				case EVar:
-					if varNames == nil {
-						names[i] = fmt.Sprintf("e%d", e.ID)
-					} else {
-						names[i] = nameVar(varNames, e.ID, "e", "e2", "e3", "e4", "e5", "e6")
-					}
+					names[i] = nameVar(varNames, e.ID, "E", "E2", "E3", "E4", "E5", "E6")
 				default:
 					names[i] = "?"
 				}
@@ -1738,10 +1776,11 @@ func showTypeWith(t Type, varNames map[int]string) string {
 		}
 		fieldStr := strings.Join(parts, ", ")
 		if t.RowVar >= 0 {
+			row := nameVar(varNames, t.RowVar, "R", "R2", "R3", "R4", "R5", "R6")
 			if fieldStr != "" {
-				return fmt.Sprintf("{%s | r%d}", fieldStr, t.RowVar)
+				return fmt.Sprintf("{%s | %s}", fieldStr, row)
 			}
-			return fmt.Sprintf("{r%d}", t.RowVar)
+			return fmt.Sprintf("{%s}", row)
 		}
 		return fmt.Sprintf("{%s}", fieldStr)
 	case TBorrow:
@@ -1753,9 +1792,6 @@ func showTypeWith(t Type, varNames map[int]string) string {
 		}
 		return strings.Join(names, " | ")
 	case TVar:
-		if varNames == nil {
-			return fmt.Sprintf("t%d", t.ID)
-		}
 		return nameVar(varNames, t.ID, typeVarNames...)
 	case TGeneric:
 		if len(t.Args) > 0 {
@@ -1773,8 +1809,9 @@ func showTypeWith(t Type, varNames map[int]string) string {
 	return "?"
 }
 
-// Type variables are shown as single letters; e is kept for effects.
-var typeVarNames = strings.Split("abcdfghijklmnopqrstuvwxyz", "")
+// Type variables are shown as single letters; E is kept for effects and R for
+// the rest of a record.
+var typeVarNames = strings.Split("ABCDFGHIJKLMNOPQSTUVWXYZ", "")
 
 // nameVar returns the name given to a variable, picking the first unused one
 // of choices on first sight.
@@ -1796,12 +1833,38 @@ func nameVar(names map[int]string, id int, choices ...string) string {
 	return names[id]
 }
 
+// showType shows one type by itself, see varNames.
+func (s *checkerState) showType(t Type) string {
+	return showTypeWith(t, s.varNames())
+}
+
+// varNames returns the names that showTypeWith starts from: the variables of
+// the signature being checked keep the names they have there, and the
+// program's own one-letter types are not used for others.
+func (s *checkerState) varNames() map[int]string {
+	names := map[int]string{}
+	for name, t := range s.sigTypeParams {
+		if v, ok := t.(TVar); ok {
+			names[v.ID] = ast.SourceName(name)
+		}
+	}
+	for id, name := range s.rigidEffects {
+		names[id] = ast.SourceName(name)
+	}
+	for name := range s.knownTypes {
+		if name = ast.SourceName(name); len(name) == 1 {
+			names[-1-len(names)] = name // variables have no negative ids
+		}
+	}
+	return names
+}
+
 // showT2 renders a pair of types for a mismatch message: the current
 // substitution is applied first (so a var already unified with Int prints
-// as Int), and any typevars still unresolved are renamed to a, b, c, ...
+// as Int), and any typevars still unresolved are renamed to A, B, C, ...
 // consistently across the pair.
 func (s *checkerState) showT2(want, got Type) (string, string) {
-	names := map[int]string{}
+	names := s.varNames()
 	return showTypeWith(s.applyTypeSubst(want), names), showTypeWith(s.applyTypeSubst(got), names)
 }
 
@@ -2684,7 +2747,7 @@ func (s *checkerState) inferExprType(
 		if containsBorrowInData(valType) {
 			*errors = append(*errors, TypeError{
 				Code:     "E603",
-				Message:  fmt.Sprintf("let binding '%s' contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", e.Name, showType(valType)),
+				Message:  fmt.Sprintf("let binding '%s' contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", e.Name, s.showType(valType)),
 				Location: e.Loc,
 			})
 		}
@@ -2732,7 +2795,7 @@ func (s *checkerState) inferExprType(
 		if p, ok := condType.(TPrimitive); ok && p.Name != "bool" {
 			*errors = append(*errors, TypeError{
 				Code:     "E301",
-				Message:  fmt.Sprintf("if condition must be Bool, got %s", showType(condType)),
+				Message:  fmt.Sprintf("if condition must be Bool, got %s", s.showType(condType)),
 				Location: e.Loc,
 			})
 		}
@@ -2808,7 +2871,7 @@ func (s *checkerState) inferExprType(
 		if containsBorrow(retType) {
 			*errors = append(*errors, TypeError{
 				Code:     "E603",
-				Message:  fmt.Sprintf("lambda cannot return a borrow type '%s' (borrows cannot escape their scope)", showType(retType)),
+				Message:  fmt.Sprintf("lambda cannot return a borrow type '%s' (borrows cannot escape their scope)", s.showType(retType)),
 				Location: e.Loc,
 			})
 		}
@@ -2816,7 +2879,7 @@ func (s *checkerState) inferExprType(
 			if _, ok := pt.(TBorrow); !ok && containsBorrow(pt) {
 				*errors = append(*errors, TypeError{
 					Code:     "E603",
-					Message:  fmt.Sprintf("lambda parameter contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", showType(pt)),
+					Message:  fmt.Sprintf("lambda parameter contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", s.showType(pt)),
 					Location: e.Loc,
 				})
 			}
@@ -2846,7 +2909,7 @@ func (s *checkerState) inferExprType(
 			}
 			*errors = append(*errors, TypeError{
 				Code:     "E303",
-				Message:  fmt.Sprintf("cannot call a value of type %s%s", showType(t), sameLineHint(e.Fn)),
+				Message:  fmt.Sprintf("cannot call a value of type %s%s", s.showType(t), sameLineHint(e.Fn)),
 				Location: e.Loc,
 			})
 			return TAny
@@ -3354,7 +3417,7 @@ func (s *checkerState) inferExprType(
 		if !aff.isTypeCloneable(ownedType) {
 			typeName := canonicalTypeName(ownedType)
 			if typeName == "" {
-				typeName = showType(ownedType)
+				typeName = s.showType(ownedType)
 			}
 			*errors = append(*errors, TypeError{
 				Code:     "E602",
@@ -3441,7 +3504,7 @@ func (s *checkerState) inferExprType(
 			}
 			*errors = append(*errors, TypeError{
 				Code:     "E301",
-				Message:  fmt.Sprintf(`record missing required field "%s" — record type is %s`, e.Field, showType(resolved)),
+				Message:  fmt.Sprintf(`record missing required field "%s" — record type is %s`, e.Field, s.showType(resolved)),
 				Location: e.Loc,
 			})
 			return TAny
@@ -3461,16 +3524,17 @@ func (s *checkerState) inferExprType(
 				valType := s.inferExpr(f.Value, env, errors, registry, aff)
 				if existing, ok := baseFields[f.Name]; ok {
 					if !typeEqual(existing, valType) && !numCompatible(existing, valType) {
+						names := s.varNames()
 						*errors = append(*errors, TypeError{
 							Code:     "E302",
-							Message:  fmt.Sprintf(`field "%s" update type mismatch: expected %s, got %s`, f.Name, showType(existing), showType(valType)),
+							Message:  fmt.Sprintf(`field "%s" update type mismatch: expected %s, got %s`, f.Name, showTypeWith(existing, names), showTypeWith(valType, names)),
 							Location: e.Loc,
 						})
 					}
 				} else if rec.RowVar < 0 {
 					*errors = append(*errors, TypeError{
 						Code:     "E301",
-						Message:  fmt.Sprintf(`cannot update field "%s" — not present in record type %s`, f.Name, showType(resolved)),
+						Message:  fmt.Sprintf(`cannot update field "%s" — not present in record type %s`, f.Name, s.showType(resolved)),
 						Location: e.Loc,
 					})
 				}
@@ -3645,9 +3709,10 @@ func (s *checkerState) checkConstructor(p ast.PatVariant, own, subject Type) {
 	default:
 		return
 	}
+	names := s.varNames()
 	s.lateErrors = append(s.lateErrors, TypeError{
 		Code:     "E304",
-		Message:  fmt.Sprintf("pattern '%s': expected %s, got %s", p.Name, showType(subject), showType(ownType)),
+		Message:  fmt.Sprintf("pattern '%s': expected %s, got %s", p.Name, showTypeWith(subject, names), showTypeWith(ownType, names)),
 		Location: p.Loc,
 	})
 }
@@ -4987,6 +5052,15 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			s.namedEffectVars = make(map[string]int)
 			// Collect type params
 			sigTypeParams := make(map[string]bool)
+			if capture == nil || d.Name != capture.defName {
+				for _, p := range d.Sig.Params {
+					s.checkTypeNames(p.Type, sigTypeParams)
+				}
+				s.checkTypeNames(d.Sig.ReturnType, sigTypeParams)
+				for _, c := range d.Constraints {
+					s.checkTypeNames(ast.TypeName{Name: c.TypeParam, Loc: c.Loc}, sigTypeParams)
+				}
+			}
 			for _, p := range d.Sig.Params {
 				for tp := range s.collectTypeParams(p.Type) {
 					sigTypeParams[tp] = true
@@ -5110,8 +5184,10 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		s.varRefinements = make(map[string]string)
 		s.pathConditions = nil
 		s.namedEffectVars = make(map[string]int)
+		s.sigLoc = def.Loc
 
 		bodyVarMapping := s.fnTypeParamVs[def.Name]
+		s.sigTypeParams = bodyVarMapping
 		bodyResolve := func(te ast.TypeExpr) Type {
 			if bodyVarMapping != nil {
 				return resolveTypeWithVars(te, bodyVarMapping, s)
@@ -5162,7 +5238,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		if containsBorrow(expectedRet) {
 			errors = append(errors, TypeError{
 				Code:     "E603",
-				Message:  fmt.Sprintf("function '%s' cannot return a borrow type '%s' (borrows cannot escape their scope)", def.Name, showType(expectedRet)),
+				Message:  fmt.Sprintf("function '%s' cannot return a borrow type '%s' (borrows cannot escape their scope)", def.Name, s.showType(expectedRet)),
 				Location: def.Loc,
 			})
 		}
@@ -5171,7 +5247,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			if _, ok := pt.(TBorrow); !ok && containsBorrow(pt) {
 				errors = append(errors, TypeError{
 					Code:     "E603",
-					Message:  fmt.Sprintf("parameter '%s' contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", p.Name, showType(pt)),
+					Message:  fmt.Sprintf("parameter '%s' contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", p.Name, s.showType(pt)),
 					Location: def.Loc,
 				})
 			}
@@ -5299,7 +5375,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	// all substitutions are final.
 	if capture != nil && capture.found {
 		resolved := s.applyTypeSubst(s.applyRowSubst(capture.bodyType))
-		capture.typeStr = linkedPrefix.ReplaceAllString(showTypeWith(resolved, make(map[int]string)), "")
+		capture.typeStr = linkedPrefix.ReplaceAllString(showTypeWith(resolved, s.varNames()), "")
 	}
 
 	own := map[string]bool{}

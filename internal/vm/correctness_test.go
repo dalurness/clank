@@ -13,7 +13,7 @@ import (
 	"github.com/dalurness/clank/internal/parser"
 )
 
-const testTypes = `type Option<a> = Some(a) | None
+const testTypes = `type Option<A> = Some(A) | None
 type Ordering = Lt | Eq_ | Gt
 type Level = Low | Mid(Int) | High deriving (Ord)
 type Plain = P1 | P2

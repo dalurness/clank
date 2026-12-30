@@ -167,7 +167,7 @@ rot  : (a b c -- b c a)            -- OK: reorders, no duplication
 `drop` on an affine type is an error because it silently discards a resource. To explicitly discard an affine value without consuming it through its intended protocol, use `discard`:
 
 ```
-discard : affine a -> <> ()         -- explicitly abandon a resource
+discard : affine A -> <> ()         -- explicitly abandon a resource
 ```
 
 `discard` is intentionally verbose — it marks deliberate resource abandonment and can be flagged by linters.
@@ -245,7 +245,7 @@ Types that support explicit duplication implement `Clone`:
 
 ```
 interface Clone {
-  clone : &a -> a
+  clone : &A -> A
 }
 ```
 

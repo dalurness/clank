@@ -1,5 +1,5 @@
 // Package compiler translates a desugared Clank AST into stack-based VM
-// bytecode as specified in plan/features/vm-instruction-set.md.
+// bytecode as specified in docs/archive/vm-instruction-set.md.
 package compiler
 
 // Op enumerates all VM opcodes.

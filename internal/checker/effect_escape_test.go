@@ -166,7 +166,7 @@ h : () -> <> Int = f(map)
 		all = append(all, e.Message)
 	}
 	msg := strings.Join(all, "\n")
-	if !strings.Contains(msg, "<e>") || strings.Contains(msg, "?") {
-		t.Errorf("effect variables should show as e and unknown types as Any:\n%s", msg)
+	if !strings.Contains(msg, "<E>") || strings.Contains(msg, "?") {
+		t.Errorf("effect variables should show as E and unknown types as Any:\n%s", msg)
 	}
 }
