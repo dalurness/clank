@@ -144,7 +144,6 @@ const (
 	OpITER_NEXT  byte = 0xB2
 	OpITER_CLOSE byte = 0xB3
 
-
 	// Ref
 	OpREF_NEW    byte = 0xD0
 	OpREF_READ   byte = 0xD1

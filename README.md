@@ -284,7 +284,7 @@ The Go implementation is the sole active codebase. Architecture: bytecode compil
 - Interfaces with `deriving` (Show, Eq, Ord, Clone, Default, From, Into)
 - Async: spawn, await, task groups, cancellation, channels
 - Standard library: fs, json, env, proc, http, rx, math, str (19 string ops)
-- Extended stdlib: col (26 collection ops), iter (38 lazy iterator combinators), dt, csv, log, cli, srv (HTTP server)
+- Extended stdlib: col (25 collection ops), iter (38 lazy iterator combinators), dt, csv, log, cli, srv (HTTP server)
 - Streaming I/O: fs.stream-lines, http.stream-lines, proc.stream, io.stdin-lines
 - Package manager with manifest and lockfile
 - CLI tooling with structured JSON diagnostics

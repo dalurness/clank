@@ -13,6 +13,7 @@ func TestRemovedNames(t *testing.T) {
 		{"col.zip", `main : () -> <io> () = print(show(col.zip([1], [2])))`, "E300", "use 'zip'"},
 		{"col.zip", `main : () -> <io> () = print(show([1] |> col.zip([2])))`, "E300", "use 'zip'"},
 		{"col.flatmap", `main : () -> <io> () = print(show(col.flatmap([1], fn(x) => [x])))`, "E300", "use 'flat-map'"},
+		{"col.flat-map", `main : () -> <io> () = print(show(col.flat-map([1], fn(x) => [x])))`, "E300", "use 'flat-map'"},
 		{"tvar-new", `main : () -> <io> () = print(show(tvar-new(1)))`, "E300", ref},
 		{"tvar-read", `f : (x: Int) -> <> Int = tvar-read(x)
 main : () -> <io> () = print(show(f(1)))`, "E300", ref},
@@ -26,10 +27,10 @@ main : () -> <io> () = print("a")`, "E313", ref},
 		for _, cmd := range []string{"check", "run"} {
 			out, errOut, code := runClank(t, cmd, path)
 			got := out + errOut
-			if code == 0 || !strings.Contains(got, c.code) || !strings.Contains(got, "'"+c.name+"' no longer exists") || !strings.Contains(got, c.want) {
+			if code == 0 || !strings.Contains(got, c.code) || !strings.Contains(got, "'"+c.name+"' does not exist") || !strings.Contains(got, c.want) {
 				t.Errorf("%s %s: exit %d, %s", cmd, c.name, code, got)
 			}
-			if n := strings.Count(got, "no longer exists"); n != 1 {
+			if n := strings.Count(got, "does not exist"); n != 1 {
 				t.Errorf("%s %s: %d messages: %s", cmd, c.name, n, got)
 			}
 		}
