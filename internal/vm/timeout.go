@@ -2,11 +2,9 @@ package vm
 
 import (
 	"context"
-	"errors"
 	"math"
 	"os/exec"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -161,23 +159,39 @@ func (vm *VM) lockIterator(iter *IteratorState) error {
 }
 
 // interrupted reports whether the task was told to stop by the time a program
-// ended with err. Ctrl-C reaches the program and clank at the same moment, so
-// after a program that failed, clank's own signal gets a moment to arrive.
-func (vm *VM) interrupted(err error) bool {
+// ended. Ctrl-C reaches the program and clank at the same moment, and the
+// script must not go on because the program's end was noticed first.
+func (vm *VM) interrupted() bool {
 	root := vm.root()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		grace := 5 * time.Millisecond
-		if code := exit.ExitCode(); code < 0 || code == 128+int(syscall.SIGINT) || code == 128+int(syscall.SIGTERM) {
-			grace = 200 * time.Millisecond // a signal ended it
+	root.settleSignals()
+	return vm.ctx.Err() != nil || root.exit.Load() != nil
+}
+
+// settleSignals returns once the signals sent to clank so far have had their
+// effect: it sends itself another one and waits for that to come through.
+// Twice, as two that wait together may change places.
+func (vm *VM) settleSignals() {
+	if vm.echo == nil {
+		return // the signals aren't handled
+	}
+	vm.echoMu.Lock()
+	defer vm.echoMu.Unlock()
+	for range 2 {
+		select {
+		case <-vm.echo: // left over
+		default:
+		}
+		if sendEcho() != nil {
+			return
 		}
 		select {
-		case <-vm.ctx.Done():
-		case <-root.exitCh:
-		case <-time.After(grace):
+		case <-vm.echo:
+		case <-vm.exitCh:
+			return
+		case <-time.After(100 * time.Millisecond):
+			return
 		}
 	}
-	return vm.ctx.Err() != nil || root.exit.Load() != nil
 }
 
 // runCommand waits for run, which runs a command made by vm.command. When
@@ -193,7 +207,7 @@ func (vm *VM) runCommand(cmd *exec.Cmd, run func() error) error {
 	}()
 	select {
 	case err := <-done:
-		if vm.interrupted(err) {
+		if vm.interrupted() {
 			return context.Canceled
 		}
 		return err

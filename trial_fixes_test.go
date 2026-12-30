@@ -34,7 +34,7 @@ func TestFailedTaskStopsTheGroup(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			start := time.Now()
 			expectOutput(t, `
-count-up : (n: Int) -> <async> () = { check-cancel() if is-cancelled() then () else count-up(n + 1) }
+count-up : (n: Int) -> <async> () = { check-cancel() count-up(n + 1) }
 go : () -> <io, async, exn> () = {
 `+c.body+`
   ()
@@ -155,7 +155,7 @@ func TestCtrlCDoesNotLetTheScriptGoOn(t *testing.T) {
 		t.Skip("uses signals")
 	}
 	clank := buildClank(t)
-	for _, call := range []string{`proc.run("sleep", ["5"])`, `iter.count(proc.stream("exec sleep 5"))`, `handle proc.sh("sleep 5") { return x -> x, raise e resume _ -> e }`} {
+	for _, call := range []string{`proc.sh("trap 'echo saved; exit 0' INT; sleep 5")`, `proc.sh("trap 'exit 1' INT; sleep 5")`, `proc.run("sleep", ["5"])`, `iter.count(proc.stream("exec sleep 5"))`, `handle proc.sh("sleep 5") { return x -> x, raise e resume _ -> e }`} {
 		dir := writeProject(t, map[string]string{"main.clk": "main : () -> <io, async, exn> () = {\n  " + call + "\n  print(\"went on\")\n}\n"})
 		var wg sync.WaitGroup
 		for i := 0; i < 15; i++ {

@@ -146,8 +146,12 @@ func (vm *VM) builtinProcStream() error {
 		}
 		v := next(vm)
 		done = v == nil && vm.iterErr == nil
-		if done && vm.interrupted(cmd.Wait()) {
-			vm.iterErr = vm.trap("E011", "task cancelled")
+		if done {
+			cmd.Wait()
+			vm.forgetCommand(cmd)
+			if vm.interrupted() {
+				vm.iterErr = vm.trap("E011", "task cancelled")
+			}
 		}
 		return v
 	}, func() {

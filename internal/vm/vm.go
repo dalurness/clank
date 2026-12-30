@@ -94,9 +94,11 @@ type VM struct {
 	exit     atomic.Pointer[ExitError]
 	exitCh   chan struct{}
 	programs map[*exec.Cmd]runningProgram // on the root VM: the programs that run
-	progCtx  context.Context              // on the root VM: done when the program is
-	cancel   context.CancelFunc           // cancels ctx, interrupting blocked I/O
-	topFrame *CallFrame                   // implicit top-level frame
+	echo     chan struct{}                // on the root VM: receives for each echoSignal
+	echoMu   sync.Mutex
+	progCtx  context.Context    // on the root VM: done when the program is
+	cancel   context.CancelFunc // cancels ctx, interrupting blocked I/O
+	topFrame *CallFrame         // implicit top-level frame
 
 	// Concurrency: parent pointer for child VMs spawned by goroutines.
 	// nil for the root VM. Child VMs route shared state access through root().
@@ -1651,6 +1653,9 @@ func (vm *VM) callBuiltin(wordID int) error {
 	case 8: // shield
 		return vm.builtinShield()
 	case 9: // check-cancel
+		if err := vm.checkCancellation(); err != nil {
+			return err
+		}
 		vm.push(ValUnit())
 		return nil
 
@@ -3162,21 +3167,35 @@ func ExecuteArgs(mod *compiler.BytecodeModule, args []string, out io.Writer) (*V
 
 	// Being told to stop ends the program as proc.exit does, so that the
 	// programs it runs are stopped too. A second signal has its usual effect.
-	signals := make(chan os.Signal, 1)
+	signals := make(chan os.Signal, 8)
+	v.echo = make(chan struct{}, 1)
 	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
 		if !signal.Ignored(sig) {
 			signal.Notify(signals, sig)
 		}
 	}
+	if echoSignal > 0 {
+		signal.Notify(signals, echoSignal)
+	}
 	defer signal.Stop(signals)
 	finished := make(chan struct{})
 	defer close(finished)
 	go func() {
-		select {
-		case sig := <-signals:
-			signal.Stop(signals)
-			v.Exit(128 + int(sig.(syscall.Signal)))
-		case <-finished:
+		for {
+			select {
+			case sig := <-signals:
+				if sig != echoSignal {
+					signal.Stop(signals)
+					v.Exit(128 + int(sig.(syscall.Signal)))
+					return
+				}
+				select {
+				case v.echo <- struct{}{}:
+				default:
+				}
+			case <-finished:
+				return
+			}
 		}
 	}()
 	return v.runToExit(true)
