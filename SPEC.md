@@ -411,7 +411,7 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 
 ### Mutable State (Refs & TVars)
 
-Refs are mutable reference cells. TVars are transactional variables for STM.
+Refs are mutable reference cells that tasks can share. Changes to a ref take turns, so `ref-modify(r, fn(n) => n + 1)` loses no update of another task, while a `ref-read` followed by a `ref-write` can. The function given to `ref-modify` runs once and must not wait for another task that changes the same ref; put values that change together in one ref, as a record or dict. TVars are transactional variables for STM.
 
 | Function | Signature | Purpose |
 |----------|-----------|---------|
@@ -419,7 +419,7 @@ Refs are mutable reference cells. TVars are transactional variables for STM.
 | `ref-read` | `Ref[a] -> a` | Read current value |
 | `ref-write` | `(Ref[a], a) -> ()` | Overwrite value |
 | `ref-cas` | `(Ref[a], a, a) -> (Bool, a)` | Compare-and-swap: if current == expected, set new; returns (success, old) |
-| `ref-modify` | `(Ref[a], a -> <e> a) -> <e> a` | Apply function to ref value, return new value |
+| `ref-modify` | `(Ref[a], a -> <e> a) -> <e> a` | Replace the value with what the function makes of it, return the new value; a raise in it leaves the value |
 | `ref-close` | `Ref[a] -> ()` | Close ref (affine cleanup) |
 | `ref-swap` | `(Ref[a], a) -> a` | Swap value, return old |
 | `tvar-new` | `a -> TVar[a]` | Create transactional variable |
