@@ -151,7 +151,7 @@ g : () -> <io> () = {
   print(show({a: Circle(1)}))
   print(show(map([1.0], show)))
 }
-`, "a shape\na shape\n[a shape]\ntrue\nfalse\ntrue\n16\nShape(3)\nW(a shape)\ntrue\n{a: a shape}\n[1]")
+`, "a shape\na shape\n[a shape]\ntrue\nfalse\ntrue\n16\nShape(3)\nW(a shape)\ntrue\n{a: a shape}\n[1.0]")
 }
 
 // Deriving on one type leaves values of other types printable.

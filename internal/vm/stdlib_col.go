@@ -1,7 +1,6 @@
 package vm
 
 import (
-	"fmt"
 	"sort"
 )
 
@@ -593,25 +592,4 @@ func (vm *VM) builtinColScan() error {
 	}
 	vm.push(ValList(result))
 	return nil
-}
-
-// valShow returns a display string for a value (used by iter.join etc).
-func valShow(v Value) string {
-	switch v.Tag {
-	case TagINT:
-		return fmt.Sprintf("%d", v.IntVal)
-	case TagRAT:
-		return fmt.Sprintf("%g", v.RatVal)
-	case TagBOOL:
-		if v.BoolVal {
-			return "true"
-		}
-		return "false"
-	case TagSTR:
-		return v.StrVal
-	case TagUNIT:
-		return "()"
-	default:
-		return fmt.Sprintf("%v", v)
-	}
 }

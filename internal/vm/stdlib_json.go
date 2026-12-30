@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 )
 
 // ── JSON (json.*) ──
@@ -57,8 +56,9 @@ func decodeJSON(s string, out *interface{}) error {
 	return dec.Decode(out)
 }
 
-// jsonNumber converts a JSON number: whole numbers in range become Int, all
-// others Rat. A number too large even for Rat is an error.
+// jsonNumber converts a JSON number: one written without a decimal point or
+// exponent becomes an Int if it is in range, all others a Rat. A number too
+// large even for Rat is an error.
 func jsonNumber(n json.Number) (Value, error) {
 	if i, err := strconv.ParseInt(n.String(), 10, 64); err == nil {
 		return ValInt(int(i)), nil
@@ -66,9 +66,6 @@ func jsonNumber(n json.Number) (Value, error) {
 	f, err := n.Float64()
 	if err != nil {
 		return Value{}, fmt.Errorf("number %s is out of range", n)
-	}
-	if f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63 && strings.ContainsAny(n.String(), ".eE") {
-		return ValInt(int(f)), nil
 	}
 	return ValRat(f), nil
 }
@@ -281,6 +278,10 @@ func (vm *VM) validateJSON(value, tmpl Value, path string, lenient bool) (Value,
 		if value.Tag == TagINT {
 			return value, ""
 		}
+		// Many encoders write whole numbers as 5.0.
+		if f := value.RatVal; value.Tag == TagRAT && f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63 {
+			return ValInt(int(f)), ""
+		}
 		return mismatch("Int")
 	case TagRAT:
 		if value.Tag == TagRAT {
@@ -462,6 +463,16 @@ func (o orderedObject) MarshalJSON() ([]byte, error) {
 	return b.Bytes(), nil
 }
 
+// jsonRat is a Rat in JSON: a decimal also when it is whole.
+type jsonRat float64
+
+func (r jsonRat) MarshalJSON() ([]byte, error) {
+	if f := float64(r); math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, fmt.Errorf("%v is not a JSON number", f)
+	}
+	return []byte(ratToString(float64(r))), nil
+}
+
 // encodeJSON is json.Marshal, but leaves <, > and & as they are.
 func encodeJSON(v interface{}) ([]byte, error) {
 	var b bytes.Buffer
@@ -478,7 +489,7 @@ func valueToGo(v Value) interface{} {
 	case TagINT:
 		return v.IntVal
 	case TagRAT:
-		return v.RatVal
+		return jsonRat(v.RatVal)
 	case TagBOOL:
 		return v.BoolVal
 	case TagSTR:

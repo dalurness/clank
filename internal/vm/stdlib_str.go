@@ -237,7 +237,11 @@ func (vm *VM) builtinStrLines() error {
 	if err != nil {
 		return err
 	}
-	lines := strings.Split(s, "\n")
+	// A newline ends a line, so the last one starts no further line.
+	var lines []string
+	if s != "" {
+		lines = strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	}
 	items := make([]Value, len(lines))
 	for i, l := range lines {
 		items[i] = ValStr(l)

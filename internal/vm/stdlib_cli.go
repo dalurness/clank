@@ -22,62 +22,90 @@ func (vm *VM) builtinCliArgs() error {
 	return nil
 }
 
-// isFlag tells a flag from a value; -5 is a value.
+// isFlag tells an option or switch from a value; -5 and - are values.
 func isFlag(arg string) bool {
-	return strings.HasPrefix(arg, "-") && !(len(arg) > 1 && (arg[1] >= '0' && arg[1] <= '9' || arg[1] == '.'))
+	return len(arg) > 1 && arg[0] == '-' && !(arg[1] >= '0' && arg[1] <= '9' || arg[1] == '.')
 }
 
+// cliDecl is a declared option or switch.
+type cliDecl struct {
+	name, short string
+	isSwitch    bool
+	required    bool
+	defVal      *string
+}
+
+func (vm *VM) cliDecls(list []Value) ([]cliDecl, error) {
+	var decls []cliDecl
+	for _, v := range list {
+		if v.Tag != TagHEAP || v.Heap.Kind != KindRecord {
+			return nil, vm.trap("E002", "cli.parse: expected a list of cli.opt and cli.switch, found "+vm.runtimeTypeTag(v))
+		}
+		f := v.Heap.Fields
+		d := cliDecl{
+			name:     f["name"].StrVal,
+			short:    f["short"].StrVal,
+			isSwitch: f["switch"].BoolVal,
+			required: f["required"].BoolVal,
+		}
+		if def, ok := f["default"]; ok && isSomeTemplate(def) {
+			d.defVal = &def.Heap.UFields[0].StrVal
+		}
+		decls = append(decls, d)
+	}
+	return decls, nil
+}
+
+// findCliDecl looks up what an argument such as --top or -t names.
+func findCliDecl(decls []cliDecl, arg string) *cliDecl {
+	long, isLong := strings.CutPrefix(arg, "--")
+	for i, d := range decls {
+		if isLong && long == d.name || !isLong && d.short != "" && arg == "-"+d.short {
+			return &decls[i]
+		}
+	}
+	return nil
+}
+
+func unknownOption(arg string, decls []cliDecl) string {
+	if len(decls) == 0 {
+		return fmt.Sprintf("unknown option %s; the program declares none", arg)
+	}
+	known := make([]string, len(decls))
+	for i, d := range decls {
+		known[i] = "--" + d.name
+		if d.short != "" {
+			known[i] += " (-" + d.short + ")"
+		}
+	}
+	return fmt.Sprintf("unknown option %s; known: %s", arg, strings.Join(known, ", "))
+}
+
+// builtinCliParse raises on arguments that don't fit the declarations, so
+// that a program can print its usage.
 func (vm *VM) builtinCliParse() error {
 	optsList, err := vm.popList()
 	if err != nil {
 		return err
 	}
+	decls, err := vm.cliDecls(optsList)
+	if err != nil {
+		return err
+	}
 	args := os.Args[1:]
-	root := vm.root()
-	if root.testArgs != nil {
+	if root := vm.root(); root.testArgs != nil {
 		args = root.testArgs
 	}
+	fail := func(message string) error { return vm.raiseOrTrap("E900", "cli.parse: "+message) }
 
-	// Extract option descriptors
-	type optDesc struct {
-		name     string
-		short    string
-		required bool
-		defVal   string
-		hasDef   bool
+	opts, flags := map[string]Value{}, map[string]Value{}
+	var optsOrder, flagsOrder []string
+	setOpt := func(name, value string) {
+		if _, ok := opts[name]; !ok {
+			optsOrder = append(optsOrder, name)
+		}
+		opts[name] = ValStr(value)
 	}
-	var descs []optDesc
-	for _, ov := range optsList {
-		if ov.Tag != TagHEAP || ov.Heap.Kind != KindRecord {
-			continue
-		}
-		f := ov.Heap.Fields
-		d := optDesc{}
-		if n, ok := f["name"]; ok && n.Tag == TagSTR {
-			d.name = n.StrVal
-		}
-		if s, ok := f["short"]; ok && s.Tag == TagSTR {
-			d.short = s.StrVal
-		}
-		if r, ok := f["required"]; ok && r.Tag == TagBOOL {
-			d.required = r.BoolVal
-		}
-		if dv, ok := f["default"]; ok {
-			if dv.Tag == TagHEAP && dv.Heap.Kind == KindUnion {
-				if dv.Heap.VariantTag < len(vm.variantNames) && vm.variantNames[dv.Heap.VariantTag] == "Some" && len(dv.Heap.UFields) > 0 {
-					d.hasDef = true
-					d.defVal = dv.Heap.UFields[0].StrVal
-				}
-			}
-		}
-		descs = append(descs, d)
-	}
-
-	// Parse arguments
-	opts := make(map[string]Value)
-	optsOrder := []string{}
-	flags := make(map[string]Value)
-	flagsOrder := []string{}
 	var positional []Value
 	cmd := ""
 	if len(args) > 0 {
@@ -85,87 +113,73 @@ func (vm *VM) builtinCliParse() error {
 	}
 
 	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if strings.HasPrefix(arg, "--") {
-			key := arg[2:]
-			if idx := strings.Index(key, "="); idx >= 0 {
-				name := key[:idx]
-				val := key[idx+1:]
-				opts[name] = ValStr(val)
-				optsOrder = append(optsOrder, name)
-			} else if i+1 < len(args) && !isFlag(args[i+1]) {
-				// Check if this is a known option (has value) or a flag
-				isOpt := false
-				for _, d := range descs {
-					if d.name == key {
-						isOpt = true
-						break
-					}
-				}
-				if isOpt {
-					i++
-					opts[key] = ValStr(args[i])
-					optsOrder = append(optsOrder, key)
-				} else {
-					flags[key] = ValBool(true)
-					flagsOrder = append(flagsOrder, key)
-				}
-			} else {
-				flags[key] = ValBool(true)
-				flagsOrder = append(flagsOrder, key)
+		if args[i] == "--" { // only positional arguments follow
+			for _, arg := range args[i+1:] {
+				positional = append(positional, ValStr(arg))
 			}
-		} else if strings.HasPrefix(arg, "-") && len(arg) == 2 {
-			short := string(arg[1])
-			// Find matching option by short name
-			found := false
-			for _, d := range descs {
-				if d.short == short {
-					if i+1 < len(args) && !isFlag(args[i+1]) {
-						i++
-						opts[d.name] = ValStr(args[i])
-						optsOrder = append(optsOrder, d.name)
-					} else {
-						flags[d.name] = ValBool(true)
-						flagsOrder = append(flagsOrder, d.name)
-					}
-					found = true
-					break
-				}
+			break
+		}
+		arg, value, hasValue := strings.Cut(args[i], "=")
+		d := findCliDecl(decls, arg)
+		switch {
+		case d == nil && isFlag(args[i]):
+			return fail(unknownOption(arg, decls))
+		case d == nil:
+			positional = append(positional, ValStr(args[i]))
+		case d.isSwitch && hasValue:
+			return fail(fmt.Sprintf("%s takes no value", arg))
+		case d.isSwitch:
+			if _, ok := flags[d.name]; !ok {
+				flagsOrder = append(flagsOrder, d.name)
 			}
-			if !found {
-				flags[short] = ValBool(true)
-				flagsOrder = append(flagsOrder, short)
-			}
-		} else {
-			positional = append(positional, ValStr(arg))
+			flags[d.name] = ValBool(true)
+		case hasValue:
+			setOpt(d.name, value)
+		case i+1 < len(args) && !isFlag(args[i+1]):
+			i++
+			setOpt(d.name, args[i])
+		case i+1 < len(args) && args[i+1] != "--":
+			return fail(fmt.Sprintf("%s needs a value; for one that starts with a dash, write %s=%s", arg, arg, args[i+1]))
+		default:
+			return fail(fmt.Sprintf("%s needs a value", arg))
 		}
 	}
 
-	// Apply defaults for missing options
-	for _, d := range descs {
-		if _, ok := opts[d.name]; !ok && d.hasDef {
-			opts[d.name] = ValStr(d.defVal)
-			optsOrder = append(optsOrder, d.name)
+	for _, d := range decls {
+		if _, ok := opts[d.name]; ok {
+			continue
+		}
+		if d.defVal != nil {
+			setOpt(d.name, *d.defVal)
+		} else if d.required {
+			return fail(fmt.Sprintf("required option --%s missing", d.name))
 		}
 	}
 
-	// Check required options
-	for _, d := range descs {
-		if d.required {
-			if _, ok := opts[d.name]; !ok {
-				return vm.trap("E900", fmt.Sprintf("cli.parse: required option --%s missing", d.name))
-			}
-		}
-	}
-
-	result := ValRecord(map[string]Value{
+	vm.push(ValRecord(map[string]Value{
 		"cmd":   ValStr(cmd),
 		"args":  ValList(positional),
 		"opts":  ValRecord(opts, optsOrder),
 		"flags": ValRecord(flags, flagsOrder),
-	}, []string{"cmd", "args", "opts", "flags"})
-	vm.push(result)
+	}, []string{"cmd", "args", "opts", "flags"}))
 	return nil
+}
+
+var cliBuiltins = map[string]NativeFunc{
+	// cli.switch(name, short, desc) declares an option without a value.
+	"cli.switch": func(vm *VM, args []Value) (Value, error) {
+		for _, a := range args {
+			if _, err := vm.strArg("cli.switch", a); err != nil {
+				return Value{}, err
+			}
+		}
+		return ValRecord(map[string]Value{
+			"name":   args[0],
+			"short":  args[1],
+			"desc":   args[2],
+			"switch": ValBool(true),
+		}, []string{"name", "short", "desc", "switch"}), nil
+	},
 }
 
 func (vm *VM) builtinCliOpt() error {
@@ -198,6 +212,9 @@ func (vm *VM) builtinCliReq() error {
 	if rec.Tag != TagHEAP || rec.Heap.Kind != KindRecord {
 		return vm.trap("E002", "cli.req: expected option record")
 	}
+	if rec.Heap.Fields["switch"].BoolVal {
+		return vm.trap("E002", "cli.req: a switch is off unless given, so it cannot be required")
+	}
 	newFields := make(map[string]Value)
 	for k, v := range rec.Heap.Fields {
 		newFields[k] = v
@@ -217,6 +234,9 @@ func (vm *VM) builtinCliDef() error {
 	rec, _ := vm.pop()
 	if rec.Tag != TagHEAP || rec.Heap.Kind != KindRecord {
 		return vm.trap("E002", "cli.def: expected option record")
+	}
+	if rec.Heap.Fields["switch"].BoolVal {
+		return vm.trap("E002", "cli.def: a switch is off unless given, so it has no default")
 	}
 	someTag, _ := vm.findVariantTag("Some")
 	newFields := make(map[string]Value)

@@ -4231,7 +4231,7 @@ func registerBuiltins(env *typeEnv) {
 	env.set("fs.append", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"})))
 	env.set("fs.mv", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"})))
 	env.set("fs.cp", NewTFn(TStr, NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"})))
-	env.set("fs.stat", NewTFn(TStr, NewTRecord([]RecordField{{Name: "dir", Type: TBool}, {Name: "modified", Type: TInt}, {Name: "size", Type: TInt}}), ENamed{"io"}, ENamed{"exn"}))
+	env.set("fs.stat", NewTFn(TStr, NewTRecord([]RecordField{{Name: "dir", Type: TBool}, {Name: "link", Type: TBool}, {Name: "modified", Type: TInt}, {Name: "size", Type: TInt}}), ENamed{"io"}, ENamed{"exn"}))
 	env.set("fs.walk", NewTFn(TStr, TList{Element: TStr}, ENamed{"io"}, ENamed{"exn"}))
 	env.set("fs.rm", NewTFn(TStr, TUnit, ENamed{"io"}, ENamed{"exn"}))
 
@@ -4420,6 +4420,7 @@ func registerBuiltins(env *typeEnv) {
 	env.set("cli.args", NewTFn(TUnit, TList{Element: TStr}, ENamed{"io"}))
 	env.set("cli.parse", NewTFn(TAny, TAny, ENamed{"io"}))
 	env.set("cli.opt", NewTFn(TStr, NewTFn(TStr, NewTFn(TStr, TAny))))
+	env.set("cli.switch", NewTFn(TStr, NewTFn(TStr, NewTFn(TStr, TAny))))
 	env.set("cli.req", NewTFn(TAny, TAny))
 	env.set("cli.def", NewTFn(TAny, NewTFn(TStr, TAny)))
 	env.set("cli.get", NewTFn(TAny, NewTFn(TStr, optionOf(TStr))))

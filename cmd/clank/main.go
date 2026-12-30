@@ -90,10 +90,13 @@ Everything after the file, flags included, is passed to the program
 and is visible via cli.args() / cli.parse(). Clank's own flags go
 before the file.
 
+A program that started an HTTP server keeps running after 'main', until
+srv.stop, proc.exit or Ctrl-C.
+
 Flags:
-  --json    Emit one JSON envelope: {"ok", "stdout": [lines],
-            "diagnostics": [errors]}, plus "exit_code" when the
-            program called proc.exit
+  --json    Emit one JSON envelope when the program ends: {"ok",
+            "stdout": [lines], "diagnostics": [errors]}, plus
+            "exit_code" when the program called proc.exit
 `,
 
 	"check": `clank check <file>
