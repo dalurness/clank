@@ -8,10 +8,11 @@ import "sync"
 type RefCell struct {
 	ID   int
 	turn chan struct{} // holds an item while a change is under way
+	// changer is the VM whose turn it is, nil if nobody's; see refTurns.
+	changer *VM
 
 	mu          sync.Mutex // guards the fields below
 	val         Value
-	changer     *VM // whose turn it is; nil if nobody's
 	handleCount int
 	closed      bool
 }
@@ -34,26 +35,26 @@ func (r *RefCell) addHandles(n int) {
 	r.closed = r.closed || r.handleCount <= 0
 }
 
-func (r *RefCell) isChanger(vm *VM) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.changer == vm
-}
+// refTurns guards who holds and who waits for a turn, over all refs, so that
+// a circle of tasks waiting for each other can be seen.
+var refTurns sync.Mutex
 
 // changeRef replaces the value of a ref with what change makes of it, while
 // no other task changes it, and returns the old value. If change fails the
 // value stays. The change may use the same ref again: that is part of the
 // same turn.
 func (vm *VM) changeRef(r *RefCell, change func(old Value) (Value, error)) (Value, error) {
-	if !r.isChanger(vm) {
-		select {
-		case r.turn <- struct{}{}:
-		case <-vm.ctx.Done():
-			return Value{}, vm.trap("E011", "task cancelled")
+	refTurns.Lock()
+	nested := r.changer == vm
+	refTurns.Unlock()
+	if !nested {
+		if err := vm.takeTurn(r); err != nil {
+			return Value{}, err
 		}
-		r.setChanger(vm)
 		defer func() {
-			r.setChanger(nil)
+			refTurns.Lock()
+			r.changer = nil
+			refTurns.Unlock()
 			<-r.turn
 		}()
 	}
@@ -68,10 +69,56 @@ func (vm *VM) changeRef(r *RefCell, change func(old Value) (Value, error)) (Valu
 	return old, nil
 }
 
-func (r *RefCell) setChanger(vm *VM) {
-	r.mu.Lock()
+// takeTurn waits until this task may change r. Cancelling the task ends the
+// wait, but a change that needn't wait goes ahead, and so does one in shield.
+func (vm *VM) takeTurn(r *RefCell) error {
+	select {
+	case r.turn <- struct{}{}:
+		vm.setTurn(r)
+		return nil
+	default:
+	}
+
+	refTurns.Lock()
+	for held := r; held != nil && held.changer != nil; held = held.changer.waitsFor {
+		if held.changer == vm {
+			refTurns.Unlock()
+			return vm.trap("E027", "tasks wait for each other: each is inside a ref-modify and changes a ref that another one is modifying; change the refs in the same order everywhere, or keep the values in one ref")
+		}
+	}
+	vm.waitsFor = r
+	refTurns.Unlock()
+
+	cancelled := vm.ctx.Done()
+	if vm.shielded() {
+		cancelled = nil
+	}
+	select {
+	case r.turn <- struct{}{}:
+		vm.setTurn(r)
+		return nil
+	case <-cancelled:
+		refTurns.Lock()
+		vm.waitsFor = nil
+		refTurns.Unlock()
+		return vm.trap("E011", "task cancelled")
+	}
+}
+
+// setTurn records that this task has the turn of r and waits for nothing.
+func (vm *VM) setTurn(r *RefCell) {
+	refTurns.Lock()
 	r.changer = vm
-	r.mu.Unlock()
+	vm.waitsFor = nil
+	refTurns.Unlock()
+}
+
+func (vm *VM) shielded() bool {
+	root := vm.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	t, ok := root.tasks[vm.currentTaskID]
+	return ok && t.shieldDepth > 0
 }
 
 // popRef pops the ref an operation works on.

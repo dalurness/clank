@@ -411,7 +411,7 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 
 ### Mutable State (Refs & TVars)
 
-Refs are mutable reference cells that tasks can share. Changes to a ref take turns, so `ref-modify(r, fn(n) => n + 1)` loses no update of another task, while a `ref-read` followed by a `ref-write` can. The function given to `ref-modify` runs once and must not wait for another task that changes the same ref; put values that change together in one ref, as a record or dict. TVars are transactional variables for STM.
+Refs are mutable reference cells that tasks can share. Changes to a ref take turns, so `ref-modify(r, fn(n) => n + 1)` loses no update of another task, while a `ref-read` followed by a `ref-write` can. The function given to `ref-modify` runs once and must not wait for another task that changes the same ref; tasks that change several refs inside each other in different orders can stop with E027. Put values that change together in one ref, as a record or dict. TVars are transactional variables for STM.
 
 | Function | Signature | Purpose |
 |----------|-----------|---------|

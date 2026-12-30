@@ -601,6 +601,7 @@ Every trap emits a JSON diagnostic:
 | E024 | PROGRAM_LIMIT | Program exceeds a limit of the bytecode format; reported before it runs | — |
 | E025 | ASSERT_FAILED | `assert` or `assert-eq` failed; never delivered to handlers | — |
 | E026 | RESUME_IN_BUILTIN | `resume` into a callback of a library function, which stopped when the effect was performed | — |
+| E027 | REF_DEADLOCK | Tasks inside `ref-modify` wait for each other's refs | — |
 
 ---
 

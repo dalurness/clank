@@ -82,6 +82,7 @@ type VM struct {
 	ip          int
 	currentWord *compiler.BytecodeWord
 	halted      bool
+	waitsFor    *RefCell // the ref this task waits to change; see refTurns
 
 	// Set on the root VM by proc.exit; exitCh closes at the same moment.
 	exit   atomic.Pointer[ExitError]
