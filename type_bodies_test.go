@@ -96,3 +96,13 @@ func TestTooLargeProgramIsReported(t *testing.T) {
 		}
 	}
 }
+
+func TestForeignCommentsAreExplained(t *testing.T) {
+	for _, src := range []string{"-- top\nmain : () -> <io> () = ()", "main : () -> <io> () = {\n  // note\n  ()\n}", "main : () -> <io> () = () -- done"} {
+		out, errOut, code := runClank(t, "check", writeTmpFile(t, "prog.clk", src))
+		if code == 0 || !strings.Contains(out+errOut, "a comment starts with #") {
+			t.Errorf("%s: exit code %d, output %s%s", src, code, out, errOut)
+		}
+	}
+	expectOutput(t, `main : () -> <io> () = print(show(5 --3))`, "8")
+}

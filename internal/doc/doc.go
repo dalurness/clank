@@ -354,6 +354,8 @@ func builtinRegistry() []BuiltinEntry {
 		{"task-group", fn(tAny, tAny), "Run a function and stop the tasks it spawned once it returns or fails; a task that fails by itself fails the group"},
 		{"with-timeout", tAny, "with-timeout(ms, f): Some(result of f), or None when it takes longer than ms milliseconds; then everything started in f is stopped"},
 		{"par-map", tAny, "par-map(xs, limit, f): map with at most limit calls running at once; results keep the order of xs; a raise cancels the rest"},
+		{"shield", tAny, "Run a function that neither cancelling the task nor with-timeout interrupts; they take effect once it returns"},
+		{"check-cancel", fn(tUnit, tUnit), "Stop here if this task was cancelled; for long computations, which otherwise only notice at the next wait"},
 		{"sleep", fn(tInt, tUnit), "Sleep milliseconds (interruptible by cancellation)"},
 		{"channel", fn(tInt, tAny), "Create channel with buffer n, returns (Sender, Receiver); channel(0) = rendezvous (send blocks until recv)"},
 		{"send", fn(tAny, fn(tAny, tUnit)), "Send value (blocks when buffer full; raises \"channel closed\")"},

@@ -3,6 +3,7 @@ package lexer
 
 import (
 	"strconv"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -121,6 +122,11 @@ func (l *lexer) lex() ([]token.Token, *token.LexError) {
 		}
 
 		start := l.loc()
+
+		// Comments of other languages; no program needs these operators.
+		if rest := l.source[l.pos:]; strings.HasPrefix(rest, "//") || strings.HasPrefix(rest, "-- ") {
+			return nil, l.lexError(fmt.Sprintf("unexpected '%s'; a comment starts with #", rest[:2]), &start)
+		}
 
 		// String literal (with interpolation support)
 		if ch == '"' {

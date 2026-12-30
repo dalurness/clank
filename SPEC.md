@@ -112,11 +112,11 @@ main : () -> <io> () = {
 Every function type includes an effect annotation: `T -> <effects> U`.
 
 ```
-<>              -- pure
-<io>            -- I/O (print, fs, http, proc, env)
-<exn>           -- may raise, any type
-<exn[Str]>      -- may raise, but only a Str
-<async>         -- async operations (spawn, await, channels)
+<>              # pure
+<io>            # I/O (print, fs, http, proc, env)
+<exn>           # may raise, any type
+<exn[Str]>      # may raise, but only a Str
+<async>         # async operations (spawn, await, channels)
 ```
 
 Built-in effects: `io`, `exn`, `async`. User-defined via `effect Name { op : T -> U }`. Effect aliases: `effect alias Pure = <>`.
@@ -218,9 +218,9 @@ effects inside the task.
 ### 3.2 Records
 Structural key-value maps with row polymorphism:
 ```
-{name: "Ada", age: 30}         -- literal
-rec.name                        -- access
-{age: 31, ..rec}                -- spread (new record, override age)
+{name: "Ada", age: 30}         # literal
+rec.name                        # access
+{age: 31, ..rec}                # spread (new record, override age)
 ```
 
 `type` gives a record type a name, with type parameters if needed:
