@@ -89,7 +89,7 @@ field-pat   = ident [':' single-pat] ;  (* here '|' names the remaining fields; 
 
 All operators desugar to function calls: `a + b` → `add(a, b)`, `a |> f(b)` → `f(a, b)`, `a ++ b` → `concat(a, b)` (works on strings and lists).
 
-**Unary minus** negates a numeric expression: `-x`, `-3.14`, `-(a + b)`. Use it directly — `0 - x` is unnecessary.
+**Unary minus** negates a numeric expression: `-x`, `-3.14`, `-(a + b)`. Use it directly — `0 - x` is unnecessary. A number with a fraction or an exponent (`6.02e23`) is a `Rat`.
 
 **Multi-statement expressions:** Lambdas, `if`/`else` branches, `for...do` bodies, and handler arms each accept a single expression. Use `{ ... }` blocks to sequence multiple expressions, or chain `let` bindings (each `let` scopes over the next expression). For example: `fn(x) => { let y = x + 1  print(show(y))  y }` or `if cond then { print("yes")  42 } else 0`. Blocks are distinguished from records by lookahead: `{ ident: ... }` is a record, everything else is a block.
 
@@ -112,11 +112,11 @@ main : () -> <io> () = {
 Every function type includes an effect annotation: `T -> <effects> U`.
 
 ```
-<>              -- pure
-<io>            -- I/O (print, fs, http, proc, env)
-<exn>           -- may raise, any type
-<exn[Str]>      -- may raise, but only a Str
-<async>         -- async operations (spawn, await, channels)
+<>              # pure
+<io>            # I/O (print, fs, http, proc, env)
+<exn>           # may raise, any type
+<exn[Str]>      # may raise, but only a Str
+<async>         # async operations (spawn, await, channels)
 ```
 
 Built-in effects: `io`, `exn`, `async`. User-defined via `effect Name { op : T -> U }`. Effect aliases: `effect alias Pure = <>`.
@@ -218,9 +218,9 @@ effects inside the task.
 ### 3.2 Records
 Structural key-value maps with row polymorphism:
 ```
-{name: "Ada", age: 30}         -- literal
-rec.name                        -- access
-{age: 31, ..rec}                -- spread (new record, override age)
+{name: "Ada", age: 30}         # literal
+rec.name                        # access
+{age: 31, ..rec}                # spread (new record, override age)
 ```
 
 `type` gives a record type a name, with type parameters if needed:
@@ -307,7 +307,7 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 | Arithmetic | `add`, `sub`, `mul`, `div`, `mod`, `negate` |
 | Comparison | `eq`, `neq`, `lt`, `gt`, `lte`, `gte` |
 | Logic | `and`, `or`, `not` |
-| Strings | `str.cat`, `show`, `print`, `eprint` (stderr), `split`, `join`, `trim`, `str.len`, `str.chr`, `str.ord`, `str.get`, `str.slc`, `str.has`, `str.idx`, `str.ridx`, `str.pfx`, `str.sfx`, `str.up`, `str.lo`, `str.rep`, `str.rep1`, `str.pad`, `str.lpad`, `str.rev`, `str.lines`, `str.words`, `str.chars`, `str.int`, `str.rat`, `str.fixed(x, digits)`, `str.b64`, `str.unb64`, `str.url-enc`, `str.url-dec` |
+| Strings | `str.cat`, `show`, `print`, `eprint` (stderr), `split`, `join`, `trim`, `str.len`, `str.chr`, `str.ord`, `str.get`, `str.slc`, `str.has`, `str.idx`, `str.ridx`, `str.pfx`, `str.sfx`, `str.up`, `str.lo`, `str.rep`, `str.rep1`, `str.pad`, `str.lpad`, `str.rev`, `str.lines`, `str.words`, `str.chars`, `str.int`, `str.rat`, `str.fixed(x, digits)` (rounds halves away from zero, as `math.round`), `str.b64`, `str.unb64`, `str.url-enc`, `str.url-dec` |
 | Lists | `len`, `head`, `tail`, `cons`, `cat`, `rev`, `get`, `map`, `filter`, `fold`, `flat-map`, `range`, `zip` |
 
 Notes: `len` is list length — use `str.len` for strings. `range(a, b)` and
@@ -365,7 +365,8 @@ type: `let (a, b) = p`, `let {name, age} = user`, and `let Entry(id, _) = e`
 when `Entry` is the only constructor of its type. A lone constructor name, as
 in `let None = x`, is error **E317**.
 
-A constructor in a pattern must belong to the matched value's type.
+A constructor in a pattern must belong to the matched value's type, and is
+written without its module: `Red`, not `colors.Red`.
 
 **Matches must be exhaustive.** A value no arm covers is error **E308**,
 which names an example (`missing None`, `missing Some(false)`, `missing
@@ -443,7 +444,7 @@ keys, give `json.as` a dict with one example entry:
 |--------|-----------|---------|
 | `fs` | `fs.read`, `fs.write`, `fs.exists`, `fs.ls`, `fs.mkdir`, `fs.rm`, `fs.append`, `fs.mv`, `fs.cp`, `fs.stat`, `fs.walk` | File I/O. `fs.cp` copies a directory with its contents, and symbolic links in it as links; `fs.stat` returns `{size: Int, modified: Int, dir: Bool, link: Bool}` with the time in unix seconds, and for a symbolic link describes its target, with `link` true; `fs.walk` lists every file below a directory |
 | `path` | `path.base`, `path.dir`, `path.ext`, `path.join(a, b)` | File paths, with the system's separator |
-| `json` | `json.enc`, `json.dec`, `json.get`, `json.set`, `json.keys`, `json.del`, `json.merge`, `json.type`, `json.pretty`, `json.as`, `json.or` | JSON encode/decode; `json.as(raw, template)` is the typed decode: the template value doubles as the schema (`json.as(json.dec(body), {name: "", age: 0, nick: Some("")})` returns `{name: Str, age: Int, nick: Option<Str>}`; mismatches raise with a path like `user.roles[1]: expected Str, got Int`). `json.or` is the lenient variant: missing/mismatched fields take the template's defaults |
+| `json` | `json.enc`, `json.dec`, `json.get`, `json.set`, `json.keys`, `json.del`, `json.merge`, `json.type`, `json.pretty`, `json.as`, `json.or` | JSON encode/decode; `json.as(raw, template)` is the typed decode: the template value doubles as the schema (`json.as(json.dec(body), {name: "", age: 0, nick: Some("")})` returns `{name: Str, age: Int, nick: Option<Str>}`; mismatches raise with a path like `user.roles[1]: expected Str, got Int`). `json.or` is the lenient variant: missing/mismatched fields take the template's defaults. `json.enc` writes `Some(x)` as `x` and `None` as `null` |
 | `env` | `env.get`, `env.set`, `env.has`, `env.all` | Environment variables |
 | `proc` | `proc.run`, `proc.sh`, `proc.exit` | Process execution |
 | `http` | `http.get`, `http.post`, `http.put`, `http.del`, `http.req`, `http.set-timeout` | HTTP client. `http.req({url: u, method: "POST", headers: [("Authorization", "Bearer x")], body: b, timeout: 5000})` sends any request; all but `url` are optional |
@@ -452,16 +453,16 @@ keys, give `json.as` a dict with one example entry:
 | `rand`, `hash` | `rand.int(lo, hi)` (both included), `hash.sha256` (hex) | Random numbers, hashing |
 | `col` | `col.sort`, `col.sortby`, `col.sort-by`, `col.uniq`, `col.unzip`, `col.flat`, `col.take`, `col.drop`, `col.nth`, `col.find`, `col.any`, `col.all`, `col.count`, `col.enum`, `col.chunk`, `col.win`, `col.intersperse`, `col.rep`, `col.sum`, `col.prod`, `col.min`, `col.max`, `col.group`, `col.count-by`, `col.scan` | Collection operations, next to the list functions above (`rev`, `zip`, `flat-map`). `col.sort-by(xs, fn(x) => x.age)` sorts by a key, `col.sortby` with a comparator |
 | `iter` | `iter.of`, `iter.range`, `iter.collect`, `iter.map`, `iter.filter`, `iter.take`, `iter.drop`, `iter.fold`, `iter.count`, `iter.sum`, `iter.any`, `iter.all`, `iter.find`, `iter.each`, `iter.drain`, `iter.enumerate`, `iter.chain`, `iter.zip`, `iter.take-while`, `iter.drop-while`, `iter.flatmap`, `iter.first`, `iter.last`, `iter.join`, `iter.repeat`, `iter.once`, `iter.empty`, `iter.unfold`, `iter.scan`, `iter.dedup`, `iter.chunk`, `iter.window`, `iter.intersperse`, `iter.cycle`, `iter.nth`, `iter.min`, `iter.max`, `iter.generate` | Lazy iterators |
-| `dt` | `dt.now`, `dt.unix`, `dt.from`, `dt.to`, `dt.parse`, `dt.fmt`, `dt.add`, `dt.sub`, `dt.tz`, `dt.iso`, `dt.ms`, `dt.sec`, `dt.min`, `dt.hr`, `dt.day` | Date/time. Formats are written `YYYY-MM-DD HH:mm:ss` or `%Y-%m-%d %H:%M:%S` |
+| `dt` | `dt.now`, `dt.unix`, `dt.unix-ms` (for measuring time), `dt.from`, `dt.to`, `dt.parse`, `dt.fmt`, `dt.add`, `dt.sub`, `dt.tz`, `dt.iso`, `dt.ms`, `dt.sec`, `dt.min`, `dt.hr`, `dt.day` | Date/time. Formats are written `YYYY-MM-DD HH:mm:ss` or `%Y-%m-%d %H:%M:%S` |
 | `csv` | `csv.dec`, `csv.enc`, `csv.decf`, `csv.encf`, `csv.hdr`, `csv.rows`, `csv.maps`, `csv.opts` | CSV encode/decode; `csv.opts({delim: ";"}, text)` parses with another separator. Rows must all have as many fields as the first; others raise |
 | `log` | `log.trace`, `log.debug`, `log.info`, `log.warn`, `log.error`, `log.level`, `log.ctx`, `log.json` | Structured logging (stderr) |
 | `cli` | `cli.args`, `cli.parse`, `cli.opt`, `cli.switch`, `cli.req`, `cli.def`, `cli.get`, `cli.flag`, `cli.pos` | CLI argument parsing. `cli.opt(name, short, desc)` declares an option with a value (`cli.get`), `cli.switch(name, short, desc)` one without (`cli.flag`). `cli.parse` raises on an option that is not declared, lacks its value, or is required (`cli.req`) and missing |
-| `srv` | `srv.new`, `srv.get`, `srv.post`, `srv.put`, `srv.del`, `srv.start`, `srv.stop`, `srv.res`, `srv.json`, `srv.hdr`, `srv.mw` | HTTP server. A handler takes `{method, path, headers, body, params, query}` and returns `srv.res(status, text)` or `srv.json(status, value)`; the path `/users/:id` puts `id` in `params`. `srv.start` returns at once; when `main` ends, `clank run` keeps serving until `srv.stop`, `proc.exit` or Ctrl-C |
+| `srv` | `srv.new`, `srv.get`, `srv.post`, `srv.put`, `srv.del`, `srv.start`, `srv.stop`, `srv.res`, `srv.json`, `srv.hdr`, `srv.mw` | HTTP server. A handler takes `{method, path, headers, body, params, query}` and returns `srv.res(status, text)` or `srv.json(status, value)`; the path `/users/:id` puts `id` in `params`. `srv.mw(server, fn(req, next) => next(req))` wraps every handler. `srv.start` returns at once; when `main` ends, `clank run` keeps serving until `srv.stop`, `proc.exit` or Ctrl-C |
 | streaming | `fs.stream-lines`, `http.stream-lines`, `proc.stream`, `io.stdin-lines` | Lazy line iterators |
 
 ### Async & Concurrency
 
-Each `spawn` launches a real goroutine — spawned tasks run in parallel. This means I/O-bound work (HTTP requests, file reads, process execution) in separate tasks executes concurrently. Cancellation (via `task-group` failure or explicit cancel) interrupts blocked I/O operations (sleep, HTTP, process execution, channel recv/send) immediately.
+Each `spawn` launches a real goroutine — spawned tasks run in parallel. This means I/O-bound work (HTTP requests, file reads, process execution) in separate tasks executes concurrently. Cancellation (by `with-timeout`, or by a `task-group` that ends or fails) interrupts blocked I/O operations (sleep, HTTP, process execution, channel recv/send) immediately. A program run by `proc.*` is then killed with the programs it started; so it is when the script calls `proc.exit` or is told to stop (Ctrl-C, SIGTERM).
 
 | Function | Signature | Purpose |
 |----------|-----------|---------|
@@ -478,7 +479,8 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 | `close-receiver` | `Receiver<A> -> <async> ()` | Close receiver half |
 | `par-map` | `([A], Int, A -> <E> B) -> <E, async> [B]` | Map with at most that many calls running at once; keeps the order, and a raise cancels the rest (`shield` holds that off) |
 | `sleep` | `Int -> <async> ()` | Sleep milliseconds (interruptible) |
-| `task-group` | `(() -> <E> A) -> <E, async> A` | Run the body, then stop the tasks it spawned that are still running; a task that fails by itself fails the group |
+| `check-cancel` | `() -> <async> ()` | Stop here if this task was cancelled; a long computation otherwise only notices at its next wait |
+| `task-group` | `(() -> <E> A) -> <E, async> A` | Run the body, then stop the tasks it spawned that are still running; a task that fails by itself stops the body and fails the group |
 | `with-timeout` | `(Int, () -> <E> A) -> <E, async> Option<A>` | Run a function for at most that many milliseconds: `Some(result)`, or `None` when time runs out. Then the function and the tasks it spawned stop wherever they are (handlers don't see it); a `shield` in it finishes first |
 | `shield` | `(() -> <E> A) -> <E, async> A` | Cancellation protection |
 | `http.set-timeout` | `Int -> <io> ()` | Set HTTP timeout in ms (default: 30000) |

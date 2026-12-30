@@ -7,9 +7,74 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // ── Process execution (proc.*) ──
+
+// runningProgram is stopped by its cancel function.
+type runningProgram struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// command prepares a program that is killed, with those it started, when this
+// task is cancelled.
+func (vm *VM) command(name string, args ...string) *exec.Cmd {
+	ctx, cancel := context.WithCancel(vm.ctx)
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Cancel = func() error {
+		defer vm.forgetCommand(cmd)
+		return killTree(cmd.Process)
+	}
+	root := vm.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	if root.programs == nil {
+		root.programs = map[*exec.Cmd]runningProgram{}
+	}
+	root.programs[cmd] = runningProgram{ctx, cancel}
+	return cmd
+}
+
+// forgetCommand notes that a program made by command has ended.
+func (vm *VM) forgetCommand(cmd *exec.Cmd) {
+	root := vm.root()
+	root.mu.Lock()
+	if program, ok := root.programs[cmd]; ok && program.ctx.Err() == nil {
+		defer program.cancel() // it has ended; this frees the context
+	}
+	delete(root.programs, cmd)
+	root.mu.Unlock()
+}
+
+// awaitKills waits, for two seconds at most, until the programs that were told
+// to stop are killed: all of them when the script exits early, even those in a
+// shield. It is called before clank itself ends.
+func (vm *VM) awaitKills() {
+	for wait := 0; wait < 200; wait++ {
+		vm.mu.Lock()
+		stopping := false
+		for _, program := range vm.programs {
+			if vm.exit.Load() != nil {
+				program.cancel()
+			}
+			stopping = stopping || program.ctx.Err() != nil
+		}
+		vm.mu.Unlock()
+		if !stopping {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func (vm *VM) shell(line string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		return vm.command("cmd", "/C", line)
+	}
+	return vm.command("sh", "-c", line)
+}
 
 func (vm *VM) builtinProcRun() error {
 	argList, err := vm.popList()
@@ -24,11 +89,11 @@ func (vm *VM) builtinProcRun() error {
 	for i, a := range argList {
 		args[i] = ValueToString(a)
 	}
-	cmd := exec.CommandContext(vm.ctx, cmdName, args...)
+	cmd := vm.command(cmdName, args...)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	runErr := runCommand(vm.ctx, cmd.Run)
+	runErr := vm.runCommand(cmd, cmd.Run)
 	exitCode := 0
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) {
@@ -54,14 +119,9 @@ func (vm *VM) builtinProcSh() error {
 	if err != nil {
 		return err
 	}
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(vm.ctx, "cmd", "/C", cmdStr)
-	} else {
-		cmd = exec.CommandContext(vm.ctx, "sh", "-c", cmdStr)
-	}
+	cmd := vm.shell(cmdStr)
 	output := make(chan []byte, 1)
-	runErr := runCommand(vm.ctx, func() error {
+	runErr := vm.runCommand(cmd, func() error {
 		out, err := cmd.Output()
 		output <- out
 		return err
@@ -89,11 +149,15 @@ func (vm *VM) builtinProcExit() error {
 	if v.Tag != TagINT {
 		return vm.trap("E002", fmt.Sprintf("proc.exit: expected Int, got %s", tagName(v)))
 	}
+	vm.Exit(v.IntVal)
+	return vm.root().exit.Load()
+}
+
+// Exit ends the program from any goroutine, as proc.exit does.
+func (vm *VM) Exit(code int) {
 	root := vm.root()
-	ex := &ExitError{Code: v.IntVal}
-	if root.exit.CompareAndSwap(nil, ex) {
+	if root.exit.CompareAndSwap(nil, &ExitError{Code: code}) {
 		root.cancel()
 		close(root.exitCh)
 	}
-	return root.exit.Load()
 }

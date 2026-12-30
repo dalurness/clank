@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"os/signal"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/compiler"
@@ -82,22 +86,25 @@ type VM struct {
 	ip          int
 	currentWord *compiler.BytecodeWord
 	halted      bool
-	waitsFor    *RefCell // the ref this task waits to change; see refTurns
+	waitsFor    *RefCell   // the ref this task waits to change; see refTurns
 	limit       *timeLimit // set by with-timeout; nil without a limit
-	shieldErr   error // the last failure of a shield body
+	shieldErr   error      // the last failure of a shield body
 
 	// Set on the root VM by proc.exit; exitCh closes at the same moment.
-	exit   atomic.Pointer[ExitError]
-	exitCh chan struct{}
-	progCtx context.Context // on the root VM: done when the program is
-	cancel context.CancelFunc // cancels ctx, interrupting blocked I/O
-	topFrame    *CallFrame // implicit top-level frame
+	exit     atomic.Pointer[ExitError]
+	exitCh   chan struct{}
+	programs map[*exec.Cmd]runningProgram // on the root VM: the programs that run
+	echo     chan struct{}                // on the root VM: receives for each echoSignal
+	echoMu   sync.Mutex
+	progCtx  context.Context    // on the root VM: done when the program is
+	cancel   context.CancelFunc // cancels ctx, interrupting blocked I/O
+	topFrame *CallFrame         // implicit top-level frame
 
 	// Concurrency: parent pointer for child VMs spawned by goroutines.
 	// nil for the root VM. Child VMs route shared state access through root().
 	parent *VM
 	mu     sync.Mutex      // protects Stdout, tasks, taskGroups, ID counters
-	ctx    context.Context  // cancellation context; Background for root, derived for children
+	ctx    context.Context // cancellation context; Background for root, derived for children
 
 	// Effect state: incremented each time doEffectPerform transfers control
 	// to a handler, so call sites can detect a transfer happened mid-builtin.
@@ -128,7 +135,7 @@ type VM struct {
 
 	// Logging state
 	logLevel   int               // 0=trace, 1=debug, 2=info, 3=warn, 4=error; default 2
-	logContext map[string]string  // persistent key-value context
+	logContext map[string]string // persistent key-value context
 	logJSON    bool              // JSON output mode; default true
 
 	// HTTP servers that have not stopped (on the root VM), and the server
@@ -137,8 +144,8 @@ type VM struct {
 	serving *HttpServerState
 
 	// Testing overrides
-	testArgs  []string   // if non-nil, cli.args uses this instead of os.Args
-	testStdin io.Reader  // if non-nil, io.stdin-lines reads from this
+	testArgs  []string  // if non-nil, cli.args uses this instead of os.Args
+	testStdin io.Reader // if non-nil, io.stdin-lines reads from this
 
 	// Printed lines go to out as they come, or are kept in Stdout without it.
 	out    io.Writer
@@ -152,27 +159,27 @@ type taskResult struct {
 }
 
 type taskState struct {
-	id          int
-	status      string
-	dataStack   []Value
-	callStack   []CallFrame
+	id           int
+	status       string
+	dataStack    []Value
+	callStack    []CallFrame
 	handlerStack []HandlerFrame
-	ip          int
-	currentWord *compiler.BytecodeWord
-	topFrame    *CallFrame
-	result      *Value
-	errMsg      string
-	raised      string // see raisedMessage
-	stopped     bool   // see stoppedBy
-	parentID    int
-	groupID     int
-	cancelFlag  bool
-	shieldDepth int
-	awaiters    []int
-	resultCh    chan taskResult   // goroutine sends completion here
-	ctx         context.Context   // derived from parent; cancelled to interrupt I/O
-	cancel      context.CancelFunc
-	limit       *timeLimit // the with-timeout this task was started in
+	ip           int
+	currentWord  *compiler.BytecodeWord
+	topFrame     *CallFrame
+	result       *Value
+	errMsg       string
+	raised       string // see raisedMessage
+	stopped      bool   // see stoppedBy
+	parentID     int
+	groupID      int
+	cancelFlag   bool
+	shieldDepth  int
+	awaiters     []int
+	resultCh     chan taskResult // goroutine sends completion here
+	ctx          context.Context // derived from parent; cancelled to interrupt I/O
+	cancel       context.CancelFunc
+	limit        *timeLimit // the with-timeout this task was started in
 }
 
 type taskGroup struct {
@@ -180,6 +187,7 @@ type taskGroup struct {
 	parentTaskID   int
 	childTaskIDs   map[int]bool
 	dataStackDepth int
+	cancel         context.CancelFunc // stops the body and the tasks
 }
 
 // New creates a VM for the given bytecode module.
@@ -203,7 +211,7 @@ func New(mod *compiler.BytecodeModule) *VM {
 		tasks:         make(map[int]*taskState),
 		taskGroups:    make(map[int]*taskGroup),
 		logLevel:      2,
-		logContext:     make(map[string]string),
+		logContext:    make(map[string]string),
 		logJSON:       true,
 	}
 	if mod.DispatchTable != nil {
@@ -269,9 +277,9 @@ func (vm *VM) spawnTaskVM(task *taskState) *VM {
 		topFrame:     task.topFrame,
 
 		// Parent pointer for shared state access
-		parent: root,
-		ctx:    task.ctx,
-		limit:  task.limit,
+		parent:  root,
+		ctx:     task.ctx,
+		limit:   task.limit,
 		serving: vm.serving,
 
 		// Own async bookkeeping (nested spawns route through root)
@@ -858,7 +866,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		vm.push(ValRecord(newFields, newOrder))
 
 	case compiler.OpUNION_NEW:
-		variantTag := int(vm.readU8(code))
+		variantTag := int(vm.readU16(code))
 		arity := int(vm.readU8(code))
 		fields := make([]Value, arity)
 		for i := arity - 1; i >= 0; i-- {
@@ -1113,7 +1121,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			}
 			root.mu.Unlock()
 		}
-		vm.push(ValBool(cancelled))
+		vm.push(ValBool(cancelled || vm.ctx.Err() != nil))
 	case compiler.OpTASK_SHIELD_ENTER:
 		if vm.currentTaskID != 0 {
 			root := vm.root()
@@ -1185,6 +1193,10 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		if v.Tag == TagHEAP && v.Heap.Kind == KindIterator {
 			v.Heap.Iter.Closed = true
 			v.Heap.Iter.Done = true
+			v.Heap.Iter.ReleaseResources()
+			if err := vm.runIterCleanup(v.Heap.Iter); err != nil {
+				return err
+			}
 		}
 		vm.push(ValUnit())
 
@@ -1641,6 +1653,9 @@ func (vm *VM) callBuiltin(wordID int) error {
 	case 8: // shield
 		return vm.builtinShield()
 	case 9: // check-cancel
+		if err := vm.checkCancellation(); err != nil {
+			return err
+		}
 		vm.push(ValUnit())
 		return nil
 
@@ -2399,12 +2414,22 @@ func (vm *VM) builtinTaskGroup() error {
 		id: groupID, parentTaskID: vm.currentTaskID,
 		childTaskIDs: make(map[int]bool), dataStackDepth: len(vm.dataStack),
 	}
+	ctx, cancel := context.WithCancel(vm.ctx)
+	group.cancel = cancel
 	root.taskGroups[groupID] = group
 	root.asyncMode = true
 	root.mu.Unlock()
+	undo := vm.markStacks()
 	vm.activeGroups = append(vm.activeGroups, groupID)
 
+	outerCtx, outer := vm.ctx, vm.limit
+	limit := &timeLimit{} // never expires; it notes if something outlives the group
+	limit.outer.Store(outer)
+	vm.ctx, vm.limit = ctx, limit
 	result, bodyErr := vm.callBuiltinFn(bodyFn, nil)
+	// Whether only a failed task stopped the body.
+	cutOff := bodyErr != nil && bodyErr != errTransfer && vm.stoppedBy(bodyErr) && outerCtx.Err() == nil && !outer.outOfTime()
+	vm.ctx, vm.limit = outerCtx, outer
 
 	// Pop group
 	if len(vm.activeGroups) > 0 {
@@ -2448,8 +2473,13 @@ func (vm *VM) builtinTaskGroup() error {
 	}
 	delete(root.taskGroups, groupID)
 	root.mu.Unlock()
+	if !limit.inUse.Load() {
+		cancel()
+	}
 
-	if bodyErr != nil {
+	if cutOff && firstChildErr != "" {
+		undo()
+	} else if bodyErr != nil {
 		return bodyErr
 	}
 	if firstChildErr != "" {
@@ -2560,6 +2590,7 @@ func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
 			name := vm.variantNames[result.Heap.VariantTag]
 			if name == "None" || name == "IterDone" {
 				iter.Done = true
+				vm.iterErr = vm.runIterCleanup(iter)
 				return nil
 			}
 			if name == "Some" && len(result.Heap.UFields) > 0 {
@@ -2569,6 +2600,17 @@ func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
 		}
 	}
 	return &result
+}
+
+// runIterCleanup calls the close function given to iter-new, once.
+func (vm *VM) runIterCleanup(iter *IteratorState) error {
+	fn := iter.CleanupFn
+	if fn.Tag == TagUNIT {
+		return nil
+	}
+	iter.CleanupFn = ValUnit()
+	_, err := vm.callBuiltinFn(fn, nil)
+	return err
 }
 
 func (vm *VM) builtinIterOf() error {
@@ -2681,7 +2723,6 @@ func (vm *VM) builtinIterNextFn() error {
 		}
 		return nil
 	}
-	vm.push(iterVal)
 	vm.push(*v)
 	return nil
 }
@@ -2705,7 +2746,6 @@ func (vm *VM) opIterNext(code []byte) error {
 		}
 		return nil
 	}
-	vm.push(iterVal)
 	vm.push(*v)
 	return nil
 }
@@ -2724,6 +2764,9 @@ func (vm *VM) checkCancellation() error {
 			root.mu.Unlock()
 			return vm.trap("E011", "task cancelled")
 		}
+	}
+	if vm.ctx.Err() != nil { // also when a task-group stops only its body
+		return vm.trap("E011", "task cancelled")
 	}
 	return nil
 }
@@ -2753,7 +2796,7 @@ func (vm *VM) opTaskSpawn() error {
 		id: taskID, status: "running",
 		parentID: vm.currentTaskID, groupID: groupID,
 		resultCh: make(chan taskResult, 1),
-		ctx: childCtx, cancel: childCancel, limit: vm.limit,
+		ctx:      childCtx, cancel: childCancel, limit: vm.limit,
 	}
 
 	if closure.Tag == TagQUOTE {
@@ -2803,6 +2846,9 @@ func (vm *VM) opTaskSpawn() error {
 			task.errMsg = execErr.Error()
 			task.raised = raisedMessage(execErr)
 			task.stopped = child.stoppedBy(execErr)
+			if g := root.taskGroups[groupID]; g != nil && g.cancel != nil && !task.stopped {
+				g.cancel()
+			}
 		}
 		root.mu.Unlock()
 
@@ -2873,8 +2919,6 @@ func (vm *VM) opTaskAwait() error {
 	}
 	return nil
 }
-
-
 
 func (vm *VM) opTaskGroupEnter() {
 	root := vm.root()
@@ -3096,7 +3140,6 @@ func (vm *VM) opSelectBuild(code []byte) error {
 	return nil
 }
 
-
 // ── Public API ──
 
 // Execute creates a VM, runs the module, and returns the result + captured stdout.
@@ -3121,6 +3164,40 @@ func ExecuteArgs(mod *compiler.BytecodeModule, args []string, out io.Writer) (*V
 	}
 	v.testArgs = args
 	v.out = out
+
+	// Being told to stop ends the program as proc.exit does, so that the
+	// programs it runs are stopped too. A second signal has its usual effect.
+	signals := make(chan os.Signal, 8)
+	v.echo = make(chan struct{}, 1)
+	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM} {
+		if !signal.Ignored(sig) {
+			signal.Notify(signals, sig)
+		}
+	}
+	if echoSignal > 0 {
+		signal.Notify(signals, echoSignal)
+	}
+	defer signal.Stop(signals)
+	finished := make(chan struct{})
+	defer close(finished)
+	go func() {
+		for {
+			select {
+			case sig := <-signals:
+				if sig != echoSignal {
+					signal.Stop(signals)
+					v.Exit(128 + int(sig.(syscall.Signal)))
+					return
+				}
+				select {
+				case v.echo <- struct{}{}:
+				default:
+				}
+			case <-finished:
+				return
+			}
+		}
+	}()
 	return v.runToExit(true)
 }
 
@@ -3150,6 +3227,7 @@ func (vm *VM) runToExit(serve bool) (*Value, []string, error) {
 	if ex := vm.exit.Load(); ex != nil {
 		out = outcome{err: ex}
 	}
+	vm.awaitKills()
 	vm.closeServers()
 
 	vm.mu.Lock()

@@ -304,7 +304,7 @@ func (vm *VM) builtinStrRat() error {
 	someTag, _ := vm.findVariantTag("Some")
 	noneTag, _ := vm.findVariantTag("None")
 	f, parseErr := strconv.ParseFloat(s, 64)
-	if parseErr != nil {
+	if parseErr != nil || strings.Trim(s, "0123456789+-.eE") != "" { // no nan, inf, 0x1p3 or 1_0
 		vm.push(ValUnion(noneTag, nil))
 	} else {
 		vm.push(ValUnion(someTag, []Value{ValRat(f)}))

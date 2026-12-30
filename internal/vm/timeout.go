@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"math"
+	"os/exec"
 	"sync/atomic"
 	"time"
 )
@@ -157,14 +158,58 @@ func (vm *VM) lockIterator(iter *IteratorState) error {
 	}
 }
 
-// runCommand waits for run, which runs a command made with ctx. Cancelling
-// ctx kills the command, but programs it started may keep its output open:
-// those are not waited for.
-func runCommand(ctx context.Context, run func() error) error {
+// interrupted reports whether the task was told to stop by the time a program
+// ended. Ctrl-C reaches the program and clank at the same moment, and the
+// script must not go on because the program's end was noticed first.
+func (vm *VM) interrupted() bool {
+	root := vm.root()
+	root.settleSignals()
+	return vm.ctx.Err() != nil || root.exit.Load() != nil
+}
+
+// settleSignals returns once the signals sent to clank so far have had their
+// effect: it sends itself another one and waits for that to come through.
+// Twice, as two that wait together may change places.
+func (vm *VM) settleSignals() {
+	if vm.echo == nil {
+		return // the signals aren't handled
+	}
+	vm.echoMu.Lock()
+	defer vm.echoMu.Unlock()
+	for range 2 {
+		select {
+		case <-vm.echo: // left over
+		default:
+		}
+		if sendEcho() != nil {
+			return
+		}
+		select {
+		case <-vm.echo:
+		case <-vm.exitCh:
+			return
+		case <-time.After(100 * time.Millisecond):
+			return
+		}
+	}
+}
+
+// runCommand waits for run, which runs a command made by vm.command. When
+// the task is cancelled the command is killed; a daemon it started may still
+// keep its output open, which is not waited for.
+func (vm *VM) runCommand(cmd *exec.Cmd, run func() error) error {
+	ctx := vm.ctx
 	done := make(chan error, 1)
-	go func() { done <- run() }()
+	go func() {
+		err := run()
+		vm.forgetCommand(cmd)
+		done <- err
+	}()
 	select {
 	case err := <-done:
+		if vm.interrupted() {
+			return context.Canceled
+		}
 		return err
 	case <-ctx.Done():
 	}

@@ -354,6 +354,8 @@ func builtinRegistry() []BuiltinEntry {
 		{"task-group", fn(tAny, tAny), "Run a function and stop the tasks it spawned once it returns or fails; a task that fails by itself fails the group"},
 		{"with-timeout", tAny, "with-timeout(ms, f): Some(result of f), or None when it takes longer than ms milliseconds; then everything started in f is stopped"},
 		{"par-map", tAny, "par-map(xs, limit, f): map with at most limit calls running at once; results keep the order of xs; a raise cancels the rest"},
+		{"shield", tAny, "Run a function that neither cancelling the task nor with-timeout interrupts; they take effect once it returns"},
+		{"check-cancel", fn(tUnit, tUnit), "Stop here if this task was cancelled; for long computations, which otherwise only notice at the next wait"},
 		{"sleep", fn(tInt, tUnit), "Sleep milliseconds (interruptible by cancellation)"},
 		{"channel", fn(tInt, tAny), "Create channel with buffer n, returns (Sender, Receiver); channel(0) = rendezvous (send blocks until recv)"},
 		{"send", fn(tAny, fn(tAny, tUnit)), "Send value (blocks when buffer full; raises \"channel closed\")"},
@@ -365,6 +367,47 @@ func builtinRegistry() []BuiltinEntry {
 		{"close-sender", fn(tAny, tUnit), "Close channel from sender side (wakes blocked ops)"},
 		{"close-receiver", fn(tAny, tUnit), "Close channel from receiver side"},
 
+		{"is-cancelled", fn(tUnit, tBool), "Whether this task was told to stop, for work that ends itself tidily"},
+		{"task-yield", fn(tUnit, tUnit), "Let other tasks run; stops here if this task was cancelled"},
+
+		// Shared state
+		{"ref-new", tAny, "Create a mutable cell holding a value; tasks can share it"},
+		{"ref-read", tAny, "The value in a Ref"},
+		{"ref-write", tAny, "Put a value in a Ref"},
+		{"ref-modify", tAny, "ref-modify(ref, f): replace the value by f(value) and return the new one; safe when several tasks do it at once"},
+		{"ref-swap", tAny, "Put a value in a Ref and return the one it replaces"},
+		{"ref-cas", tAny, "ref-cas(ref, expected, new): replace the value only if it equals expected; returns (replaced, value found)"},
+		{"ref-close", tAny, "Close a Ref; using it afterwards is an error"},
+
+		// Errors
+		{"raise", tAny, "Stop with an error, a Str or a value of your own type; handle { ... } { return x -> x, raise e resume _ -> ... } catches it"},
+
+		// Constructors
+		{"Some", tAny, "An Option with a value; match it with Some(x) and None"},
+		{"None", tAny, "An Option without a value"},
+		{"Ok", tAny, "A successful Result; match it with Ok(x) and Err(e)"},
+		{"Err", tAny, "A failed Result"},
+		{"Lt", tAny, "The Ordering of a smaller first value, from cmp"},
+		{"Eq_", tAny, "The Ordering of equal values, from cmp"},
+		{"Gt", tAny, "The Ordering of a larger first value, from cmp"},
+
+		// Interface methods
+		{"cmp", tAny, "Compare two values: Lt, Eq_ or Gt; a type can define its own with impl Ord"},
+		{"clone", tAny, "A copy of a value, also of an affine one whose type derives Clone"},
+		{"default", tAny, "The default value of a type with impl Default"},
+		{"into", tAny, "Convert a value to another type, through impl Into or From"},
+		{"from", tAny, "from(value): convert to the type whose impl From takes it"},
+
+		// Iterators; see iter.* for what to do with them
+		{"iter-of", tAny, "A lazy iterator over a list"},
+		{"iter-range", tAny, "iter-range(from, to): a lazy iterator over the integers up to and including to"},
+		{"iter-new", tAny, "iter-new(next, close): an iterator that calls next(iterator) for an Option until it is None, and close() at the end"},
+		{"iter-next", tAny, "The next value of an iterator; raises at the end"},
+		{"next", tAny, "The next value of an iterator; raises at the end"},
+		{"iter-close", tAny, "Close an iterator early, with its file or program"},
+		{"collect", tAny, "All values of an iterator as a list"},
+		{"drain", tAny, "Read an iterator to its end, for its effects"},
+
 		// Streaming I/O
 		{"fs.stream-lines", fn(tStr, tAny), "Stream file lines as lazy iterator"},
 		{"http.stream-lines", fn(tStr, tAny), "Stream HTTP response lines as lazy iterator"},
@@ -372,6 +415,9 @@ func builtinRegistry() []BuiltinEntry {
 		{"io.stdin-lines", fn(tUnit, tAny), "Stream stdin lines as lazy iterator"},
 
 		// String operations
+		{"str.join", tAny, "str.join(xs, sep): the strings in a row with sep between them; also called join"},
+		{"str.split", tAny, "str.split(s, sep): the parts of s between separators; also called split"},
+		{"str.trim", tAny, "Without the white space at both ends; also called trim"},
 		{"str.get", fn(tStr, fn(tInt, tStr)), "Get character at index"},
 		{"str.slc", fn(tStr, fn(tInt, fn(tInt, tStr))), "Substring from start to end index"},
 		{"str.has", fn(tStr, fn(tStr, tBool)), "Check if string contains substring"},
@@ -846,7 +892,8 @@ func typeMatchesPatternDeep(ty, pattern checker.Type) bool {
 // ── Search ──
 
 // SearchEntries filters entries by query. If query contains "->", does
-// type-directed search; otherwise does case-insensitive name search.
+// type-directed search; otherwise it looks for the text in names, then in
+// descriptions, whatever the case.
 func SearchEntries(entries []DocEntry, query string) []DocEntry {
 	if strings.Contains(query, "->") {
 		pattern := ParseTypePattern(query)
@@ -862,16 +909,29 @@ func SearchEntries(entries []DocEntry, query string) []DocEntry {
 	}
 
 	lower := strings.ToLower(query)
-	var results []DocEntry
+	var results, described []DocEntry
 	for _, e := range entries {
 		if strings.Contains(strings.ToLower(e.Name), lower) {
+			results = append(results, e)
+		} else if strings.Contains(strings.ToLower(e.Description), lower) {
+			described = append(described, e)
+		}
+	}
+	return append(results, described...)
+}
+
+// ── Show ──
+
+// ModuleEntries returns the builtins of a library module such as dt.
+func ModuleEntries(entries []DocEntry, module string) []DocEntry {
+	var results []DocEntry
+	for _, e := range entries {
+		if e.Kind == "builtin" && strings.HasPrefix(e.Name, module+".") {
 			results = append(results, e)
 		}
 	}
 	return results
 }
-
-// ── Show ──
 
 // FindEntry finds an entry by exact name.
 func FindEntry(entries []DocEntry, name string) *DocEntry {

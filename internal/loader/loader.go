@@ -117,6 +117,9 @@ func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, er
 		switch d := tl.(type) {
 		case ast.TopUseDecl:
 			imports = true
+			if d.Loc.File != "" {
+				entry.file, _ = filepath.Abs(d.Loc.File)
+			}
 		case ast.TopDefinition:
 			if isBuiltin(d.Name) {
 				// Other files still mean the builtin.
@@ -147,13 +150,13 @@ func (l *linker) link(program *ast.Program, currentDir string) (*ast.Program, er
 			}
 			continue
 		}
-		if err := l.loadModule(useDecl.Path, currentDir); err != nil {
+		if err := l.loadModule(useDecl.Path, entry.file, currentDir); err != nil {
 			return nil, err
 		}
 	}
 
 	// Expand use declarations: importing a type name also imports its constructors
-	expanded, err := l.expandImports(program.TopLevels, l.modulesFor(currentDir))
+	expanded, err := l.expandImports(program.TopLevels, l.modulesFor(entry.file, currentDir))
 	if err != nil {
 		return nil, err
 	}
@@ -252,42 +255,56 @@ func (l *linker) expandImports(topLevels []ast.TopLevel, find func(modPath []str
 	return result, nil
 }
 
-// localModule finds a local module's file for a file in currentDir.
-func (l *linker) localModule(modPath []string, currentDir string) (string, error) {
-	if path, err := ResolveModulePath(modPath, currentDir); err == nil {
-		return path, nil
+// localModule finds a local module's file for the file importer in currentDir.
+// A file never imports itself: test/dates.clk that imports dates means
+// src/dates.clk.
+func (l *linker) localModule(modPath []string, importer, currentDir string) (string, error) {
+	var self string
+	for _, dir := range append([]string{currentDir}, moduleDirs(l.baseDir)...) {
+		if path, err := ResolveModulePath(modPath, dir); err == nil {
+			if path != importer {
+				return path, nil
+			}
+			self = path
+		}
+	}
+	if self != "" {
+		return "", fmt.Errorf("circular import detected: %s imports itself", filepath.Base(self))
 	}
 	return ResolveLocalModule(modPath, l.baseDir)
 }
 
-func (l *linker) modulesFor(currentDir string) func([]string) (string, error) {
-	return func(modPath []string) (string, error) { return l.localModule(modPath, currentDir) }
+func (l *linker) modulesFor(importer, currentDir string) func([]string) (string, error) {
+	return func(modPath []string) (string, error) { return l.localModule(modPath, importer, currentDir) }
 }
 
-// ResolveLocalModule finds a module relative to the entry file's directory,
-// or else to the src/ directory or the root of the project (where clank.pkg
-// is), so that a file under test/ can import what it tests.
-func ResolveLocalModule(modPath []string, baseDir string) (string, error) {
-	path, err := ResolveModulePath(modPath, baseDir)
-	if err == nil {
-		return path, nil
-	}
+// moduleDirs lists where a local module may be: the entry file's directory,
+// then the src/ directory and the root of the project (where clank.pkg is),
+// so that a file under test/ can import what it tests.
+func moduleDirs(baseDir string) []string {
+	dirs := []string{baseDir}
 	if manifest := pkg.FindManifest(baseDir); manifest != "" {
 		root := filepath.Dir(manifest)
-		for _, dir := range []string{filepath.Join(root, "src"), root} {
-			if path, err := ResolveModulePath(modPath, dir); err == nil {
-				return path, nil
-			}
-		}
+		dirs = append(dirs, filepath.Join(root, "src"), root)
 	}
-	return "", err
+	return dirs
 }
 
-func (l *linker) loadModule(modPath []string, currentDir string) error {
+// ResolveLocalModule finds a module in the first of moduleDirs that has it.
+func ResolveLocalModule(modPath []string, baseDir string) (string, error) {
+	for _, dir := range moduleDirs(baseDir) {
+		if path, err := ResolveModulePath(modPath, dir); err == nil {
+			return path, nil
+		}
+	}
+	return ResolveModulePath(modPath, baseDir)
+}
+
+func (l *linker) loadModule(modPath []string, importer, currentDir string) error {
 	// No fallthrough to external packages — those require the `&` sigil.
 	// This keeps local and external namespaces visually distinct at every
 	// call site.
-	absPath, err := l.localModule(modPath, currentDir)
+	absPath, err := l.localModule(modPath, importer, currentDir)
 	if err != nil {
 		return l.enrichNotFound(err, modPath)
 	}
@@ -315,12 +332,12 @@ func (l *linker) loadModule(modPath []string, currentDir string) error {
 
 	tokens, lexErr := lexer.LexNamed(string(source), displayPath(absPath, l.baseDir))
 	if lexErr != nil {
-		return fmt.Errorf("lex error in module '%s': %s", absPath, lexErr.Message)
+		return fmt.Errorf("lex error in module '%s': %d:%d: %s", absPath, lexErr.Location.Line, lexErr.Location.Col, lexErr.Message)
 	}
 
 	program, parseErr := parser.Parse(tokens)
 	if parseErr != nil {
-		return fmt.Errorf("parse error in module '%s': %s", absPath, parseErr.Message)
+		return fmt.Errorf("parse error in module '%s': %d:%d: %s", absPath, parseErr.Location.Line, parseErr.Location.Col, parseErr.Message)
 	}
 
 	// Desugar definition bodies
@@ -371,19 +388,19 @@ func (l *linker) loadModule(modPath []string, currentDir string) error {
 			}
 			continue
 		}
-		if err := l.loadModule(useDecl.Path, modDir); err != nil {
+		if err := l.loadModule(useDecl.Path, absPath, modDir); err != nil {
 			return err
 		}
 	}
 
 	// Expand type imports in this module's use declarations
-	expandedTLs, err := l.expandImports(program.TopLevels, l.modulesFor(modDir))
+	expandedTLs, err := l.expandImports(program.TopLevels, l.modulesFor(absPath, modDir))
 	if err != nil {
 		return err
 	}
 	display := displayPath(absPath, l.baseDir)
 	file := &sourceFile{
-		path: absPath, dir: modDir, label: linkLabel(display), owner: "module '" + display + "'",
+		path: absPath, file: absPath, dir: modDir, label: linkLabel(display), owner: "module '" + display + "'",
 		names: names, tops: expandedTLs,
 	}
 	if err := l.resolveUses(file); err != nil {

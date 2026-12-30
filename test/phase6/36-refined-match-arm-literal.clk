@@ -2,9 +2,9 @@
 # Expected output:
 # ok
 
-zero-check : (x: Int{v == 0}) -> <> String = "ok"
+zero-check : (x: Int{v == 0}) -> <> Str = "ok"
 
-classify : (x: Int) -> <> String =
+classify : (x: Int) -> <> Str =
   match x {
     0 => zero-check(x)
     _ => "other"

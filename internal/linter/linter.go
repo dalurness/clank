@@ -244,6 +244,9 @@ func collectRefs(expr ast.Expr, refs map[string]bool) {
 		for _, f := range e.Fields {
 			collectRefs(f.Value, refs)
 		}
+		if e.Spread != nil {
+			collectRefs(e.Spread, refs)
+		}
 	case ast.ExprRecordUpdate:
 		collectRefs(e.Base, refs)
 		for _, f := range e.Fields {
@@ -402,6 +405,9 @@ func checkUnusedVars(expr ast.Expr, diags *[]LintDiagnostic) {
 	case ast.ExprRecord:
 		for _, f := range e.Fields {
 			checkUnusedVars(f.Value, diags)
+		}
+		if e.Spread != nil {
+			checkUnusedVars(e.Spread, diags)
 		}
 	case ast.ExprRecordUpdate:
 		checkUnusedVars(e.Base, diags)
@@ -720,6 +726,9 @@ func checkShadowedBindings(expr ast.Expr, scope map[string]bool, diags *[]LintDi
 		for _, f := range e.Fields {
 			checkShadowedBindings(f.Value, scope, diags)
 		}
+		if e.Spread != nil {
+			checkShadowedBindings(e.Spread, scope, diags)
+		}
 	case ast.ExprRecordUpdate:
 		checkShadowedBindings(e.Base, scope, diags)
 		for _, f := range e.Fields {
@@ -848,6 +857,9 @@ func checkUnreachableArms(expr ast.Expr, diags *[]LintDiagnostic) {
 	case ast.ExprRecord:
 		for _, f := range e.Fields {
 			checkUnreachableArms(f.Value, diags)
+		}
+		if e.Spread != nil {
+			checkUnreachableArms(e.Spread, diags)
 		}
 	case ast.ExprRecordUpdate:
 		checkUnreachableArms(e.Base, diags)
@@ -982,8 +994,8 @@ func checkBuiltinShadow(program *ast.Program, diags *[]LintDiagnostic) {
 		}
 		if BuiltinNames[def.Name] {
 			*diags = append(*diags, LintDiagnostic{
-				Code:    "W106",
-				Message: fmt.Sprintf("function '%s' shadows builtin '%s' — this may cause infinite recursion when the corresponding operator dispatches to '%s'", def.Name, def.Name, def.Name),
+				Code:     "W106",
+				Message:  fmt.Sprintf("function '%s' shadows builtin '%s': in this file the name means yours", def.Name, def.Name),
 				Location: def.Loc,
 			})
 		}

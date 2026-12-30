@@ -357,6 +357,48 @@ func (s *checkerState) restoreRefinementState(st refinementState) {
 	copy(s.pathConditions, st.paths)
 }
 
+// forgetFacts drops what is known about names, which are bound anew from here
+// on. A fact that only mentions one of them is about the outer variable too.
+func (s *checkerState) forgetFacts(names ...string) {
+	for _, name := range names {
+		delete(s.varRefinements, name)
+		for other, pred := range s.varRefinements {
+			if predMentions(pred, name) {
+				delete(s.varRefinements, other)
+			}
+		}
+		kept := s.pathConditions[:0:0]
+		for _, cond := range s.pathConditions {
+			if !predMentions(cond, name) {
+				kept = append(kept, cond)
+			}
+		}
+		s.pathConditions = kept
+	}
+}
+
+func predMentions(pred, name string) bool {
+	const probe = "\x00"
+	return SubstitutePredVar(pred, name, probe) != SubstitutePredVar(pred, probe, probe)
+}
+
+// paramPredicate is the predicate of a parameter's type in terms of v, the
+// value refined. The parameter's own name means that value as well.
+func paramPredicate(p ast.TypeSigParam) (string, bool) {
+	tr, ok := p.Type.(ast.TypeRefined)
+	if !ok {
+		return "", false
+	}
+	if p.Name == "v" || !predMentions(tr.Predicate, p.Name) {
+		return tr.Predicate, true
+	}
+	pred := SubstitutePredVar(tr.Predicate, p.Name, "v")
+	if strings.Count(pred, "(") == 1 {
+		pred = strings.Trim(pred, "()")
+	}
+	return pred, true
+}
+
 func (s *checkerState) collectAssumptions(targetVar string) []string {
 	assumptions := make([]string, len(s.pathConditions))
 	copy(assumptions, s.pathConditions)
@@ -520,8 +562,8 @@ func (s *checkerState) checkReturnRefinementPerBranch(
 	s.varRefinements = make(map[string]string)
 	s.pathConditions = nil
 	for _, p := range params {
-		if tr, ok := p.Type.(ast.TypeRefined); ok {
-			s.varRefinements[p.Name] = tr.Predicate
+		if pred, ok := paramPredicate(p); ok {
+			s.varRefinements[p.Name] = pred
 		}
 	}
 	s.checkReturnBranches(body, retPred, errors)
@@ -551,7 +593,9 @@ func (s *checkerState) checkReturnBranches(body ast.Expr, retPred string, errors
 		preRef := s.saveRefinementState()
 		for _, arm := range b.Arms {
 			s.restoreRefinementState(preRef)
-			if sok {
+			bound := ast.PatternVars(arm.Pattern)
+			s.forgetFacts(bound...)
+			if sok && !slices.ContainsFunc(bound, func(name string) bool { return predMentions(subjectStr, name) }) {
 				if patPred, ok := patternToPredicate(arm.Pattern, subjectStr); ok {
 					s.pathConditions = append(s.pathConditions, patPred)
 				}
@@ -1583,12 +1627,36 @@ func (s *checkerState) checkTypeNames(te ast.TypeExpr, params map[string]bool) {
 	s.walkTypeNames(te, s.reportTypeNames(params))
 }
 
+// foreignTypeNames are names of basic types in other languages. Taken for
+// type parameters, they would turn off the checks they were written for.
+var foreignTypeNames = map[string]string{
+	"String": "Str", "Integer": "Int", "Boolean": "Bool", "Void": "()",
+	"Float": "Rat", "Double": "Rat", "Number": "Int or Rat",
+	"List": "[T]", "Array": "[T]", "Map": "Dict", "Maybe": "Option",
+}
+
+// isMistakenTypeName reports whether checkTypeNames reported name.
+func (s *checkerState) isMistakenTypeName(name string) bool {
+	written := ast.SourceName(name)
+	_, foreign := foreignTypeNames[written]
+	return foreign || written != "" && written[0] >= 'a' && written[0] <= 'z'
+}
+
 // reportTypeNames is the visit function of checkTypeNames.
 func (s *checkerState) reportTypeNames(params map[string]bool) func(string, int, token.Loc) {
 	return func(name string, args int, loc token.Loc) {
 		written := ast.SourceName(name)
 		if written == "TVar" && args > 0 && !s.knownTypes[name] && !s.importedNames[name] {
 			s.lateErrors = append(s.lateErrors, TypeError{Code: "E313", Message: RemovedNameHint(written), Location: loc})
+			return
+		}
+		if ours, foreign := foreignTypeNames[written]; foreign && !s.knownTypes[name] && !s.importedNames[name] {
+			s.lateErrors = append(s.lateErrors, TypeError{
+				Code:     "E313",
+				Message:  fmt.Sprintf("unknown type '%s'; did you mean %s?", written, ours),
+				Location: loc,
+			})
+			params[name] = true
 			return
 		}
 		if written == "" || written[0] < 'a' || written[0] > 'z' || s.knownTypes[name] || s.importedNames[name] {
@@ -2807,6 +2875,40 @@ func (s *checkerState) resolveConstraintInfo(expr ast.Expr, env *typeEnv) *fnCon
 
 // ── Infer expression type ──
 
+// inferList infers a list literal that is not empty. view is applied to the
+// type of each element before the types are compared.
+func (s *checkerState) inferList(e ast.ExprList, env *typeEnv, errors *[]TypeError,
+	registry map[string][]string, aff *affineCtx, view func(Type) Type) Type {
+	elemType := view(s.inferExpr(e.Elements[0], env, errors, registry, aff))
+	var elemTypes []Type
+	for i := 1; i < len(e.Elements); i++ {
+		et := view(s.inferExpr(e.Elements[i], env, errors, registry, aff))
+		elemTypes = append(elemTypes, et)
+		if !s.sameType(elemType, et) && !numCompatible(elemType, et) {
+			*errors = append(*errors, TypeError{
+				Code: "E306",
+				Message: func() string {
+					got, want := s.showT2(et, elemType)
+					return fmt.Sprintf("list element %d has type %s, expected %s", i+1, got, want)
+				}(),
+				Location: e.Elements[i].ExprLoc(),
+			})
+		}
+	}
+	return TList{Element: s.mergeFnEffects(elemType, elemTypes...)}
+}
+
+// waitArm is the type of one arm of select-wait: what it waits for differs
+// between arms, and so does the value its function takes.
+func waitArm(t Type) Type {
+	if arm, ok := t.(TTuple); ok && len(arm.Elements) == 2 {
+		if f, ok := arm.Elements[1].(TFn); ok {
+			return TTuple{Elements: []Type{TAny, TFn{Param: TAny, Result: f.Result, Effects: f.Effects}}}
+		}
+	}
+	return t
+}
+
 func (s *checkerState) inferExpr(
 	expr ast.Expr, env *typeEnv, errors *[]TypeError,
 	registry map[string][]string, aff *affineCtx,
@@ -2902,11 +3004,14 @@ func (s *checkerState) inferExprType(
 		}
 		preLetRef := s.saveRefinementState()
 		if v, ok := e.Value.(ast.ExprVar); ok {
-			if ref, has := s.varRefinements[v.Name]; has {
+			ref, has := s.varRefinements[v.Name]
+			s.forgetFacts(e.Name)
+			if has && !predMentions(ref, e.Name) {
 				s.varRefinements[e.Name] = ref
 			}
 		} else {
-			if valPredStr, ok := exprToPredString(e.Value); ok {
+			s.forgetFacts(e.Name)
+			if valPredStr, ok := exprToPredString(e.Value); ok && !predMentions(valPredStr, e.Name) {
 				s.pathConditions = append(s.pathConditions, fmt.Sprintf("%s == %s", e.Name, valPredStr))
 			}
 		}
@@ -2965,7 +3070,7 @@ func (s *checkerState) inferExprType(
 		if discardedLoop(e.Then, thenType, e.Else, elseType) {
 			return TAny
 		}
-		if !typeEqual(thenType, elseType) && !numCompatible(thenType, elseType) {
+		if !s.sameType(thenType, elseType) && !numCompatible(thenType, elseType) {
 			*errors = append(*errors, TypeError{
 				Code: "E302",
 				Message: func() string {
@@ -3004,7 +3109,12 @@ func (s *checkerState) inferExprType(
 		// can propagate it via effect-row unification.
 		s.pushEffectScope()
 		s.lambdaParams = append(s.lambdaParams, paramTypes...)
+		outerFacts := s.saveRefinementState()
+		for _, p := range e.Params {
+			s.forgetFacts(p.Name)
+		}
 		retType := s.inferExpr(e.Body, lamEnv, errors, registry, aff)
+		s.restoreRefinementState(outerFacts)
 		s.lambdaParams = s.lambdaParams[:len(s.lambdaParams)-len(paramTypes)]
 		lamScope := s.popEffectScope()
 		if containsBorrow(retType) {
@@ -3097,7 +3207,12 @@ func (s *checkerState) inferExprType(
 				if lam, ok := e.Args[i].(ast.ExprLambda); ok {
 					s.lambdaHint = s.lambdaParamHint(lam, paramTypes[i], builtin)
 				}
-				argType := s.inferExpr(e.Args[i], env, errors, registry, aff)
+				var argType Type
+				if arms, ok := e.Args[i].(ast.ExprList); ok && builtin == "select-wait" && len(arms.Elements) > 0 {
+					argType = s.inferList(arms, env, errors, registry, aff, waitArm)
+				} else {
+					argType = s.inferExpr(e.Args[i], env, errors, registry, aff)
+				}
 				if builtin == "ref-new" {
 					s.widenAll(argType)
 				} else if builtinCallee(e.Args[i], env) == "spawn" {
@@ -3318,7 +3433,9 @@ func (s *checkerState) inferExprType(
 			s.restoreRefinementState(preRef)
 			armEnv := env.extend()
 			s.bindPatternVars(arm.Pattern, armEnv, aff, subjectType)
-			if subjectPredStr != "" {
+			bound := ast.PatternVars(arm.Pattern)
+			s.forgetFacts(bound...)
+			if subjectPredStr != "" && !slices.ContainsFunc(bound, func(name string) bool { return predMentions(subjectPredStr, name) }) {
 				if patPred, ok := patternToPredicate(arm.Pattern, subjectPredStr); ok {
 					s.pathConditions = append(s.pathConditions, patPred)
 				}
@@ -3353,7 +3470,7 @@ func (s *checkerState) inferExprType(
 				resultType, loopDiscarded = TUnit, true
 			} else if s.dynamicBranches[e.Loc] {
 				resultType = TAny
-			} else if !typeEqual(resultType, armType) && !numCompatible(resultType, armType) {
+			} else if !s.sameType(resultType, armType) && !numCompatible(resultType, armType) {
 				*errors = append(*errors, TypeError{
 					Code: "E305",
 					Message: func() string {
@@ -3382,23 +3499,7 @@ func (s *checkerState) inferExprType(
 		if len(e.Elements) == 0 {
 			return TList{Element: TAny}
 		}
-		elemType := s.inferExpr(e.Elements[0], env, errors, registry, aff)
-		var elemTypes []Type
-		for i := 1; i < len(e.Elements); i++ {
-			et := s.inferExpr(e.Elements[i], env, errors, registry, aff)
-			elemTypes = append(elemTypes, et)
-			if !typeEqual(elemType, et) && !numCompatible(elemType, et) {
-				*errors = append(*errors, TypeError{
-					Code: "E306",
-					Message: func() string {
-						got, want := s.showT2(et, elemType)
-						return fmt.Sprintf("list element %d has type %s, expected %s", i+1, got, want)
-					}(),
-					Location: e.Elements[i].ExprLoc(),
-				})
-			}
-		}
-		return TList{Element: s.mergeFnEffects(elemType, elemTypes...)}
+		return s.inferList(e, env, errors, registry, aff, func(t Type) Type { return t })
 
 	case ast.ExprTuple:
 		elems := make([]Type, len(e.Elements))
@@ -3459,7 +3560,12 @@ func (s *checkerState) inferExprType(
 				for _, p := range arm.Params {
 					armEnv.set(p.Name, exprType)
 				}
+				facts := s.saveRefinementState()
+				for _, p := range arm.Params {
+					s.forgetFacts(p.Name)
+				}
 				resultType, resultArm = s.inferExpr(arm.Body, armEnv, errors, registry, aff), arm.Body
+				s.restoreRefinementState(facts)
 			}
 		}
 		s.lambdaParams = append(s.lambdaParams, resultType)
@@ -3497,7 +3603,12 @@ func (s *checkerState) inferExprType(
 			if arm.ResumeName != "" {
 				armEnv.set(arm.ResumeName, TFn{Param: opResult, Result: resultType, Effects: resumeRow})
 			}
+			facts := s.saveRefinementState()
+			for _, p := range arm.Params {
+				s.forgetFacts(p.Name)
+			}
 			armType := s.inferExpr(arm.Body, armEnv, errors, registry, aff)
+			s.restoreRefinementState(facts)
 			armTypes = append(armTypes, armType)
 			switch {
 			case discardedLoop(resultArm, resultType, arm.Body, armType):
@@ -3782,6 +3893,11 @@ func (s *checkerState) inferExprType(
 
 	case ast.ExprFor:
 		collType := s.inferExpr(e.Collection, env, errors, registry, aff)
+		defer s.restoreRefinementState(s.saveRefinementState())
+		s.forgetFacts(ast.PatternVars(e.Bind)...)
+		if e.Fold != nil {
+			s.forgetFacts(e.Fold.Acc)
+		}
 		forEnv := env.extend()
 		var elemType Type = TAny
 		if l, ok := collType.(TList); ok {
@@ -3818,12 +3934,14 @@ func (s *checkerState) inferExprType(
 	case ast.ExprBlock:
 		var lastType Type = TUnit
 		blockEnv := env.extend()
+		defer s.restoreRefinementState(s.saveRefinementState())
 		for _, expr := range e.Exprs {
 			// Handle let bindings without body — add binding to block scope
 			if letExpr, ok := expr.(ast.ExprLet); ok && letExpr.Body == nil {
 				valType := s.inferExpr(letExpr.Value, blockEnv, errors, registry, aff)
 				if letExpr.Name != "_" {
 					blockEnv.set(letExpr.Name, valType)
+					s.forgetFacts(letExpr.Name)
 				}
 				lastType = valType
 				continue
@@ -3831,6 +3949,7 @@ func (s *checkerState) inferExprType(
 			if letPat, ok := expr.(ast.ExprLetPattern); ok && letPat.Body == nil {
 				valType := s.inferExpr(letPat.Value, blockEnv, errors, registry, aff)
 				s.bindPatternVars(letPat.Pattern, blockEnv, aff, valType)
+				s.forgetFacts(ast.PatternVars(letPat.Pattern)...)
 				lastType = valType
 				continue
 			}
@@ -3845,6 +3964,8 @@ func (s *checkerState) inferExprType(
 		}
 		child := env.extend()
 		s.bindPatternVars(e.Pattern, child, aff, valType)
+		defer s.restoreRefinementState(s.saveRefinementState())
+		s.forgetFacts(ast.PatternVars(e.Pattern)...)
 		return s.inferExpr(e.Body, child, errors, registry, aff)
 
 	case ast.ExprInfix, ast.ExprUnary:
@@ -4434,8 +4555,8 @@ func registerBuiltins(env *typeEnv) {
 	env.set("math.abs", NewTFn(TInt, TInt))
 	env.set("math.min", NewTFn(TInt, NewTFn(TInt, TInt)))
 	env.set("math.max", NewTFn(TInt, NewTFn(TInt, TInt)))
-	env.set("math.floor", NewTFn(TInt, TInt))
-	env.set("math.ceil", NewTFn(TInt, TInt))
+	env.set("math.floor", NewTFn(TRat, TInt))
+	env.set("math.ceil", NewTFn(TRat, TInt))
 	env.set("math.sqrt", NewTFn(TRat, TRat))
 	env.set("math.round", NewTFn(TRat, TInt))
 	env.set("math.pow", NewTFn(TInt, NewTFn(TInt, TInt)))
@@ -5012,6 +5133,13 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	for _, tl := range program.TopLevels {
 		switch d := tl.(type) {
 		case ast.TopTypeDecl:
+			if primitiveTypeNames[d.Name] || d.Name == "Self" {
+				errors = append(errors, TypeError{
+					Code:     "E313",
+					Message:  fmt.Sprintf("'%s' is a type of the language itself; choose another name", d.Name),
+					Location: d.Loc,
+				})
+			}
 			s.knownTypes[d.Name] = true
 			for _, v := range d.Variants {
 				s.knownTypes[v.Name] = true
@@ -5421,9 +5549,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			// Refinement info
 			paramPreds := make([]string, len(d.Sig.Params))
 			for i, p := range d.Sig.Params {
-				if tr, ok := p.Type.(ast.TypeRefined); ok {
-					paramPreds[i] = tr.Predicate
-				}
+				paramPreds[i], _ = paramPredicate(p)
 			}
 			var returnPred string
 			if tr, ok := d.Sig.ReturnType.(ast.TypeRefined); ok {
@@ -5482,7 +5608,12 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		s.sigLoc = def.Loc
 
 		bodyVarMapping := s.fnTypeParamVs[def.Name]
-		s.sigTypeParams = bodyVarMapping
+		s.sigTypeParams = make(map[string]Type, len(bodyVarMapping))
+		for name, t := range bodyVarMapping {
+			if !s.isMistakenTypeName(name) {
+				s.sigTypeParams[name] = t
+			}
+		}
 		bodyResolve := func(te ast.TypeExpr) Type {
 			if bodyVarMapping != nil {
 				return resolveTypeWithVars(te, bodyVarMapping, s)
@@ -5497,8 +5628,8 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 				aff.registerAffine(p.Name, def.Loc)
 				affineParams = append(affineParams, p.Name)
 			}
-			if tr, ok := p.Type.(ast.TypeRefined); ok {
-				s.varRefinements[p.Name] = tr.Predicate
+			if pred, ok := paramPredicate(p); ok {
+				s.varRefinements[p.Name] = pred
 			}
 		}
 
@@ -5559,12 +5690,12 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			resolvedBody := s.applyTypeSubst(s.applyRowSubst(bodyType))
 			resolvedExpected := s.applyTypeSubst(s.applyRowSubst(expectedRet))
 			if rb, ok := resolvedBody.(TRecord); ok {
-				if re, ok := resolvedExpected.(TRecord); ok {
+				if re, ok := resolvedExpected.(TRecord); ok && !s.confusesParams(rb, re) {
 					s.unifyRecords(re, rb, &errors, def.Loc)
 					goto afterReturnCheck
 				}
 			}
-			if !typeEqual(bodyType, expectedRet) && !numCompatible(bodyType, expectedRet) {
+			if !s.sameType(bodyType, expectedRet) && !numCompatible(bodyType, expectedRet) {
 				errors = append(errors, TypeError{
 					Code: "E307",
 					Message: func() string {
@@ -5583,6 +5714,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			}
 		}
 	afterReturnCheck:
+		s.checkParamsStayOpen(def.Name, def.Loc, &errors)
 
 		// Return refinement checking
 		if tr, ok := def.Sig.ReturnType.(ast.TypeRefined); ok {

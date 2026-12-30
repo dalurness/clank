@@ -2,6 +2,8 @@
 package lexer
 
 import (
+	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -48,6 +50,9 @@ func LexNamed(source, file string) ([]token.Token, *token.LexError) {
 	}
 	return tokens, nil
 }
+
+// exponentPattern is the exponent of a number, as in 6.02e23.
+var exponentPattern = regexp.MustCompile(`^[eE][+-]?[0-9]+`)
 
 type lexer struct {
 	source     string
@@ -122,6 +127,11 @@ func (l *lexer) lex() ([]token.Token, *token.LexError) {
 
 		start := l.loc()
 
+		// Comments of other languages; no program needs these operators.
+		if rest := l.source[l.pos:]; strings.HasPrefix(rest, "//") || strings.HasPrefix(rest, "-- ") {
+			return nil, l.lexError(fmt.Sprintf("unexpected '%s'; a comment starts with #", rest[:2]), &start)
+		}
+
 		// String literal (with interpolation support)
 		if ch == '"' {
 			l.advance() // opening quote
@@ -139,10 +149,20 @@ func (l *lexer) lex() ([]token.Token, *token.LexError) {
 			for l.pos < len(l.source) && isDigit(l.peek()) {
 				num.WriteByte(l.advance())
 			}
-			if l.peek() == '.' && l.pos+1 < len(l.source) && isDigit(l.source[l.pos+1]) {
+			fraction := l.peek() == '.' && l.pos+1 < len(l.source) && isDigit(l.source[l.pos+1])
+			if fraction {
 				num.WriteByte(l.advance()) // the dot
 				for l.pos < len(l.source) && isDigit(l.peek()) {
 					num.WriteByte(l.advance())
+				}
+			}
+			exponent := exponentPattern.FindString(l.source[l.pos:])
+			for range exponent {
+				num.WriteByte(l.advance())
+			}
+			if fraction || exponent != "" {
+				if _, err := strconv.ParseFloat(num.String(), 64); err != nil {
+					return nil, l.lexError("number too large: "+num.String(), &start)
 				}
 				endLine, endCol := l.endLoc()
 				tokens = append(tokens, token.Token{Tag: token.Rat, Value: num.String(), Loc: token.Loc{Line: start.Line, Col: start.Col, EndLine: endLine, EndCol: endCol}})
