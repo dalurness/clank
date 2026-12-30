@@ -29,18 +29,15 @@ func (vm *VM) builtinFsStreamLines() error {
 	if openErr != nil {
 		return vm.raiseOrTrap("E900", fmt.Sprintf("fs.stream-lines: %v", openErr))
 	}
-	scanner := bufio.NewScanner(f)
+	next := lineReader(f)
 	done := false
 	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
 		if done {
 			return nil
 		}
-		if scanner.Scan() {
-			v := ValStr(scanner.Text())
-			return &v
-		}
-		done = true
-		return nil
+		v := next(vm)
+		done = v == nil && vm.iterErr == nil
+		return v
 	}, func() {
 		done = true
 		f.Close()

@@ -3,7 +3,10 @@ package clank_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -178,6 +181,16 @@ main : () -> <io, async, exn> () = {
   print(show(map(collect(proc.stream("head -c 200000 /dev/zero | tr '\\0' x; echo; echo end")), str.len)))
 }
 `, "[a, , b]\n[200000, 3]")
+}
+
+func TestFileLinesOfAnyLength(t *testing.T) {
+	path := filepath.ToSlash(filepath.Join(t.TempDir(), "long.txt"))
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 200000)+"\r\n\nend"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	expectOutput(t, `
+main : () -> <io, async, exn> () = print(show(map(collect(fs.stream-lines("`+path+`")), str.len)))
+`, "[200000, 0, 3]")
 }
 
 // Killing a shell leaves the programs it started running, with its output.
