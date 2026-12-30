@@ -2875,6 +2875,40 @@ func (s *checkerState) resolveConstraintInfo(expr ast.Expr, env *typeEnv) *fnCon
 
 // ── Infer expression type ──
 
+// inferList infers a list literal that is not empty. view is applied to the
+// type of each element before the types are compared.
+func (s *checkerState) inferList(e ast.ExprList, env *typeEnv, errors *[]TypeError,
+	registry map[string][]string, aff *affineCtx, view func(Type) Type) Type {
+	elemType := view(s.inferExpr(e.Elements[0], env, errors, registry, aff))
+	var elemTypes []Type
+	for i := 1; i < len(e.Elements); i++ {
+		et := view(s.inferExpr(e.Elements[i], env, errors, registry, aff))
+		elemTypes = append(elemTypes, et)
+		if !s.sameType(elemType, et) && !numCompatible(elemType, et) {
+			*errors = append(*errors, TypeError{
+				Code: "E306",
+				Message: func() string {
+					got, want := s.showT2(et, elemType)
+					return fmt.Sprintf("list element %d has type %s, expected %s", i+1, got, want)
+				}(),
+				Location: e.Elements[i].ExprLoc(),
+			})
+		}
+	}
+	return TList{Element: s.mergeFnEffects(elemType, elemTypes...)}
+}
+
+// waitArm is the type of one arm of select-wait: what it waits for differs
+// between arms, and so does the value its function takes.
+func waitArm(t Type) Type {
+	if arm, ok := t.(TTuple); ok && len(arm.Elements) == 2 {
+		if f, ok := arm.Elements[1].(TFn); ok {
+			return TTuple{Elements: []Type{TAny, TFn{Param: TAny, Result: f.Result, Effects: f.Effects}}}
+		}
+	}
+	return t
+}
+
 func (s *checkerState) inferExpr(
 	expr ast.Expr, env *typeEnv, errors *[]TypeError,
 	registry map[string][]string, aff *affineCtx,
@@ -3173,7 +3207,12 @@ func (s *checkerState) inferExprType(
 				if lam, ok := e.Args[i].(ast.ExprLambda); ok {
 					s.lambdaHint = s.lambdaParamHint(lam, paramTypes[i], builtin)
 				}
-				argType := s.inferExpr(e.Args[i], env, errors, registry, aff)
+				var argType Type
+				if arms, ok := e.Args[i].(ast.ExprList); ok && builtin == "select-wait" && len(arms.Elements) > 0 {
+					argType = s.inferList(arms, env, errors, registry, aff, waitArm)
+				} else {
+					argType = s.inferExpr(e.Args[i], env, errors, registry, aff)
+				}
 				if builtin == "ref-new" {
 					s.widenAll(argType)
 				} else if builtinCallee(e.Args[i], env) == "spawn" {
@@ -3460,23 +3499,7 @@ func (s *checkerState) inferExprType(
 		if len(e.Elements) == 0 {
 			return TList{Element: TAny}
 		}
-		elemType := s.inferExpr(e.Elements[0], env, errors, registry, aff)
-		var elemTypes []Type
-		for i := 1; i < len(e.Elements); i++ {
-			et := s.inferExpr(e.Elements[i], env, errors, registry, aff)
-			elemTypes = append(elemTypes, et)
-			if !s.sameType(elemType, et) && !numCompatible(elemType, et) {
-				*errors = append(*errors, TypeError{
-					Code: "E306",
-					Message: func() string {
-						got, want := s.showT2(et, elemType)
-						return fmt.Sprintf("list element %d has type %s, expected %s", i+1, got, want)
-					}(),
-					Location: e.Elements[i].ExprLoc(),
-				})
-			}
-		}
-		return TList{Element: s.mergeFnEffects(elemType, elemTypes...)}
+		return s.inferList(e, env, errors, registry, aff, func(t Type) Type { return t })
 
 	case ast.ExprTuple:
 		elems := make([]Type, len(e.Elements))
@@ -4532,8 +4555,8 @@ func registerBuiltins(env *typeEnv) {
 	env.set("math.abs", NewTFn(TInt, TInt))
 	env.set("math.min", NewTFn(TInt, NewTFn(TInt, TInt)))
 	env.set("math.max", NewTFn(TInt, NewTFn(TInt, TInt)))
-	env.set("math.floor", NewTFn(TInt, TInt))
-	env.set("math.ceil", NewTFn(TInt, TInt))
+	env.set("math.floor", NewTFn(TRat, TInt))
+	env.set("math.ceil", NewTFn(TRat, TInt))
 	env.set("math.sqrt", NewTFn(TRat, TRat))
 	env.set("math.round", NewTFn(TRat, TInt))
 	env.set("math.pow", NewTFn(TInt, NewTFn(TInt, TInt)))
@@ -5110,6 +5133,13 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	for _, tl := range program.TopLevels {
 		switch d := tl.(type) {
 		case ast.TopTypeDecl:
+			if primitiveTypeNames[d.Name] || d.Name == "Self" {
+				errors = append(errors, TypeError{
+					Code:     "E313",
+					Message:  fmt.Sprintf("'%s' is a type of the language itself; choose another name", d.Name),
+					Location: d.Loc,
+				})
+			}
 			s.knownTypes[d.Name] = true
 			for _, v := range d.Variants {
 				s.knownTypes[v.Name] = true

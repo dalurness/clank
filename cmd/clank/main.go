@@ -1341,6 +1341,14 @@ func cmdDoc(args []string, jsonOut bool, rawArgs []string) int {
 
 	resolved, err := doc.ResolveTarget(target, baseDir, fetcher)
 	if err != nil {
+		// Not a library: `clank doc dt` and `clank doc sleep` mean the builtins.
+		builtins := doc.GetBuiltinEntries()
+		if mode == "list" && doc.FindEntry(builtins, target) != nil {
+			return docShow(target, builtins, jsonOut)
+		}
+		if module := doc.ModuleEntries(builtins, target); mode == "list" && len(module) > 0 {
+			return printDocList(module, doc.ResolveResult{Label: target, Kind: "builtin"}, jsonOut)
+		}
 		return docError(jsonOut, err)
 	}
 
@@ -1418,7 +1426,10 @@ func docList(entries []doc.DocEntry, resolved doc.ResolveResult, jsonOut bool) i
 		}
 		listed = append(listed, e)
 	}
+	return printDocList(listed, resolved, jsonOut)
+}
 
+func printDocList(listed []doc.DocEntry, resolved doc.ResolveResult, jsonOut bool) int {
 	if jsonOut {
 		data := make([]map[string]interface{}, len(listed))
 		for i, e := range listed {
@@ -1439,7 +1450,7 @@ func docList(entries []doc.DocEntry, resolved doc.ResolveResult, jsonOut bool) i
 	}
 
 	if len(listed) == 0 {
-		fmt.Printf("No public entries in %s\n", resolved.Label)
+		fmt.Printf("No public entries in %s\nFor the standard library: clank doc search <text>, clank doc show <name>, clank doc <module> (such as dt)\n", resolved.Label)
 		return 0
 	}
 	fmt.Printf("%s (%d entries)\n", resolved.Label, len(listed))

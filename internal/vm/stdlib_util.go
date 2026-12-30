@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"math/big"
 	"math/rand/v2"
 	"net/url"
 	"os"
@@ -84,6 +85,9 @@ var utilBuiltins = map[string]NativeFunc{
 			return ValStr(s), nil
 		}
 		s := strconv.FormatFloat(n, 'f', digits, 64)
+		if exact := new(big.Rat).SetFloat64(n); exact != nil {
+			s = exact.FloatString(digits) // halves away from zero, as math.round
+		}
 		if strings.Trim(s, "-0.") == "" {
 			s = strings.TrimPrefix(s, "-") // no negative zero
 		}

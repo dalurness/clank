@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"math"
+	"os/exec"
 	"sync/atomic"
 	"time"
 )
@@ -157,12 +158,17 @@ func (vm *VM) lockIterator(iter *IteratorState) error {
 	}
 }
 
-// runCommand waits for run, which runs a command made with ctx. Cancelling
-// ctx kills the command, but programs it started may keep its output open:
-// those are not waited for.
-func runCommand(ctx context.Context, run func() error) error {
+// runCommand waits for run, which runs a command made by vm.command. When
+// the task is cancelled the command is killed; a daemon it started may still
+// keep its output open, which is not waited for.
+func (vm *VM) runCommand(cmd *exec.Cmd, run func() error) error {
+	ctx := vm.ctx
 	done := make(chan error, 1)
-	go func() { done <- run() }()
+	go func() {
+		err := run()
+		vm.forgetCommand(cmd)
+		done <- err
+	}()
 	select {
 	case err := <-done:
 		return err

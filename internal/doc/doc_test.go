@@ -2,6 +2,7 @@ package doc
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/dalurness/clank/internal/ast"
@@ -387,5 +388,30 @@ func TestSignaturesShowUppercaseVariables(t *testing.T) {
 	}
 	if FindEntry(SearchEntries(entries, "[A] -> (A -> Bool) -> [A]"), "filter") == nil {
 		t.Error("a pattern written as signatures are shown should find filter")
+	}
+}
+
+func TestEveryBuiltinIsDocumented(t *testing.T) {
+	documented := map[string]bool{}
+	for _, b := range builtinRegistry() {
+		if b.Description == "" {
+			t.Errorf("%s has no description", b.Name)
+		}
+		documented[b.Name] = true
+	}
+	for name := range checker.BuiltinTypes() {
+		if !documented[name] && name != "async" && !strings.HasPrefix(name, "__") {
+			t.Errorf("%s has no entry in builtinRegistry", name)
+		}
+	}
+}
+
+func TestSearchFindsDescriptions(t *testing.T) {
+	results := SearchEntries(GetBuiltinEntries(), "millisecond")
+	if FindEntry(results, "sleep") == nil {
+		t.Errorf("sleep not found: %v", results)
+	}
+	if results := SearchEntries(GetBuiltinEntries(), "sleep"); results[0].Name != "sleep" {
+		t.Errorf("names should come first, got %s", results[0].Name)
 	}
 }

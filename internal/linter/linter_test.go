@@ -326,7 +326,7 @@ func TestW106_BuiltinShadow(t *testing.T) {
 
 	found := false
 	for _, d := range diags {
-		if d.Code == "W106" && d.Message == "function 'add' shadows builtin 'add' — this may cause infinite recursion when the corresponding operator dispatches to 'add'" {
+		if d.Code == "W106" && d.Message == "function 'add' shadows builtin 'add': in this file the name means yours" {
 			found = true
 		}
 	}

@@ -9,8 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -129,18 +127,15 @@ func (vm *VM) builtinProcStream() error {
 	if err != nil {
 		return err
 	}
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(vm.ctx, "cmd", "/C", cmdStr)
-	} else {
-		cmd = exec.CommandContext(vm.ctx, "sh", "-c", cmdStr)
-	}
+	cmd := vm.shell(cmdStr)
 	vm.limit.use()
 	stdout, pipeErr := cmd.StdoutPipe()
 	if pipeErr != nil {
+		vm.forgetCommand(cmd)
 		return vm.raiseOrTrap("E903", fmt.Sprintf("proc.stream: %v", pipeErr))
 	}
 	if startErr := cmd.Start(); startErr != nil {
+		vm.forgetCommand(cmd)
 		return vm.raiseOrTrap("E903", fmt.Sprintf("proc.stream: %v", startErr))
 	}
 	next := lineReader(stdout)
@@ -157,10 +152,11 @@ func (vm *VM) builtinProcStream() error {
 			// short-circuited mid-stream: stop the process, don't wait for it
 			done = true
 			if cmd.Process != nil {
-				cmd.Process.Kill()
+				killTree(cmd.Process)
 			}
 		}
 		cmd.Wait()
+		vm.forgetCommand(cmd)
 	}))
 	return nil
 }

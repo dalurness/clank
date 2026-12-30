@@ -289,7 +289,6 @@ func (p *parser) parseTestDecl() ast.TopLevel {
 	return ast.TopTestDecl{Name: nameTok.Value, Body: body, Loc: loc}
 }
 
-
 // ── Type declaration ──
 
 func (p *parser) parseTypeDecl(pub bool) ast.TopLevel {
@@ -969,7 +968,6 @@ func (p *parser) parseExprSeq(atEnd func() bool) ast.Expr {
 	return ast.ExprLet{Name: "_", Value: expr, Body: rest, Loc: expr.ExprLoc()}
 }
 
-
 func (p *parser) atBodyEnd() bool {
 	if p.at(token.EOF) {
 		return true
@@ -1059,6 +1057,9 @@ func (p *parser) parseLet() ast.Expr {
 		return ast.ExprLetPattern{Pattern: pattern, Value: value, Body: body, Loc: loc}
 	}
 	name := p.expect(token.Ident).Value
+	if p.at(token.Delim, ":") {
+		p.fail("let takes no type, as the type is inferred: let " + name + " = ...")
+	}
 	p.expect(token.Op, "=")
 	value := p.parseExpr()
 	var body ast.Expr
@@ -1067,6 +1068,15 @@ func (p *parser) parseLet() ast.Expr {
 		body = p.parseExpr()
 	}
 	return ast.ExprLet{Name: name, Value: value, Body: body, Loc: loc}
+}
+
+// plainName reads the name that what gives a value, and explains that a
+// pattern can't stand there.
+func (p *parser) plainName(what string) string {
+	if p.at(token.Delim, "(") || p.at(token.Delim, "[") || p.at(token.Delim, "{") {
+		p.fail(what + " takes a plain name here, not a pattern: name the value and take it apart in the body, as in let (a, b) = pair")
+	}
+	return p.expect(token.Ident).Value
 }
 
 // patternAhead reports whether the upcoming name starts a longer pattern, as
@@ -1276,7 +1286,7 @@ func (p *parser) parseFor() ast.Expr {
 	var fold *ast.FoldClause
 	if p.at(token.Ident) && p.peek().Value == "fold" {
 		p.advance()
-		acc := p.expect(token.Ident).Value
+		acc := p.plainName("fold")
 		p.expect(token.Op, "=")
 		init := p.parsePipeExpr()
 		fold = &ast.FoldClause{Acc: acc, Init: init}
@@ -1710,7 +1720,7 @@ func (p *parser) parseAtom() ast.Expr {
 		var params []ast.Param
 		if !p.at(token.Delim, ")") {
 			for {
-				name := p.expect(token.Ident).Value
+				name := p.plainName("fn")
 				var ty ast.TypeExpr
 				if p.at(token.Delim, ":") {
 					p.advance()
@@ -1894,10 +1904,10 @@ func (p *parser) parseStringInterp(accumulated ast.Expr) ast.Expr {
 
 		// Chain: accumulated ++ show(expr)
 		accumulated = ast.ExprInfix{
-			Op:   "++",
-			Left: accumulated,
+			Op:    "++",
+			Left:  accumulated,
 			Right: showExpr,
-			Loc:  loc,
+			Loc:   loc,
 		}
 
 		// If there's a trailing Str segment, chain it too

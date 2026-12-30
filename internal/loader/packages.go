@@ -412,6 +412,7 @@ func (p *loadedPackage) moduleFile(modPath []string, fromFile string) string {
 // sourceFile is one file on its way into the linked program.
 type sourceFile struct {
 	path  string            // empty for the entry file
+	file  string            // the file itself, if known; unlike path, the entry file's too
 	dir   string            // where its local imports are resolved from
 	label string            // prefix of its private linked names
 	owner string            // who it belongs to, for messages
@@ -459,7 +460,7 @@ func (l *linker) resolveUses(f *sourceFile) error {
 			path := f.own.moduleFile(use.Path, f.path)
 			u.pubs, u.funcs, u.types = l.pubMap[path], f.own.fileFuncs[path], l.typeNames[path]
 		default:
-			path, err := l.localModule(use.Path, f.dir)
+			path, err := l.localModule(use.Path, f.file, f.dir)
 			if err != nil {
 				return err
 			}
