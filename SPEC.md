@@ -39,7 +39,8 @@ definition  = ['pub'] ident ':' type-sig '=' expr ;
 type-sig    = '(' params ')' '->' effect-ann type-expr ;
 
 type-decl   = ['pub'] ['affine'] 'type' ident [type-params] '=' variant { '|' variant }
-              ['deriving' '(' ident { ',' ident } ')'] ;
+              ['deriving' '(' ident { ',' ident } ')']
+            | ['pub'] 'type' ident [type-params] '=' '{' ident ':' type-expr { ',' ident ':' type-expr } '}' ;
 variant     = ident ['(' type-expr { ',' type-expr } ')'] ;
 
 effect-decl = ['pub'] 'effect' ident '{' { op-sig } '}' ;
@@ -95,7 +96,8 @@ Every function type includes an effect annotation: `T -> <effects> U`.
 ```
 <>              -- pure
 <io>            -- I/O (print, fs, http, proc, env)
-<exn>           -- may raise
+<exn>           -- may raise, any type
+<exn[Str]>      -- may raise, but only a Str
 <async>         -- async operations (spawn, await, channels)
 ```
 
@@ -140,6 +142,12 @@ both. Rules worth knowing:
   raise inside it becomes a 500 response.
 - Not tracked: a function that has become an `Any` value, for example one read
   out of an `Option` by an unannotated lambda.
+- `exn[T]` names the type raised. The body may then raise nothing else (E401),
+  and `e` in a handler's `raise e` arm has type `T`; under a plain `exn` it can
+  be anything. Awaiting a failed task raises the text of its error, a `Str`.
+  Library functions raise `Str` messages, so `<io, exn[Str]>` fits
+  a function that calls `fs.read`. Runtime errors that no row shows, such as
+  division by zero, reach a `raise` arm as a `Str` whatever `T` is.
 - A name in a row must be a built-in effect, a declared or imported one, or an
   uppercase variable; anything else is error **E402**.
 
@@ -197,6 +205,18 @@ rec.name                        -- access
 {age: 31, ..rec}                -- spread (new record, override age)
 ```
 
+`type` gives a record type a name, with type parameters if needed:
+```
+type User = {name: Str, age: Int}
+type Page<T> = {items: [T], next: Option<Int>}
+older : (u: User) -> <> User = {age: u.age + 1, ..u}
+```
+The name is only an abbreviation: any record with exactly those fields is a
+`User`, built with a plain literal and never with `User(...)`. For the same
+reason it takes no `deriving` and can't have an `impl` of its own (E206). A
+type that contains itself needs a constructor: `type Tree = Tree({kids: [Tree]})`
+(E315).
+
 A library function's name always wins over a field: in `let str = {len: 3}`,
 `str.len` is still the string function. The checker reports the clash (E312)
 so you can rename the variable; a local such as `json` or `env` that is not a
@@ -251,10 +271,11 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 - **1:1 file mapping**: `math/stats.clk` → `mod math.stats`
 - **Unqualified import**: `use foo (x, y)` — call as `x()`, `y()`
 - **Qualified import**: `use foo` — call as `foo.x()`, `foo.y()`
+- **Types of a module**: after `use foo`, write `foo.Account` in signatures and types; effects and interfaces work the same way (`<foo.audit>`, `impl foo.Label for Box`)
 - **Aliased import**: `use foo as f` — call as `f.x()`, `f.y()`; `use foo (x as z)` — call as `z()`
 - **Importing a type** automatically includes its constructors, importing an effect its operations, and importing an interface its methods
 - **Visibility**: private by default, `pub` to export
-- **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it
+- **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it. A file may declare its own `Result`, `Ok` or `Err`, which then differs from the built-in one in that file and in files that use it
 - **Type parameters**: an uppercase name in a signature that is no type of the file, of a module it uses or of the library is a type parameter (`T`, `Elem`). A lowercase name in a function signature that is no type is error **E313**
 - **Duplicates**: defining a function, type, constructor or effect operation twice in one file is error **E309**
 - **Builtins need no import**: `print`, `show`, `map`, `filter`, etc. and all `std.*` modules are always available
@@ -436,12 +457,15 @@ Refs are mutable reference cells that tasks can share. Changes to a ref take tur
 
 ### Common Types
 
-`Option` and `Ordering` are built in: construct them and match on them without declaring them.
+`Option`, `Result` and `Ordering` are built in: construct them and match on them without declaring them.
 
 ```
 type Option<A> = Some(A) | None
+type Result<T, E> = Ok(T) | Err(E)
 type Ordering = Lt | Eq_ | Gt
 ```
+
+The library itself never returns a `Result`: it returns an `Option` or raises. See Error Handling for turning a raise into a `Result`.
 
 Functions that return `Option`: `dict.get`, `json.get`, `env.get`, `col.nth`, `col.find`, `iter.find`, `iter.first`, `iter.last`, `iter.nth`, `iter.min`, `iter.max`, `str.int`, `str.rat`, `cli.get`, `cli.pos`, `try-recv`, `recv-opt`. Unwrap the result before using it: `col.nth(xs, 0) + 1` is a type error. By contrast `head`, `get`, `str.get`, `col.min` and `col.max` stop the program when there is no such element, and `str.idx`/`str.ridx` return -1.
 
@@ -458,6 +482,14 @@ safe-div : (n: Int, d: Int) -> <> Option<Int> =
     return x -> Some(x),
     raise _ resume _ -> None
   }
+
+# Any failure as a Result, keeping the type of the error
+attempt : (f: () -> <exn[E], F> T) -> <F> Result<T, E> =
+  handle f() {
+    return x -> Ok(x),
+    raise e resume _ -> Err(e)
+  }
+# attempt(fn() => fs.read(path)) : Result<Str, Str>
 
 # HTTP with error recovery
 fetch : (url: Str) -> <io> Str =

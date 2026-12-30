@@ -381,6 +381,7 @@ type Compiler struct {
 	wordIDs      map[string]int
 	wordParams   map[string]int // top-level word name → declared param count
 	unionVariants map[string][]string // type name → its variant names
+	recordTypes  map[string]bool // names that stand for a record type
 	nextWordID   int
 	lambdaBodies []deferredLambda
 	owner        string // definition being compiled
@@ -402,8 +403,10 @@ func NewCompiler() *Compiler {
 		wordParams:           make(map[string]int),
 		unionVariants: map[string][]string{
 			"Option":   {"Some", "None"},
+			"Result":   {"Ok", "Err"},
 			"Ordering": {"Lt", "Eq_", "Gt"},
 		},
+		recordTypes:          make(map[string]bool),
 		nextWordID:           firstUserWordID,
 		variantInfos:         make(map[string]variantInfo),
 		effectOps:            make(map[string]int),
@@ -497,12 +500,12 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 	// Pre-register built-in effect operations
 	c.effectOps["raise"] = 1
 
-	// Register built-in Option and Ordering variants. Some carries one
+	// Register built-in Option, Ordering and Result variants. Some carries one
 	// payload so Some(x) is constructible without a user Option decl.
 	for _, v := range []struct {
 		name  string
 		arity int
-	}{{"None", 0}, {"Some", 1}, {"Lt", 0}, {"Eq_", 0}, {"Gt", 0}} {
+	}{{"None", 0}, {"Some", 1}, {"Lt", 0}, {"Eq_", 0}, {"Gt", 0}, {"Ok", 1}, {"Err", 1}} {
 		if _, exists := c.variantInfos[v.name]; !exists {
 			tag := c.nextVarTag
 			c.nextVarTag++
@@ -518,7 +521,9 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 	c.registerBuiltinImpls()
 
 	for _, tl := range program.TopLevels {
-		if t, ok := tl.(ast.TopTypeDecl); ok {
+		if t, ok := tl.(ast.TopTypeDecl); ok && t.Record != nil {
+			c.recordTypes[t.Name] = true
+		} else if ok {
 			variants := make([]string, len(t.Variants))
 			for i, v := range t.Variants {
 				variants[i] = v.Name
@@ -558,6 +563,10 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 	}
 }
 
+func isBuiltinResult(t ast.TopTypeDecl) bool {
+	return t.Name == "Result" && len(t.Variants) == 2 && t.Variants[0].Name == "Ok" && t.Variants[1].Name == "Err"
+}
+
 func (c *Compiler) firstPass(tl ast.TopLevel) {
 	switch t := tl.(type) {
 	case ast.TopDefinition:
@@ -570,6 +579,11 @@ func (c *Compiler) firstPass(tl ast.TopLevel) {
 		c.wordParams[t.Name] = len(t.Sig.Params)
 	case ast.TopTypeDecl:
 		for _, v := range t.Variants {
+			if (v.Name == "Ok" || v.Name == "Err") && !isBuiltinResult(t) {
+				// Tags decide the derived order, so a type of the program's
+				// own takes none from the built-in Result.
+				delete(c.variantInfos, v.Name)
+			}
 			if existing, ok := c.variantInfos[v.Name]; ok {
 				// Reuse existing tag, update arity from user definition
 				c.variantInfos[v.Name] = variantInfo{tag: existing.tag, arity: len(v.Fields)}
@@ -1587,6 +1601,9 @@ func (c *Compiler) implWordName(method, typeTag string) string {
 func (c *Compiler) typeExprToTag(te ast.TypeExpr) string {
 	switch t := te.(type) {
 	case ast.TypeName:
+		if c.recordTypes[t.Name] {
+			return "Record"
+		}
 		return t.Name
 	case ast.TypeList:
 		return "List"
@@ -1595,6 +1612,9 @@ func (c *Compiler) typeExprToTag(te ast.TypeExpr) string {
 	case ast.TypeRecord:
 		return "Record"
 	case ast.TypeGeneric:
+		if c.recordTypes[t.Name] {
+			return "Record"
+		}
 		return t.Name
 	default:
 		return "?"

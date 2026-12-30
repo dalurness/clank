@@ -179,6 +179,9 @@ func collectRefs(expr ast.Expr, refs map[string]bool) {
 			collectRefs(arm.Body, refs)
 		}
 	case ast.ExprLambda:
+		for _, p := range e.Params {
+			collectTypeRefs(p.Type, refs)
+		}
 		collectRefs(e.Body, refs)
 	case ast.ExprApply:
 		collectRefs(e.Fn, refs)
@@ -461,14 +464,35 @@ func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 		case ast.TopImplBlock:
 			allRefs[tl.Interface] = true
 			collectTypeRefs(tl.ForType, allRefs)
+			for _, a := range tl.TypeArgs {
+				collectTypeRefs(a, allRefs)
+			}
+			for _, c := range tl.Constraints {
+				allRefs[c.Interface] = true
+			}
 			for _, m := range tl.Methods {
 				collectRefs(m.Body, allRefs)
 			}
 		case ast.TopTypeDecl:
+			collectTypeRefs(tl.Record, allRefs)
 			for _, v := range tl.Variants {
 				for _, f := range v.Fields {
 					collectTypeRefs(f, allRefs)
 				}
+			}
+		case ast.TopEffectAlias:
+			collectEffectRefs(tl.Effects, allRefs)
+			collectEffectRefs(tl.Subtracted, allRefs)
+		case ast.TopEffectDecl:
+			for _, op := range tl.Ops {
+				collectSigRefs(op.Sig, allRefs)
+			}
+		case ast.TopInterfaceDecl:
+			for _, name := range tl.Supers {
+				allRefs[name] = true
+			}
+			for _, m := range tl.Methods {
+				collectSigRefs(m.Sig, allRefs)
 			}
 		}
 	}
@@ -476,15 +500,9 @@ func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 	// Collect type refs from signatures
 	for _, tl := range program.TopLevels {
 		if def, ok := tl.(ast.TopDefinition); ok {
-			for _, p := range def.Sig.Params {
-				collectTypeRefs(p.Type, allRefs)
-			}
-			collectTypeRefs(def.Sig.ReturnType, allRefs)
+			collectSigRefs(def.Sig, allRefs)
 			for _, c := range def.Constraints {
 				allRefs[c.Interface] = true
-			}
-			for _, e := range def.Sig.Effects {
-				allRefs[e.Name] = true
 			}
 		}
 	}
@@ -511,6 +529,25 @@ func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 	}
 }
 
+func collectSigRefs(sig ast.TypeSig, refs map[string]bool) {
+	for _, p := range sig.Params {
+		collectTypeRefs(p.Type, refs)
+	}
+	collectTypeRefs(sig.ReturnType, refs)
+	collectEffectRefs(sig.Effects, refs)
+	collectEffectRefs(sig.Subtracted, refs)
+}
+
+func collectEffectRefs(row []ast.EffectRef, refs map[string]bool) {
+	for _, e := range row {
+		refs[e.Name] = true
+		collectTypeRefs(e.Raises, refs)
+		for _, a := range e.Args {
+			collectTypeRefs(a, refs)
+		}
+	}
+}
+
 func collectTypeRefs(te ast.TypeExpr, refs map[string]bool) {
 	if te == nil {
 		return
@@ -525,6 +562,8 @@ func collectTypeRefs(te ast.TypeExpr, refs map[string]bool) {
 			collectTypeRefs(el, refs)
 		}
 	case ast.TypeFn:
+		collectEffectRefs(t.Effects, refs)
+		collectEffectRefs(t.Subtracted, refs)
 		collectTypeRefs(t.Param, refs)
 		collectTypeRefs(t.Result, refs)
 	case ast.TypeGeneric:
