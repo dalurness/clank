@@ -232,6 +232,7 @@ main : () -> <io> () = {
 		"plain callback": {"r : (f: () -> <exn[ParseErr]> Int) -> <exn> Int = f()\nh : () -> <exn> Int = 1\ng : () -> <exn> Int = r(h)", []string{"E304"}},
 		"interface": {"interface Go { go : (Self) -> <exn[Str]> Int }\nimpl Go for ParseErr { go = fn(e) => raise(e) }",
 			[]string{"E401", "method 'go' of interface Go declares exn[Str]"}},
+		"lowercase":  {`f : () -> <exn[t]> Int = raise(1)`, []string{"E313", "write T"}},
 		"undeclared": {`f : () -> <> Int = raise("x")`, []string{"E401", "'exn' not declared"}},
 	} {
 		t.Run(name, func(t *testing.T) {

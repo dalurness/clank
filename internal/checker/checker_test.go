@@ -1018,7 +1018,7 @@ func TestShowT2AppliesSubstitution(t *testing.T) {
 }
 
 func TestShowT2RenamesUnresolvedVars(t *testing.T) {
-	// Unresolved vars are renamed a, b, ... consistently across the pair.
+	// Unresolved vars are renamed A, B, ... consistently across the pair.
 	s := &checkerState{
 		typeSubst: make(map[int]Type),
 		rowSubst:  make(map[int]*rowSubstEntry),
@@ -1026,10 +1026,10 @@ func TestShowT2RenamesUnresolvedVars(t *testing.T) {
 	fn := TFn{Param: TVar{ID: 501}, Result: TVar{ID: 502}}
 	lst := TList{Element: TVar{ID: 501}}
 	want, got := s.showT2(fn, lst)
-	if want != "(a -> b)" {
-		t.Errorf("expected (a -> b), got %s", want)
+	if want != "(A -> B)" {
+		t.Errorf("expected (A -> B), got %s", want)
 	}
-	if got != "[a]" {
-		t.Errorf("expected [a] (sharing 'a' with the fn param), got %s", got)
+	if got != "[A]" {
+		t.Errorf("expected [A] (sharing 'A' with the fn param), got %s", got)
 	}
 }

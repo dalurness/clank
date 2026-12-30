@@ -2,7 +2,7 @@
 # anchoring [.., last], a rest in the middle, and nested patterns
 # (literals, tuples, variants) inside list elements.
 
-type Option<a> = Some(a) | None
+type Option<A> = Some(A) | None
 
 sum : (xs: [Int]) -> <> Int =
   match xs {

@@ -105,10 +105,10 @@ Built-in effects: `io`, `exn`, `async`. User-defined via `effect Name { op : T -
 
 Effect rows are **inferred and enforced**, not decorative. Builtins carry
 their rows (`print : Str -> <io> ()`, `fs.read : Str -> <io, exn> Str`,
-`spawn : (() -> <e> a) -> <e, async> Future[a]`), and a function's declared
+`spawn : (() -> <E> A) -> <E, async> Future<A>`), and a function's declared
 row must cover every effect its body performs — directly, transitively
 through calls, or through a callback. Higher-order functions are
-effect-polymorphic: `map : ([a], (a -> <e> b)) -> <e> [b]` propagates the
+effect-polymorphic: `map : ([A], (A) -> <E> B) -> <E> [B]` propagates the
 callback's effect. Declaring more effects than you perform is allowed
 (`<> ⊆ <io>`); performing an undeclared effect is error **E401**. A `handle`
 with an arm for every operation of an effect discharges that effect from the
@@ -221,12 +221,18 @@ so you can rename the variable; a local such as `json` or `env` that is not a
 record with that field causes no trouble. Reading a field of a value that is
 not a record is error E301.
 
+A record type is closed: passing a record with other fields is error E303. End
+it with `| R` to accept any further fields and keep them in the result:
+`older : (p: {age: Int | R}) -> <> {age: Int | R} = {age: p.age + 1, ..p}`.
+
 ### 3.3 Interfaces & Deriving
 ```
 interface Show { show : (Self) -> Str }
 impl Show for MyType { show = fn(self) => ... }
 type Color = Red | Green | Blue deriving (Show, Eq, Ord)
 ```
+A function can ask for an impl: `largest : (xs: [A]) -> <> A where Ord A = ...`.
+
 Built-in interfaces: `Show`, `Eq`, `Ord`, `Clone`, `Default`, `From`, `Into`.
 
 ### 3.4 Refinement Types
@@ -268,7 +274,7 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 - **Importing a type** automatically includes its constructors, importing an effect its operations, and importing an interface its methods
 - **Visibility**: private by default, `pub` to export
 - **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it. A file may declare its own `Result`, `Ok` or `Err`, which then differs from the built-in one in that file and in files that import it
-- **Type parameters**: an uppercase name in a signature that is no type of the file, of a module it uses or of the library is a type parameter (`T`, `Elem`)
+- **Type parameters**: an uppercase name in a signature that is no type of the file, of a module it uses or of the library is a type parameter (`T`, `Elem`). A lowercase name in a function signature that is no type is error **E313**
 - **Duplicates**: defining a function, type, constructor or effect operation twice in one file is error **E309**
 - **Builtins need no import**: `print`, `show`, `map`, `filter`, etc. and all `std.*` modules are always available
 - **Cross-directory resolution**: modules resolve relative to the importing file, then to the entry file's directory, then to `src/` and the root of the project (where `clank.pkg` is), so a file under `test/` can import what it tests
@@ -285,7 +291,8 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 | Lists | `len`, `head`, `tail`, `cons`, `cat`, `rev`, `get`, `map`, `filter`, `fold`, `flat-map`, `range`, `zip` |
 
 Notes: `len` is list length — use `str.len` for strings. `range(a, b)` and
-`iter.range(a, b)` are both inclusive of `b`. Match patterns cover
+`iter.range(a, b)` are both inclusive of `b`; so is `a..=b`, while `a..b` stops
+before it. Match patterns cover
 literals, variables, tuples, records, variants, lists, and `_`; all of
 them nest, so `Some(true)`, `Ok("done")`, and `Some([1, x])` are valid
 arms. Arms are separated by newlines or optional commas. When the
@@ -370,14 +377,14 @@ count : (words: [Str]) -> <> Dict<Str, Int> =
 
 | Function | Type |
 |----------|------|
-| `dict.new`, `dict.of` | `() -> Dict<k, v>`, `[(k, v)] -> Dict<k, v>` |
-| `dict.get`, `dict.get-or`, `dict.has` | `(Dict<k, v>, k) -> Option<v>`, `(Dict<k, v>, k, v) -> v`, `(Dict<k, v>, k) -> Bool` |
-| `dict.set`, `dict.del` | `(Dict<k, v>, k, v) -> Dict<k, v>`, `(Dict<k, v>, k) -> Dict<k, v>` |
-| `dict.update` | `(Dict<k, v>, k, v, v -> <e> v) -> <e> Dict<k, v>` — the third argument stands in for a missing value |
-| `dict.keys`, `dict.vals`, `dict.pairs`, `dict.len` | `[k]`, `[v]`, `[(k, v)]`, `Int` |
-| `dict.merge` | `(Dict<k, v>, Dict<k, v>) -> Dict<k, v>` — the second wins |
-| `dict.map-vals`, `dict.filter` | `(Dict<k, v>, v -> <e> w) -> <e> Dict<k, w>`, `(Dict<k, v>, (k, v) -> <e> Bool) -> <e> Dict<k, v>` |
-| `col.count-by` | `([a], a -> <e> k) -> <e> Dict<k, Int>` |
+| `dict.new`, `dict.of` | `() -> Dict<K, V>`, `[(K, V)] -> Dict<K, V>` |
+| `dict.get`, `dict.get-or`, `dict.has` | `(Dict<K, V>, K) -> Option<V>`, `(Dict<K, V>, K, V) -> V`, `(Dict<K, V>, K) -> Bool` |
+| `dict.set`, `dict.del` | `(Dict<K, V>, K, V) -> Dict<K, V>`, `(Dict<K, V>, K) -> Dict<K, V>` |
+| `dict.update` | `(Dict<K, V>, K, V, V -> <E> V) -> <E> Dict<K, V>` — the third argument stands in for a missing value |
+| `dict.keys`, `dict.vals`, `dict.pairs`, `dict.len` | `[K]`, `[V]`, `[(K, V)]`, `Int` |
+| `dict.merge` | `(Dict<K, V>, Dict<K, V>) -> Dict<K, V>` — the second wins |
+| `dict.map-vals`, `dict.filter` | `(Dict<K, V>, V -> <E> W) -> <E> Dict<K, W>`, `(Dict<K, V>, (K, V) -> <E> Bool) -> <E> Dict<K, V>` |
+| `col.count-by` | `([A], A -> <E> K) -> <E> Dict<K, Int>` |
 
 Two dicts are equal when they have equal values for the same keys, in any
 order. `json.enc` writes a dict as an object. To decode an object with unknown
@@ -390,7 +397,7 @@ keys, give `json.as` a dict with one example entry:
 |--------|-----------|---------|
 | `fs` | `fs.read`, `fs.write`, `fs.exists`, `fs.ls`, `fs.mkdir`, `fs.rm`, `fs.append`, `fs.mv`, `fs.cp`, `fs.stat`, `fs.walk` | File I/O. `fs.cp` copies a directory with its contents, and symbolic links in it as links; `fs.stat` returns `{size: Int, modified: Int, dir: Bool}` with the time in unix seconds; `fs.walk` lists every file below a directory |
 | `path` | `path.base`, `path.dir`, `path.ext`, `path.join(a, b)` | File paths, with the system's separator |
-| `json` | `json.enc`, `json.dec`, `json.get`, `json.set`, `json.keys`, `json.del`, `json.merge`, `json.type`, `json.pretty`, `json.as`, `json.or` | JSON encode/decode; `json.as(raw, template)` is the typed decode: the template value doubles as the schema (`json.as(json.dec(body), {name: "", age: 0, nick: Some("")})` returns `{name: Str, age: Int, nick: Option[Str]}`; mismatches raise with a path like `user.roles[1]: expected Str, got Int`). `json.or` is the lenient variant: missing/mismatched fields take the template's defaults |
+| `json` | `json.enc`, `json.dec`, `json.get`, `json.set`, `json.keys`, `json.del`, `json.merge`, `json.type`, `json.pretty`, `json.as`, `json.or` | JSON encode/decode; `json.as(raw, template)` is the typed decode: the template value doubles as the schema (`json.as(json.dec(body), {name: "", age: 0, nick: Some("")})` returns `{name: Str, age: Int, nick: Option<Str>}`; mismatches raise with a path like `user.roles[1]: expected Str, got Int`). `json.or` is the lenient variant: missing/mismatched fields take the template's defaults |
 | `env` | `env.get`, `env.set`, `env.has`, `env.all` | Environment variables |
 | `proc` | `proc.run`, `proc.sh`, `proc.exit` | Process execution |
 | `http` | `http.get`, `http.post`, `http.put`, `http.del`, `http.req`, `http.set-timeout` | HTTP client. `http.req({url: u, method: "POST", headers: [("Authorization", "Bearer x")], body: b, timeout: 5000})` sends any request; all but `url` are optional |
@@ -412,21 +419,21 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 
 | Function | Signature | Purpose |
 |----------|-----------|---------|
-| `spawn` | `(() -> <e> a) -> <e, async> Future[a]` | Spawn task (runs in parallel goroutine) |
-| `await` | `Future[a] -> <async> a` | Wait for result |
-| `channel` | `Int -> <async> (Sender[a], Receiver[a])` | Create channel with buffer capacity n; `channel(0)` is a rendezvous channel (send blocks until a receiver is ready — real backpressure) |
-| `send` | `(Sender[a], a) -> <async> ()` | Send value (blocks when buffer full; raises `"channel closed"` if closed) |
-| `recv` | `Receiver[a] -> <async> a` | Receive value (blocks until available; raises `"channel closed"` when closed and drained) |
-| `try-recv` | `Receiver[a] -> <async> Option[a]` | Non-blocking receive |
-| `recv-opt` | `Receiver[a] -> <async> Option[a]` | Blocking receive: `Some(v)`, or `None` once closed and drained — the idiomatic drain loop |
-| `iter-recv` | `Receiver[a] -> <async> Iterator[a]` | Channel as lazy iterator (receivers also work directly in `for x in rx` and all `iter.*` combinators) |
-| `select-wait` | `[(source, a -> <e> b)] -> <e, async> b` | Block until first ready arm; source is a `Receiver` (handler gets value), `Future` (handler gets result), or `Int` timeout in ms (handler gets `()`). Raises `"channel closed"` if every channel arm closes with no timeout arm |
-| `close-sender` | `Sender[a] -> <async> ()` | Close sender half (wakes blocked senders/receivers) |
-| `close-receiver` | `Receiver[a] -> <async> ()` | Close receiver half |
-| `par-map` | `([a], Int, a -> <e> b) -> <e, async> [b]` | Map with at most that many calls running at once; keeps the order, and a raise cancels the rest (`shield` holds that off) |
+| `spawn` | `(() -> <E> A) -> <E, async> Future<A>` | Spawn task (runs in parallel goroutine) |
+| `await` | `Future<A> -> <async> A` | Wait for result |
+| `channel` | `Int -> <async> (Sender<A>, Receiver<A>)` | Create channel with buffer capacity n; `channel(0)` is a rendezvous channel (send blocks until a receiver is ready — real backpressure) |
+| `send` | `(Sender<A>, A) -> <async> ()` | Send value (blocks when buffer full; raises `"channel closed"` if closed) |
+| `recv` | `Receiver<A> -> <async> A` | Receive value (blocks until available; raises `"channel closed"` when closed and drained) |
+| `try-recv` | `Receiver<A> -> <async> Option<A>` | Non-blocking receive |
+| `recv-opt` | `Receiver<A> -> <async> Option<A>` | Blocking receive: `Some(v)`, or `None` once closed and drained — the idiomatic drain loop |
+| `iter-recv` | `Receiver<A> -> <async> Iterator<A>` | Channel as lazy iterator (receivers also work directly in `for x in rx` and all `iter.*` combinators) |
+| `select-wait` | `[(Source, A -> <E> B)] -> <E, async> B` | Block until first ready arm; `Source` is a `Receiver` (handler gets value), `Future` (handler gets result), or `Int` timeout in ms (handler gets `()`). Raises `"channel closed"` if every channel arm closes with no timeout arm |
+| `close-sender` | `Sender<A> -> <async> ()` | Close sender half (wakes blocked senders/receivers) |
+| `close-receiver` | `Receiver<A> -> <async> ()` | Close receiver half |
+| `par-map` | `([A], Int, A -> <E> B) -> <E, async> [B]` | Map with at most that many calls running at once; keeps the order, and a raise cancels the rest (`shield` holds that off) |
 | `sleep` | `Int -> <async> ()` | Sleep milliseconds (interruptible) |
-| `task-group` | `(() -> <e> a) -> <e, async> a` | Structured concurrency (cancels children on failure) |
-| `shield` | `(() -> <e> a) -> <e, async> a` | Cancellation protection |
+| `task-group` | `(() -> <E> A) -> <E, async> A` | Structured concurrency (cancels children on failure) |
+| `shield` | `(() -> <E> A) -> <E, async> A` | Cancellation protection |
 | `http.set-timeout` | `Int -> <io> ()` | Set HTTP timeout in ms (default: 30000) |
 
 ### Mutable State (Refs & TVars)
@@ -435,28 +442,28 @@ Refs are mutable reference cells. TVars are transactional variables for STM.
 
 | Function | Signature | Purpose |
 |----------|-----------|---------|
-| `ref-new` | `a -> Ref[a]` | Create mutable ref |
-| `ref-read` | `Ref[a] -> a` | Read current value |
-| `ref-write` | `(Ref[a], a) -> ()` | Overwrite value |
-| `ref-cas` | `(Ref[a], a, a) -> (Bool, a)` | Compare-and-swap: if current == expected, set new; returns (success, old) |
-| `ref-modify` | `(Ref[a], a -> <e> a) -> <e> a` | Apply function to ref value, return new value |
-| `ref-close` | `Ref[a] -> ()` | Close ref (affine cleanup) |
-| `ref-swap` | `(Ref[a], a) -> a` | Swap value, return old |
-| `tvar-new` | `a -> TVar[a]` | Create transactional variable |
-| `tvar-read` | `TVar[a] -> a` | Read (inside `atomically`) |
-| `tvar-write` | `(TVar[a], a) -> ()` | Write (inside `atomically`) |
-| `tvar-take` | `TVar[a] -> a` | Take value (empties cell) |
-| `tvar-put` | `(TVar[a], a) -> ()` | Put value (cell must be empty) |
-| `atomically` | `(() -> <e> a) -> <e> a` | Run STM transaction |
-| `or-else` | `(() -> <e> a, () -> <f> a) -> <e, f> a` | Try first, fall back to second on `retry()` |
-| `retry` | `() -> a` | Abort current STM branch |
+| `ref-new` | `A -> Ref<A>` | Create mutable ref |
+| `ref-read` | `Ref<A> -> A` | Read current value |
+| `ref-write` | `(Ref<A>, A) -> ()` | Overwrite value |
+| `ref-cas` | `(Ref<A>, A, A) -> (Bool, A)` | Compare-and-swap: if current == expected, set new; returns (success, old) |
+| `ref-modify` | `(Ref<A>, A -> <E> A) -> <E> A` | Apply function to ref value, return new value |
+| `ref-close` | `Ref<A> -> ()` | Close ref (affine cleanup) |
+| `ref-swap` | `(Ref<A>, A) -> A` | Swap value, return old |
+| `tvar-new` | `A -> TVar<A>` | Create transactional variable |
+| `tvar-read` | `TVar<A> -> A` | Read (inside `atomically`) |
+| `tvar-write` | `(TVar<A>, A) -> ()` | Write (inside `atomically`) |
+| `tvar-take` | `TVar<A> -> A` | Take value (empties cell) |
+| `tvar-put` | `(TVar<A>, A) -> ()` | Put value (cell must be empty) |
+| `atomically` | `(() -> <E> A) -> <E> A` | Run STM transaction |
+| `or-else` | `(() -> <E> A, () -> <F> A) -> <E, F> A` | Try first, fall back to second on `retry()` |
+| `retry` | `() -> A` | Abort current STM branch |
 
 ### Common Types
 
 `Option`, `Result` and `Ordering` are built in: construct them and match on them without declaring them.
 
 ```
-type Option<a> = Some(a) | None
+type Option<A> = Some(A) | None
 type Result<T, E> = Ok(T) | Err(E)
 type Ordering = Lt | Eq_ | Gt
 ```

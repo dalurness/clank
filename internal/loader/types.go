@@ -160,7 +160,7 @@ func newNode(f *sourceFile, tl ast.TopLevel, names []string) (n *declNode, fixed
 // declareTypes decides the linked names of everything type-like that a group
 // of files (one local file, or all files of a package) declares.
 //
-// Two files may repeat one declaration, commonly `type Option<a> = None |
+// Two files may repeat one declaration, commonly `type Option<A> = None |
 // Some(a)`, and then share it. That is judged after rewriting, because the
 // same text can refer to different types in each file. So every declaration
 // starts out sharing the names of an earlier one that looks alike, until

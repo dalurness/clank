@@ -11,7 +11,7 @@ func TestWrapExprSource(t *testing.T) {
 		{"bare expression", "1 + 2", true},
 		{"function call", "div(10, 2)", true},
 		{"string literal", `"hello"`, true},
-		{"type decl", "type Option<a> = Some(a) | None", false},
+		{"type decl", "type Option<A> = Some(A) | None", false},
 		{"effect decl", "effect Foo { op : () -> Int }", false},
 		{"definition with annotation", "foo : Int = 42", false},
 		{"pub definition", "pub bar : Int = 1", false},

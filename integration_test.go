@@ -888,7 +888,7 @@ main : () -> <io> () =
 
 func TestIterScanUnfold(t *testing.T) {
 	source := `
-type Option<a> = Some(a) | None
+type Option<A> = Some(A) | None
 
 main : () -> <io> () =
   # scan: running sum
@@ -1127,7 +1127,7 @@ main : () -> <io> () =
 
 func TestIterMinMax(t *testing.T) {
 	source := `
-type Option<a> = Some(a) | None
+type Option<A> = Some(A) | None
 
 main : () -> <io> () =
   let mn = iter.of([3, 1, 4, 1, 5]) |> iter.min

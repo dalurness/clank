@@ -134,7 +134,7 @@ func (s *checkerState) checkRaised(who string, sc *effectScope, declared Type, e
 			if _, open := want.(TVar); open {
 				continue
 			}
-			message = fmt.Sprintf("%s declares exn[%s], but what this call raises can be anything: its row has a plain exn, or several types — give it an exn[...] of one type, handle it, or declare plain exn", who, showTypeWith(want, map[int]string{}))
+			message = fmt.Sprintf("%s declares exn[%s], but what this call raises can be anything: its row has a plain exn, or several types — give it an exn[...] of one type, handle it, or declare plain exn", who, s.showType(want))
 		} else {
 			got := s.applyTypeSubst(r.of)
 			if typeEqual(got, want) {
@@ -150,13 +150,12 @@ func (s *checkerState) checkRaised(who string, sc *effectScope, declared Type, e
 	}
 }
 
-// walkRaisedParams collects the type parameters in the `exn[T]` of a row as
-// written.
-func (s *checkerState) walkRaisedParams(effects []ast.EffectRef, params map[string]bool) {
+// walkRaisedNames is walkTypeNames for the `exn[T]` of a row as written.
+func (s *checkerState) walkRaisedNames(effects []ast.EffectRef, visit func(name string, args int, loc token.Loc)) {
 	var ignore []TypeError
 	for _, r := range expandEffects(effects, s.effectAliases, &ignore, token.Loc{}) {
 		if r.Raises != nil {
-			s.walkTypeParams(r.Raises, params)
+			s.walkTypeNames(r.Raises, visit)
 		}
 	}
 }
