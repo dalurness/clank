@@ -75,7 +75,11 @@ type checkerState struct {
 	// types are known.
 	dicts []dictUse
 	// sigLoc is the definition whose signature is being read.
-	sigLoc       token.Loc
+	sigLoc token.Loc
+	// callLoc is the call whose effects are being recorded.
+	callLoc token.Loc
+	// records expands the names of record types in annotations.
+	records      *recordTypes
 	effectScopes []*effectScope
 
 	// lambdaHint carries the parameter types the callee expects from the
@@ -93,8 +97,9 @@ type checkerState struct {
 // async, or user effect names); `tails` holds the unsolved row variables of
 // polymorphic functions it called.
 type effectScope struct {
-	named map[string]bool
-	tails map[int]bool
+	named  map[string]bool
+	tails  map[int]bool
+	raises []raise // what makes up the exn in named
 }
 
 // pushEffectScope begins accumulating effects for a new body.
@@ -147,7 +152,7 @@ func (s *checkerState) addEffectName(name string) {
 // effectScopeToRow renders an accumulated scope as an effect row: its
 // concrete effects (sorted for determinism) plus the row variables of the
 // polymorphic functions it called.
-func effectScopeToRow(sc *effectScope) []Effect {
+func (s *checkerState) effectScopeToRow(sc *effectScope) []Effect {
 	names := make([]string, 0, len(sc.named))
 	for n := range sc.named {
 		names = append(names, n)
@@ -155,7 +160,11 @@ func effectScopeToRow(sc *effectScope) []Effect {
 	sort.Strings(names)
 	row := make([]Effect, 0, len(names)+1)
 	for _, n := range names {
-		row = append(row, ENamed{Name: n})
+		if n == "exn" {
+			row = append(row, exnEffect(s.raisedIn(sc)))
+		} else {
+			row = append(row, ENamed{Name: n})
+		}
 	}
 	tails := make([]int, 0, len(sc.tails))
 	for id := range sc.tails {
@@ -180,6 +189,12 @@ func (s *checkerState) addEffectRow(effects []Effect) {
 		switch e := e.(type) {
 		case ENamed:
 			sc.named[e.Name] = true
+			if e.Name == "exn" {
+				sc.raises = append(sc.raises, raise{loc: s.callLoc})
+			}
+		case EExn:
+			sc.named["exn"] = true
+			sc.raises = append(sc.raises, raise{of: e.Raised, loc: s.callLoc})
 		case EVar:
 			if !s.slackEffects[e.ID] {
 				sc.tails[e.ID] = true
@@ -192,8 +207,9 @@ func (s *checkerState) addEffectRow(effects []Effect) {
 // aliases and applying subtraction) into concrete effects and row
 // variables. Attaching it to a function's type lets call sites propagate
 // the callee's effects into the caller's inferred row. Alias-resolution
-// errors are surfaced by the main pass, so they are discarded here.
-func (s *checkerState) declaredEffectRow(effects, subtracted []ast.EffectRef, aliases map[string]*effectAliasEntry) []Effect {
+// errors are surfaced by the main pass, so they are discarded here. vars
+// holds the type parameters that an `exn[T]` in the row may mention.
+func (s *checkerState) declaredEffectRow(effects, subtracted []ast.EffectRef, aliases map[string]*effectAliasEntry, vars map[string]Type) []Effect {
 	var ignore []TypeError
 	expanded := expandEffects(effects, aliases, &ignore, token.Loc{})
 	expandedSub := expandEffects(subtracted, aliases, &ignore, token.Loc{})
@@ -216,6 +232,8 @@ func (s *checkerState) declaredEffectRow(effects, subtracted []ast.EffectRef, al
 				s.namedEffectVars[r.Name] = id
 			}
 			row = append(row, EVar{ID: id})
+		} else if r.Raises != nil {
+			row = append(row, EExn{Raised: resolveTypeWithVars(r.Raises, vars, s)})
 		} else {
 			row = append(row, ENamed{Name: r.Name})
 		}
@@ -527,7 +545,7 @@ func (s *checkerState) applyTypeSubst(t Type) Type {
 		}
 		return t
 	case TFn:
-		return TFn{Param: s.applyTypeSubst(t.Param), Result: s.applyTypeSubst(t.Result), Effects: t.Effects}
+		return TFn{Param: s.applyTypeSubst(t.Param), Result: s.applyTypeSubst(t.Result), Effects: mapRaised(t.Effects, s.applyTypeSubst)}
 	case TList:
 		return TList{Element: s.applyTypeSubst(t.Element)}
 	case TTuple:
@@ -558,6 +576,9 @@ func (s *checkerState) typeVarOccursIn(varID int, t Type) bool {
 	case TVar:
 		return r.ID == varID
 	case TFn:
+		if raised, _ := exnIn(r.Effects); raised != nil && s.typeVarOccursIn(varID, raised) {
+			return true
+		}
 		return s.typeVarOccursIn(varID, r.Param) || s.typeVarOccursIn(varID, r.Result)
 	case TList:
 		return s.typeVarOccursIn(varID, r.Element)
@@ -741,6 +762,9 @@ func (s *checkerState) walkFreeVars(t Type, result map[int]bool) {
 	case TVar:
 		result[r.ID] = true
 	case TFn:
+		if raised, _ := exnIn(r.Effects); raised != nil {
+			s.walkFreeVars(raised, result)
+		}
 		s.walkFreeVars(r.Param, result)
 		s.walkFreeVars(r.Result, result)
 	case TList:
@@ -794,7 +818,7 @@ func (s *checkerState) instantiateBody(t Type, mapping map[int]Type) Type {
 		return TFn{
 			Param:   s.instantiateBody(t.Param, mapping),
 			Result:  s.instantiateBody(t.Result, mapping),
-			Effects: t.Effects,
+			Effects: mapRaised(t.Effects, func(t Type) Type { return s.instantiateBody(t, mapping) }),
 		}
 	case TList:
 		return TList{Element: s.instantiateBody(t.Element, mapping)}
@@ -1091,12 +1115,26 @@ func (s *checkerState) resolveEffectRow(effects []Effect) []Effect {
 	var out []Effect
 	names := make(map[string]bool)
 	vars := make(map[int]bool)
+	exnAt := -1
+	addExn := func(e Effect, raised Type) {
+		if exnAt < 0 {
+			exnAt = len(out)
+			out = append(out, e)
+			return
+		}
+		before, _ := exnIn(out[exnAt : exnAt+1])
+		out[exnAt] = exnEffect(s.joinRaised(before, raised))
+	}
 	var walk func([]Effect)
 	walk = func(row []Effect) {
 		for _, e := range row {
 			switch e := e.(type) {
+			case EExn:
+				addExn(e, e.Raised)
 			case ENamed:
-				if !names[e.Name] {
+				if e.Name == "exn" {
+					addExn(e, nil)
+				} else if !names[e.Name] {
 					names[e.Name] = true
 					out = append(out, e)
 				}
@@ -1124,19 +1162,28 @@ func (s *checkerState) applyEffectRowSubst(effects []Effect) []Effect {
 		if v, ok := e.(EVar); ok && s.slackEffects[v.ID] {
 			continue
 		}
+		if exn, ok := e.(EExn); ok {
+			e = EExn{Raised: s.applyRowSubst(exn.Raised)}
+		}
 		out = append(out, e)
 	}
 	return out
 }
 
-// effectsMissing returns what row a has and row b lacks.
+// effectsMissing returns what row a has and row b lacks. It leaves what exn
+// carries to admitRaised.
 func effectsMissing(a, b []Effect) (names, vars []Effect) {
 	has := make(map[Effect]bool, len(b))
 	for _, e := range b {
-		has[e] = true
+		if _, ok := e.(EExn); !ok {
+			has[e] = true
+		}
 	}
+	_, hasExn := exnIn(b)
 	for _, e := range a {
-		if has[e] {
+		if _, isExn := exnIn([]Effect{e}); isExn && hasExn {
+			continue
+		} else if !isExn && has[e] {
 			continue
 		}
 		if _, ok := e.(EVar); ok {
@@ -1178,6 +1225,16 @@ func (s *checkerState) bindEffect(id int, names, vars []Effect) {
 func (s *checkerState) unifyEffectRows(got, want []Effect) bool {
 	a, b := s.resolveEffectRow(got), s.resolveEffectRow(want)
 	names, vars := effectsMissing(a, b)
+	if gotRaised, raises := exnIn(a); raises {
+		if wantRaised, allowed := exnIn(b); allowed && !s.admitRaised(gotRaised, wantRaised) {
+			if _, written := exnIn(want); written || s.bindableEffect(b) < 0 {
+				return false
+			}
+			// want is a variable that an earlier callback gave this type to;
+			// with both, it stands for any.
+			names = append(names, ENamed{Name: "exn"})
+		}
+	}
 	if id := s.bindableEffect(b); id >= 0 {
 		if len(names) > 0 || len(vars) > 0 {
 			s.bindEffect(id, names, vars)
@@ -1427,7 +1484,7 @@ var primitiveTypeNames = map[string]bool{"Int": true, "Rat": true, "Bool": true,
 // its library.
 var BuiltinTypeNames = map[string]bool{
 	"Int": true, "Rat": true, "Bool": true, "Str": true, "Unit": true, "Any": true, "Self": true,
-	"Option": true, "Ordering": true, "Dict": true, "Ref": true, "TVar": true,
+	"Option": true, "Result": true, "Ordering": true, "Dict": true, "Ref": true, "TVar": true,
 	"Show": true, "Eq": true, "Ord": true, "Clone": true, "Default": true, "Into": true, "From": true,
 	"io": true, "exn": true, "async": true,
 }
@@ -1479,6 +1536,7 @@ func (s *checkerState) walkTypeParams(te ast.TypeExpr, params map[string]bool) {
 			s.walkTypeParams(e, params)
 		}
 	case ast.TypeFn:
+		s.walkRaisedParams(t.Effects, params)
 		s.walkTypeParams(t.Param, params)
 		s.walkTypeParams(t.Result, params)
 	case ast.TypeGeneric:
@@ -1533,7 +1591,7 @@ func resolveType(te ast.TypeExpr, s *checkerState) Type {
 		return TFn{
 			Param:   resolveType(t.Param, s),
 			Result:  resolveType(t.Result, s),
-			Effects: s.declaredEffectRow(t.Effects, t.Subtracted, s.effectAliases),
+			Effects: s.declaredEffectRow(t.Effects, t.Subtracted, s.effectAliases, nil),
 		}
 	case ast.TypeGeneric:
 		args := make([]Type, len(t.Args))
@@ -1648,7 +1706,7 @@ func resolveTypeWithVars(te ast.TypeExpr, varMapping map[string]Type, s *checker
 		return TFn{
 			Param:   resolveTypeWithVars(t.Param, varMapping, s),
 			Result:  resolveTypeWithVars(t.Result, varMapping, s),
-			Effects: s.declaredEffectRow(t.Effects, t.Subtracted, s.effectAliases),
+			Effects: s.declaredEffectRow(t.Effects, t.Subtracted, s.effectAliases, varMapping),
 		}
 	case ast.TypeGeneric:
 		if mapped, ok := varMapping[t.Name]; ok && len(t.Args) == 0 {
@@ -1706,6 +1764,8 @@ func showTypeWith(t Type, varNames map[int]string) string {
 				switch e := e.(type) {
 				case ENamed:
 					names[i] = e.Name
+				case EExn:
+					names[i] = "exn[" + showTypeWith(e.Raised, varNames) + "]"
 				case EVar:
 					if varNames == nil {
 						names[i] = fmt.Sprintf("e%d", e.ID)
@@ -2513,6 +2573,12 @@ func typeExprName(te ast.TypeExpr) string {
 			return t.Name + "<" + strings.Join(argParts, ", ") + ">"
 		}
 		return t.Name
+	case ast.TypeRecord:
+		parts := make([]string, len(t.Fields))
+		for i, f := range t.Fields {
+			parts[i] = f.Name + ": " + typeExprName(f.Type)
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
 	case ast.TypeBorrow:
 		return "&" + typeExprName(t.Inner)
 	}
@@ -2526,6 +2592,7 @@ var derivableInterfaces = map[string]bool{"Clone": true, "Show": true, "Eq": tru
 // libraryImpls lists what the types of the library implement.
 var libraryImpls = map[string]map[string]bool{
 	"Option":   {"Show": true, "Eq": true, "Ord": true, "Clone": true},
+	"Result":   {"Show": true, "Eq": true, "Clone": true},
 	"Ordering": {"Show": true, "Eq": true, "Ord": true, "Clone": true},
 	"Dict":     {"Show": true, "Eq": true, "Clone": true},
 	"Ref":      {"Show": true, "Clone": true},
@@ -2783,7 +2850,7 @@ func (s *checkerState) inferExprType(
 		for i, p := range e.Params {
 			var pt Type
 			if p.Type != nil {
-				pt = resolveType(p.Type, s)
+				pt = resolveType(s.records.typ(p.Type, nil), s)
 			} else if i < len(hint) && hint[i] != nil {
 				pt = hint[i]
 			} else {
@@ -2821,7 +2888,7 @@ func (s *checkerState) inferExprType(
 				})
 			}
 		}
-		lamEffects := effectScopeToRow(lamScope)
+		lamEffects := s.effectScopeToRow(lamScope)
 		var fnType Type = retType
 		if len(paramTypes) == 0 {
 			fnType = TFn{Param: TUnit, Result: fnType, Effects: lamEffects}
@@ -2856,6 +2923,7 @@ func (s *checkerState) inferExprType(
 			// effects fire.
 			if len(e.Args) == 0 {
 				if p, ok := fn.Param.(TPrimitive); ok && p.Name == "unit" {
+					s.callLoc = e.Loc
 					s.addEffectRow(fn.Effects)
 					return fn.Result
 				}
@@ -2920,6 +2988,7 @@ func (s *checkerState) inferExprType(
 
 			// The effects of the consumed arrows fire now that the args (and
 			// thus any effect-row variables in the callee's type) are bound.
+			s.callLoc = e.Loc
 			for _, row := range consumedRows {
 				if len(row) > 0 {
 					s.addEffectRow(row)
@@ -3219,6 +3288,10 @@ func (s *checkerState) inferExprType(
 				continue
 			}
 			s.addEffectName(name)
+			if name == "exn" {
+				sc := s.effectScopes[len(s.effectScopes)-1]
+				sc.raises = append(sc.raises, inner.raises...)
+			}
 			if len(missing) < len(s.opsOf(name)) {
 				s.partlyHandled[name] = strings.Join(missing, "', '")
 			}
@@ -3241,7 +3314,7 @@ func (s *checkerState) inferExprType(
 		}
 		s.lambdaParams = append(s.lambdaParams, resultType)
 		armEffects := EVar{ID: FreshVar()}
-		resumeRow := append(effectScopeToRow(s.effectScopes[len(s.effectScopes)-1]), armEffects)
+		resumeRow := append(s.effectScopeToRow(s.effectScopes[len(s.effectScopes)-1]), armEffects)
 		discarded := false
 		var armTypes []Type
 		for _, arm := range e.Arms {
@@ -3257,6 +3330,10 @@ func (s *checkerState) inferExprType(
 			}
 			opResult := TAny
 			if op, ok := opType.(TFn); ok {
+				if raised := s.raisedIn(inner); arm.Name == "raise" && raised != nil {
+					op.Param = raised
+					opType = op
+				}
 				opResult = op.Result
 			}
 			for i, p := range arm.Params {
@@ -3287,7 +3364,7 @@ func (s *checkerState) inferExprType(
 		s.lambdaParams = s.lambdaParams[:len(s.lambdaParams)-1]
 		performed := s.popEffectScope()
 		delete(performed.tails, armEffects.ID)
-		performedRow := effectScopeToRow(performed)
+		performedRow := s.effectScopeToRow(performed)
 		if s.effectRowSubst[armEffects.ID] == nil {
 			s.effectRowSubst[armEffects.ID] = &effectRowSubstEntry{effects: performedRow}
 		}
@@ -3306,7 +3383,9 @@ func (s *checkerState) inferExprType(
 		if app, ok := e.Expr.(ast.ExprApply); ok {
 			opExpr = app.Fn
 		}
-		if v, ok := opExpr.(ast.ExprVar); ok && s.opMap[v.Name] != "" {
+		if v, ok := opExpr.(ast.ExprVar); ok && s.opMap[v.Name] == "exn" {
+			// The call itself records it, with what it raises.
+		} else if ok && s.opMap[v.Name] != "" {
 			s.addEffectName(s.opMap[v.Name])
 		} else if !ok || !s.importedNames[v.Name] {
 			what := "this"
@@ -3950,7 +4029,7 @@ func registerBuiltins(env *typeEnv) {
 	})
 	registerPolyBuiltin(env, "fst", 2, func(v []Type) Type { return NewTFn(TTuple{Elements: []Type{v[0], v[1]}}, v[0]) })
 	registerPolyBuiltin(env, "snd", 2, func(v []Type) Type { return NewTFn(TTuple{Elements: []Type{v[0], v[1]}}, v[1]) })
-	registerPolyBuiltin(env, "raise", 2, func(v []Type) Type { return NewTFn(v[0], v[1], ENamed{"exn"}) })
+	registerPolyBuiltin(env, "raise", 2, func(v []Type) Type { return NewTFn(v[0], v[1], EExn{Raised: v[0]}) })
 
 	// Assertions: a failure stops the program and cannot be handled, so they
 	// carry no effect.
@@ -4069,6 +4148,12 @@ func registerBuiltins(env *typeEnv) {
 	registerPolyBuiltin(env, "None", 1, func(v []Type) Type {
 		return TGeneric{Name: "Option", Args: []Type{v[0]}}
 	})
+
+	// Result is built in for programs to use; the library reports failure
+	// with raise and Option.
+	resultOf := func(v []Type) Type { return TGeneric{Name: "Result", Args: v} }
+	registerPolyBuiltin(env, "Ok", 2, func(v []Type) Type { return NewTFn(v[0], resultOf(v)) })
+	registerPolyBuiltin(env, "Err", 2, func(v []Type) Type { return NewTFn(v[1], resultOf(v)) })
 
 	// Ordering, what cmp returns, is built in the same way.
 	for _, name := range []string{"Lt", "Eq_", "Gt"} {
@@ -4442,6 +4527,19 @@ func substituteEffectRefs(effects []ast.EffectRef, params, args []string) []ast.
 			}
 		}
 		result[i] = ast.EffectRef{Name: name, Args: refArgs}
+		if ref.Raises != nil {
+			var replace func(ast.TypeExpr) ast.TypeExpr
+			replace = func(te ast.TypeExpr) ast.TypeExpr {
+				if t, ok := te.(ast.TypeName); ok && subst[t.Name] != "" {
+					t.Name = subst[t.Name]
+					return t
+				}
+				return ast.MapType(te, replace, func(row []ast.EffectRef) []ast.EffectRef {
+					return substituteEffectRefs(row, params, args)
+				})
+			}
+			result[i].Raises = replace(ref.Raises)
+		}
 	}
 	return result
 }
@@ -4475,6 +4573,12 @@ func expandEffects(effects []ast.EffectRef, aliases map[string]*effectAliasEntry
 			if !resultKeys[key] {
 				resultKeys[key] = true
 				result = append(result, ref)
+			} else if ref.Name == "exn" {
+				// <exn[A], exn[B]> may raise either, which plain exn says.
+				i := slices.IndexFunc(result, func(r ast.EffectRef) bool { return r.Name == "exn" })
+				if result[i].Raises != nil && (ref.Raises == nil || typeExprName(ref.Raises) != typeExprName(result[i].Raises)) {
+					result[i].Raises = nil
+				}
 			}
 		}
 	}
@@ -4602,6 +4706,13 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 	env.builtins = make(map[string]bool, len(env.bindings))
 	s.operators = newTypeEnv(nil)
 	for name, t := range env.bindings {
+		env.bindings[name] = libraryRaises(t)
+		if scheme, ok := env.schemes[name]; ok {
+			scheme.Body = libraryRaises(scheme.Body)
+			env.schemes[name] = scheme
+		}
+	}
+	for name, t := range env.bindings {
 		env.builtins[name] = true
 		s.operators.bindings[name] = t
 		if scheme, ok := env.schemes[name]; ok {
@@ -4609,6 +4720,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		}
 	}
 	registry["Option"] = []string{"Some", "None"}
+	registry["Result"] = []string{"Ok", "Err"}
 	registry["Ordering"] = []string{"Lt", "Eq_", "Gt"}
 
 	// Built-in interfaces
@@ -4670,7 +4782,10 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		}
 	}
 	s.knownTypes["Ordering"] = true
+	s.knownTypes["Result"] = true
 	s.knownTypes["Self"] = true
+	s.records = newRecordTypes(s, program, &errors)
+	program = s.records.program(program)
 
 	// Resolve effect aliases up front (in source order) so that when
 	// function signatures are registered below, an aliased effect row can
@@ -4858,7 +4973,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 					}
 					retType := resolveTypeWithVars(m.Sig.ReturnType, varMapping, s)
 					var fnType Type
-					effRow := s.declaredEffectRow(m.Sig.Effects, m.Sig.Subtracted, effectAliases)
+					effRow := s.declaredEffectRow(m.Sig.Effects, m.Sig.Subtracted, effectAliases, varMapping)
 					if len(m.Sig.Params) == 0 {
 						fnType = NewTFn(TUnit, retType, effRow...)
 					} else {
@@ -4994,6 +5109,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			for tp := range s.collectTypeParams(d.Sig.ReturnType) {
 				sigTypeParams[tp] = true
 			}
+			s.walkRaisedParams(d.Sig.Effects, sigTypeParams)
 			for _, c := range d.Constraints {
 				if s.isTypeParam(c.TypeParam) {
 					sigTypeParams[c.TypeParam] = true
@@ -5003,9 +5119,8 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			// The declared effect row attaches to the arrow that produces the
 			// return value (the last arrow of the curried chain), so callers
 			// propagate this function's effects into their own inferred row.
-			effRow := s.declaredEffectRow(d.Sig.Effects, d.Sig.Subtracted, effectAliases)
+			varMapping := make(map[string]Type, len(sigTypeParams))
 			if len(sigTypeParams) > 0 {
-				varMapping := make(map[string]Type, len(sigTypeParams))
 				var varIds []int
 				for tp := range sigTypeParams {
 					id := FreshVar()
@@ -5013,6 +5128,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 					varMapping[tp] = TVar{ID: id}
 				}
 				s.fnTypeParamVs[d.Name] = varMapping
+				effRow := s.declaredEffectRow(d.Sig.Effects, d.Sig.Subtracted, effectAliases, varMapping)
 				retType := resolveTypeWithVars(d.Sig.ReturnType, varMapping, s)
 				var fnType Type
 				if len(d.Sig.Params) == 0 {
@@ -5031,6 +5147,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 				env.set(d.Name, fnType)
 				env.setScheme(d.Name, TypeScheme{TypeVars: varIds, Body: fnType})
 			} else {
+				effRow := s.declaredEffectRow(d.Sig.Effects, d.Sig.Subtracted, effectAliases, nil)
 				retType := resolveType(d.Sig.ReturnType, s)
 				var fnType Type
 				if len(d.Sig.Params) == 0 {
@@ -5255,6 +5372,9 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			declaredEffects := make(map[string]bool, len(resolvedEffects))
 			for _, r := range resolvedEffects {
 				declaredEffects[r.Name] = true
+				if r.Raises != nil {
+					s.checkRaised("function '"+def.Name+"'", bodyScope, bodyResolve(r.Raises), &errors)
+				}
 			}
 			undeclared := make([]string, 0)
 			for eff := range bodyScope.named {
@@ -5344,7 +5464,9 @@ func tellApart(message string, own map[string]bool) string {
 		if m == nil {
 			continue
 		}
-		if m[1] == m[2] || linkedPrefix.ReplaceAllString(m[1], "") != linkedPrefix.ReplaceAllString(m[2], "") {
+		// Two types of one name may take different parameters: a program's
+		// own Result<T> and the built-in Result<T, E>.
+		if m[1] == m[2] || outline(m[1]) != outline(m[2]) {
 			return message
 		}
 		origins := func(shown string) map[string]string {
@@ -5369,13 +5491,29 @@ func tellApart(message string, own map[string]bool) string {
 		}
 		for _, name := range append(sortedKeys(first), sortedKeys(second)...) {
 			a, b := describe(name, first), describe(name, second)
-			if a != b {
+			if a != b && hasName(m[1], name) && hasName(m[2], name) {
 				return fmt.Sprintf("%s\nhint: these are different types: the first is %s, the second is %s", message, a, b)
 			}
 		}
 		return message
 	}
 	return message
+}
+
+var typeArgs = regexp.MustCompile(`<[^<>]*>`)
+
+// outline is a type as shown, without where its names come from and without
+// their type parameters.
+func outline(shown string) string {
+	shown = linkedPrefix.ReplaceAllString(shown, "")
+	for typeArgs.MatchString(shown) {
+		shown = typeArgs.ReplaceAllString(shown, "")
+	}
+	return shown
+}
+
+func hasName(shown, name string) bool {
+	return regexp.MustCompile(`(^|[^A-Za-z0-9_-])` + regexp.QuoteMeta(name) + `($|[^A-Za-z0-9_-])`).MatchString(shown)
 }
 
 func sortedKeys(m map[string]string) []string {

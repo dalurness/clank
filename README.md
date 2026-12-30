@@ -145,7 +145,8 @@ div : (n: Int, d: Int{> 0}) -> <> Int
 ```clank
 <>                  # pure
 <io>                # I/O
-<exn[E]>            # may raise E
+<exn>               # may raise
+<exn[Str]>          # may raise a Str
 <async>             # async operations
 ```
 

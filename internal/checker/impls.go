@@ -43,7 +43,7 @@ func (s *checkerState) checkImplBodies(
 			}
 		}
 		result := resolveTypeWithVars(sig.ReturnType, types, s)
-		declared := s.declaredEffectRow(sig.Effects, sig.Subtracted, aliases)
+		declared := s.declaredEffectRow(sig.Effects, sig.Subtracted, aliases, types)
 
 		var got Type
 		var scope *effectScope
@@ -72,6 +72,10 @@ func (s *checkerState) checkImplBodies(
 						scope.named[named.Name] = true
 					}
 				}
+				if raised, ok := exnIn(fn.Effects); ok {
+					scope.named["exn"] = true
+					scope.raises = append(scope.raises, raise{of: raised, loc: m.Body.ExprLoc()})
+				}
 			}
 		}
 
@@ -90,6 +94,9 @@ func (s *checkerState) checkImplBodies(
 			switch e := e.(type) {
 			case ENamed:
 				allowed[e.Name] = true
+			case EExn:
+				allowed["exn"] = true
+				s.checkRaised(fmt.Sprintf("method '%s' of interface %s", m.Name, impl.Interface), scope, e.Raised, errors)
 			case EVar:
 				open = true
 			}

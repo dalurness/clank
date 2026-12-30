@@ -62,6 +62,7 @@ factorial : (n: Int) -> <> Int =          # <> = pure, <io> = does I/O
   if n == 0 then 1 else n * factorial(n - 1)
 
 type Shape = Circle(Rat) | Rect(Rat, Rat) # sum type
+type User = {name: Str, age: Int}         # record type: {name: "Al", age: 3}
 
 area : (s: Shape) -> <> Rat =
   match s {
@@ -81,6 +82,8 @@ main : () -> <io> () =
 - Lookup, counting, grouping: ` + "`Dict<Str, Int>`" + ` (immutable, keys Str or Int):
   ` + "`dict.of([(\"a\", 1)])`" + `, ` + "`dict.get-or(m, k, 0)`" + `, ` + "`dict.set(m, k, v)`" + ` returns a
   new dict, ` + "`for (k, v) in m do ...`" + `. Records are for fixed fields
+- ` + "`Option<T>`" + ` (` + "`Some`" + `/` + "`None`" + `) and ` + "`Result<T, E>`" + ` (` + "`Ok`" + `/` + "`Err`" + `) are built in.
+  ` + "`<exn[Str]>`" + ` says what is raised; plain ` + "`<exn>`" + ` allows any type
 - Effects are part of the type and are ENFORCED: pure ` + "`<>`" + `, ` + "`<io>`" + `,
   ` + "`<exn>`" + `, ` + "`<async>`" + `. The checker tracks builtin effects and
   propagates them through calls and higher-order functions, so a wrong
@@ -105,7 +108,7 @@ Gotchas:
 Local modules (files in the project):
 
 ` + "```clank" + `
-use utils            # qualified: utils.helper
+use utils            # qualified: utils.helper, and types: utils.Config
 use utils (helper)   # unqualified
 ` + "```" + `
 

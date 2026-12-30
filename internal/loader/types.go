@@ -7,6 +7,7 @@ import (
 
 	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/checker"
+	"github.com/dalurness/clank/internal/token"
 )
 
 // Type-like names are those of types, constructors, effects, effect
@@ -74,6 +75,19 @@ var sharedNames = map[string]bool{
 	"Ordering": true, "Lt": true, "Eq_": true, "Gt": true, "raise": true,
 }
 
+// resultNames are built in too, but the library doesn't use them, so a file
+// may give them another meaning of its own.
+var resultNames = map[string]bool{"Result": true, "Ok": true, "Err": true}
+
+// builtinResult is the declaration of Result, for files that repeat it.
+var builtinResult = ast.TopTypeDecl{
+	Name: "Result", TypeParams: []string{"T", "E"},
+	Variants: []ast.Variant{
+		{Name: "Ok", Fields: []ast.TypeExpr{ast.TypeName{Name: "T"}}},
+		{Name: "Err", Fields: []ast.TypeExpr{ast.TypeName{Name: "E"}}},
+	},
+}
+
 var builtinTypes = sync.OnceValue(checker.BuiltinTypes)
 
 func isBuiltin(name string) bool {
@@ -129,10 +143,13 @@ func typeNamesOf(tl ast.TopLevel) []string {
 // meaning. All others are private to their file.
 func newNode(f *sourceFile, tl ast.TopLevel, names []string) (n *declNode, fixed bool) {
 	n = &declNode{file: f, tl: tl, names: names}
+	if sameDeclaration(tl, builtinResult) {
+		return n, true
+	}
 	hidesBuiltin := false
 	for _, name := range names {
 		fixed = fixed || sharedNames[name]
-		hidesBuiltin = hidesBuiltin || (!isUpper(name) && isBuiltin(name))
+		hidesBuiltin = hidesBuiltin || resultNames[name] || (!isUpper(name) && isBuiltin(name))
 	}
 	if !fixed && (f.path != "" || hidesBuiltin) {
 		n.prefix = f.label + "::"
@@ -151,7 +168,9 @@ func newNode(f *sourceFile, tl ast.TopLevel, names []string) (n *declNode, fixed
 func (l *linker) declareTypes(files []*sourceFile, p *loadedPackage) error {
 	var nodes, fixed []*declNode
 	for _, f := range files {
-		f.types = map[symbol]string{}
+		if f.types == nil {
+			f.types = map[symbol]string{}
+		}
 		if f.path != "" {
 			f.foreign = l.entryTypes
 		}
@@ -220,7 +239,7 @@ func (l *linker) declareTypes(files []*sourceFile, p *loadedPackage) error {
 	}
 	if files[0].path == "" {
 		for sym := range files[0].types {
-			l.entryTypes[sym] = isUpper(sym.name) && !sharedNames[sym.name]
+			l.entryTypes[sym] = isUpper(sym.name) && !sharedNames[sym.name] && !resultNames[sym.name]
 		}
 	}
 	return nil
@@ -281,14 +300,18 @@ type typeScope struct {
 	// name works when only one module offers it. Types that a list leaves
 	// out work too, except one-letter names, which read as type parameters.
 	loose     map[symbol]string
-	ambiguous map[symbol]string // loose name → the modules that offer it
-	foreign   map[symbol]bool   // names the entry file gave to its own types
+	ambiguous map[symbol]string    // loose name → the modules that offer it
+	modules   map[string]qualifier // `name.` prefix → what it refers to
+	foreign   map[symbol]bool      // names the entry file gave to its own types
 }
 
 func (f *sourceFile) scope() *typeScope {
-	s := &typeScope{names: map[symbol]string{}, loose: map[symbol]string{}, ambiguous: map[symbol]string{}, foreign: f.foreign}
+	s := &typeScope{names: map[symbol]string{}, loose: map[symbol]string{}, ambiguous: map[symbol]string{}, modules: map[string]qualifier{}, foreign: f.foreign}
 	from := map[symbol]string{}
 	for _, u := range f.uses {
+		if u.use.Qualified {
+			s.modules[qualifierName(u.use)] = qualifier{u.origin, u.pubs, u.funcs, u.types}
+		}
 		for sym, linked := range u.types {
 			if !u.pubs[sym.name] || (!u.use.Qualified && (len(sym.name) == 1 || (sym.value && !isUpper(sym.name)))) {
 				continue
@@ -367,11 +390,16 @@ func (s *typeScope) declares(name string) bool {
 // stands. Only the file's own declarations and what it imports by name can
 // hide a builtin.
 func (b *binder) typeName(name string) string {
+	if module, member, ok := strings.Cut(name, "."); ok {
+		return b.memberType(module, member)
+	}
 	sym := symbol{name, false}
 	if linked, ok := b.scope.names[sym]; ok {
 		return linked
 	}
-	if checker.BuiltinTypeNames[name] {
+	// A module's own Result goes with its constructors, which are found
+	// loosely too.
+	if checker.BuiltinTypeNames[name] && !resultNames[name] {
 		return name
 	}
 	if linked, ok := b.loose(sym); ok {
@@ -385,6 +413,25 @@ func (b *binder) typeName(name string) string {
 		return freeLabel + "::" + name
 	}
 	return name
+}
+
+// memberType resolves a type written `module.Type`. What isn't a module of
+// this file is left as it is, for the checker to report.
+func (b *binder) memberType(module, member string) string {
+	q, ok := b.scope.modules[module]
+	if !ok {
+		return module + "." + member
+	}
+	if linked, ok := q.types[symbol{member, false}]; ok && q.pubs[member] {
+		return linked
+	}
+	if b.err == nil {
+		b.err = noExportError(q.origin, member, q.pubs)
+		if q.pubs[member] {
+			b.err = fmt.Errorf("'%s.%s' is not a type: %s exports it as a function or constructor", module, member, q.origin)
+		}
+	}
+	return module + "." + member
 }
 
 func (b *binder) loose(sym symbol) (string, bool) {
@@ -441,10 +488,20 @@ func (b *binder) without(params []string) *binder {
 	return &binder{scope: &scope}
 }
 
+// adopt takes over an error found under a binder that without returned.
+func (b *binder) adopt(inner *binder) {
+	if b.err == nil {
+		b.err = inner.err
+	}
+}
+
 func (b *binder) effects(refs []ast.EffectRef) []ast.EffectRef {
 	out := make([]ast.EffectRef, len(refs))
 	for i, r := range refs {
 		out[i] = ast.EffectRef{Name: b.typeName(r.Name), Args: b.nameList(r.Args)}
+		if r.Raises != nil {
+			out[i].Raises = b.typeExpr(r.Raises)
+		}
 	}
 	return out
 }
@@ -471,67 +528,29 @@ func (b *binder) typeExprs(list []ast.TypeExpr) []ast.TypeExpr {
 	return out
 }
 
+// typeNameAt is typeName for a name with a position of its own.
+func (b *binder) typeNameAt(name string, loc token.Loc) string {
+	clean := b.err == nil
+	linked := b.typeName(name)
+	if clean && b.err != nil && strings.Contains(name, ".") {
+		b.err = fmt.Errorf("line %d: %w", loc.Line, b.err)
+	}
+	return linked
+}
+
 func (b *binder) typeExpr(te ast.TypeExpr) ast.TypeExpr {
 	switch t := te.(type) {
 	case ast.TypeName:
-		t.Name = b.typeName(t.Name)
+		t.Name = b.typeNameAt(t.Name, t.Loc)
 		return t
 	case ast.TypeGeneric:
-		t.Name, t.Args = b.typeName(t.Name), b.typeExprs(t.Args)
-		return t
-	case ast.TypeList:
-		t.Element = b.typeExpr(t.Element)
-		return t
-	case ast.TypeTuple:
-		t.Elements = b.typeExprs(t.Elements)
-		return t
-	case ast.TypeRecord:
-		fields := make([]ast.RecordTypeField, len(t.Fields))
-		for i, f := range t.Fields {
-			f.Type = b.typeExpr(f.Type)
-			fields[i] = f
-		}
-		t.Fields = fields
-		return t
-	case ast.TypeUnion:
-		t.Left, t.Right = b.typeExpr(t.Left), b.typeExpr(t.Right)
-		return t
-	case ast.TypeFn:
-		t.Param, t.Result = b.typeExpr(t.Param), b.typeExpr(t.Result)
-		t.Effects, t.Subtracted = b.effects(t.Effects), b.effects(t.Subtracted)
-		return t
-	case ast.TypeRefined:
-		t.Base = b.typeExpr(t.Base)
-		return t
-	case ast.TypeBorrow:
-		t.Inner = b.typeExpr(t.Inner)
-		return t
-	case ast.TypeTagProject:
-		t.Base = b.typeExpr(t.Base)
-		return t
-	case ast.TypeTypeFilter:
-		t.Base, t.FilterType = b.typeExpr(t.Base), b.typeExpr(t.FilterType)
-		return t
-	case ast.TypePick:
-		t.Base = b.typeExpr(t.Base)
-		return t
-	case ast.TypeOmit:
-		t.Base = b.typeExpr(t.Base)
-		return t
+		t.Name = b.typeNameAt(t.Name, t.Loc)
+		te = t
 	}
-	return te
+	return ast.MapType(te, b.typeExpr, b.effects)
 }
 
-func (b *binder) sig(s ast.TypeSig) ast.TypeSig {
-	params := make([]ast.TypeSigParam, len(s.Params))
-	for i, p := range s.Params {
-		params[i] = ast.TypeSigParam{Name: p.Name, Type: b.typeExpr(p.Type)}
-	}
-	s.Params = params
-	s.Effects, s.Subtracted = b.effects(s.Effects), b.effects(s.Subtracted)
-	s.ReturnType = b.typeExpr(s.ReturnType)
-	return s
-}
+func (b *binder) sig(s ast.TypeSig) ast.TypeSig { return ast.MapSig(s, b.typeExpr, b.effects) }
 
 func (b *binder) params(params []ast.Param) []ast.Param {
 	out := make([]ast.Param, len(params))
@@ -590,9 +609,13 @@ func (b *binder) declaration(tl ast.TopLevel) ast.TopLevel {
 	switch d := tl.(type) {
 	case ast.TopTypeDecl:
 		inner := b.without(d.TypeParams)
+		defer func() { b.adopt(inner) }()
 		variants := make([]ast.Variant, len(d.Variants))
 		for i, v := range d.Variants {
 			variants[i] = ast.Variant{Name: b.member(v.Name), Fields: inner.typeExprs(v.Fields)}
+		}
+		if d.Record != nil {
+			d.Record = inner.typeExpr(d.Record)
 		}
 		d.Name, d.Variants, d.Deriving = b.typeName(d.Name), variants, b.nameList(d.Deriving)
 		return d
@@ -605,11 +628,13 @@ func (b *binder) declaration(tl ast.TopLevel) ast.TopLevel {
 		return d
 	case ast.TopEffectAlias:
 		inner := b.without(d.Params)
+		defer func() { b.adopt(inner) }()
 		d.Effects, d.Subtracted = inner.effects(d.Effects), inner.effects(d.Subtracted)
 		d.Name = b.typeName(d.Name)
 		return d
 	case ast.TopInterfaceDecl:
 		inner := b.without(d.TypeParams)
+		defer func() { b.adopt(inner) }()
 		methods := make([]ast.MethodSig, len(d.Methods))
 		for i, m := range d.Methods {
 			methods[i] = ast.MethodSig{Name: b.member(m.Name), Sig: inner.sig(m.Sig)}

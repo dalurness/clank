@@ -109,6 +109,8 @@ func (p PatList) PatLoc() token.Loc     { return p.Loc }
 type EffectRef struct {
 	Name string
 	Args []string
+	// Raises is the T of `exn[T]`, nil for a plain effect.
+	Raises TypeExpr
 }
 
 // ── Type expressions ──
@@ -558,6 +560,7 @@ type TopTypeDecl struct {
 	Name       string
 	TypeParams []string
 	Variants   []Variant
+	Record     TypeExpr // the T of `type Name = {...}`, which has no variants; else nil
 	Affine     bool
 	Deriving   []string
 	Pub        bool

@@ -465,6 +465,7 @@ func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 				collectRefs(m.Body, allRefs)
 			}
 		case ast.TopTypeDecl:
+			collectTypeRefs(tl.Record, allRefs)
 			for _, v := range tl.Variants {
 				for _, f := range v.Fields {
 					collectTypeRefs(f, allRefs)
@@ -485,6 +486,7 @@ func checkUnusedImports(program *ast.Program, diags *[]LintDiagnostic) {
 			}
 			for _, e := range def.Sig.Effects {
 				allRefs[e.Name] = true
+				collectTypeRefs(e.Raises, allRefs)
 			}
 		}
 	}
@@ -525,6 +527,10 @@ func collectTypeRefs(te ast.TypeExpr, refs map[string]bool) {
 			collectTypeRefs(el, refs)
 		}
 	case ast.TypeFn:
+		for _, e := range t.Effects {
+			refs[e.Name] = true
+			collectTypeRefs(e.Raises, refs)
+		}
 		collectTypeRefs(t.Param, refs)
 		collectTypeRefs(t.Result, refs)
 	case ast.TypeGeneric:
