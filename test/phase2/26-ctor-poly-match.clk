@@ -3,7 +3,7 @@
 # type variable, so an earlier Some(Str) match poisoned a later
 # Some(Item) match program-wide.
 
-type Option<a> = Some(a) | None
+type Option<A> = Some(A) | None
 
 type Item = Item({label: Str})
 

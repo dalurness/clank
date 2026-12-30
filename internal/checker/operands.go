@@ -120,7 +120,7 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 		}
 		*errors = append(*errors, TypeError{
 			Code:     "E304",
-			Message:  fmt.Sprintf("argument 2: the comparator must return an Int or an Ordering, got %s (compare two keys with cmp(a, b))", showTypeWith(t, make(map[int]string))),
+			Message:  fmt.Sprintf("argument 2: the comparator must return an Int or an Ordering, got %s (compare two keys with cmp(a, b))", showTypeWith(t, s.varNames())),
 			Location: call.Args[1].ExprLoc(),
 		})
 	case numericListBuiltins[name]:
@@ -130,7 +130,7 @@ func (s *checkerState) checkBuiltinOperands(name string, argTypes []Type, call a
 		}
 		*errors = append(*errors, TypeError{
 			Code:     "E304",
-			Message:  fmt.Sprintf("argument 1: %s needs a list of Int or Rat, got [%s]", name, showTypeWith(t, make(map[int]string))),
+			Message:  fmt.Sprintf("argument 1: %s needs a list of Int or Rat, got [%s]", name, showTypeWith(t, s.varNames())),
 			Location: call.Args[0].ExprLoc(),
 		})
 	}
@@ -140,7 +140,7 @@ func neededArg(t Type) string {
 	if _, unknown := t.(TVar); unknown || t == TUnit {
 		return "to be called"
 	}
-	return "an argument of type " + showTypeWith(t, make(map[int]string))
+	return "an argument of type " + showType(t)
 }
 
 // dictUse is a type with a dict in it, and the code it came up in.
@@ -164,7 +164,7 @@ func (s *checkerState) checkDictKeys() {
 			if !isDict(t) || s.canBeDictKey(t.(TGeneric).Args[0]) {
 				return false
 			}
-			key := showTypeWith(t.(TGeneric).Args[0], make(map[int]string))
+			key := showTypeWith(t.(TGeneric).Args[0], s.varNames())
 			if !reported[key] {
 				reported[key] = true
 				s.lateErrors = append(s.lateErrors, TypeError{
@@ -227,7 +227,7 @@ func (s *checkerState) checkRequest(t Type, at ast.Expr, errors *[]TypeError) {
 	}
 	req, ok := t.(TRecord)
 	if !ok {
-		report("expected a record such as {url: \"...\"}, got " + showTypeWith(t, make(map[int]string)))
+		report("expected a record such as {url: \"...\"}, got " + showTypeWith(t, s.varNames()))
 		return
 	}
 	hasURL := req.RowVar >= 0
@@ -255,7 +255,7 @@ func (s *checkerState) checkRequest(t Type, at ast.Expr, errors *[]TypeError) {
 func (s *checkerState) reportUnordered(name string, t Type, at ast.Expr, errors *[]TypeError) {
 	*errors = append(*errors, TypeError{
 		Code:     "E205",
-		Message:  fmt.Sprintf("%s cannot order values of type %s: functions and dicts have no ordering", name, showTypeWith(t, make(map[int]string))),
+		Message:  fmt.Sprintf("%s cannot order values of type %s: functions and dicts have no ordering", name, showTypeWith(t, s.varNames())),
 		Location: at.ExprLoc(),
 	})
 }
@@ -493,7 +493,7 @@ func (s *checkerState) checkHasFields(e ast.ExprFieldAccess, t Type, registry ma
 	}
 	*errors = append(*errors, TypeError{
 		Code:     "E301",
-		Message:  fmt.Sprintf("cannot read field '%s' of a value of type %s%s", e.Field, showTypeWith(t, make(map[int]string)), hint),
+		Message:  fmt.Sprintf("cannot read field '%s' of a value of type %s%s", e.Field, showTypeWith(t, s.varNames()), hint),
 		Location: e.Loc,
 	})
 }

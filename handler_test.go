@@ -84,6 +84,8 @@ func TestCheckerCatchesHandlerMistakes(t *testing.T) {
 		{"resumed with the wrong type", st + `f : () -> <> Int = handle perform get(()) { return x -> x, get _ resume k -> k("s"), put _ resume k -> k(()) }`, "expected Int, got Str"},
 		{"unknown operation", st + `f : () -> <> Int = handle 1 { return x -> x, gett _ resume _ -> 2 }`, "unknown effect operation 'gett'"},
 		{"unknown effect", `main : () -> <oi> () = ()`, "E402"},
+		{"lowercase effect variable", `ap : (f: (Int) -> <e> Int) -> <e> Int = f(1)
+main : () -> <io> () = print(show(ap(fn(x) => x)))`, "write <E>"},
 		{"perform of a function", `main : () -> <io> () = perform print("x")`, "not an effect operation"},
 		{"callback of an unannotated lambda", "main : () -> <> () = {\n  let ap = fn(f, x) => f(x)\n  ap(print, \"x\")\n}", "E401"},
 	} {
