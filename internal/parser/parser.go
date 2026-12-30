@@ -1047,7 +1047,7 @@ func (p *parser) parsePipeExpr() ast.Expr {
 func (p *parser) parseLet() ast.Expr {
 	loc := p.advance().Loc
 	// Pattern destructuring
-	if !p.at(token.Ident) || p.constructorAhead() {
+	if !p.at(token.Ident) || p.patternAhead() {
 		pattern := p.parsePattern()
 		p.expect(token.Op, "=")
 		value := p.parseExpr()
@@ -1069,11 +1069,12 @@ func (p *parser) parseLet() ast.Expr {
 	return ast.ExprLet{Name: name, Value: value, Body: body, Loc: loc}
 }
 
-// constructorAhead reports whether the upcoming name takes arguments, as in
-// `let Entry(r) = e`.
-func (p *parser) constructorAhead() bool {
+// patternAhead reports whether the upcoming name starts a longer pattern, as
+// in `let Entry(r) = e` or `let On | Off = e`.
+func (p *parser) patternAhead() bool {
 	next := p.pos + 1
-	return next < len(p.tokens) && p.tokens[next].Tag == token.Delim && p.tokens[next].Value == "("
+	return next < len(p.tokens) && p.tokens[next].Tag == token.Delim &&
+		(p.tokens[next].Value == "(" || p.tokens[next].Value == "|")
 }
 
 // ── If/then/else ──
@@ -1123,15 +1124,28 @@ func (p *parser) checkThenIsOneExpr(start, thenPos int, then ast.Expr) {
 		return
 	}
 	head := start // the first token on the line with the 'if'
+	depth := 0    // below 0 when the 'if' is inside brackets opened there
 	for head > 0 && p.tokens[head-1].Loc.Line == p.tokens[start].Loc.Line {
 		head--
+		if t := p.tokens[head]; depth >= 0 && t.Tag == token.Delim {
+			switch t.Value {
+			case ")", "]", "}":
+				depth++
+			case "(", "[", "{":
+				depth--
+			}
+		}
 	}
 	if next.Loc.Col <= p.tokens[head].Loc.Col {
 		return
 	}
 	branch := p.tokens[thenPos].Loc
 	aligned := branch.Line > p.tokens[thenPos-1].Loc.Line && next.Loc.Col >= branch.Col
-	if aligned || head == start || p.tokens[head].Tag == token.Keyword && p.tokens[head].Value == "else" {
+	statement := false
+	if t := p.tokens[head]; depth >= 0 && t.Tag == token.Keyword {
+		statement = t.Value == "if" || t.Value == "else" || t.Value == "for" || t.Value == "let"
+	}
+	if aligned || statement {
 		p.fail(useBraces)
 	}
 }

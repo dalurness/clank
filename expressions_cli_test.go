@@ -114,17 +114,21 @@ pub first : () -> <> Entry = Entry(4, "four")
 `,
 		"main.clk": `
 use book (Entry, first)
+type Switch = On | Off
 sum : (e: Entry) -> <> Int = let Entry(n, _) = e in n + 1
 main : () -> <io> () = {
   let Entry(id, name) = first()
   let (Entry(a, _), {e: Entry(b, _)}) = (Entry(1, ""), {e: Entry(2, "")})
   let [..all] = [a, b]
   let Ok(v) | Err(v) = if id > 9 then Ok(1) else Err(2)
+  let On | Off = if id > 9 then On else Off
+  let g = fn(p: Result<(Int) -> <> Int, (Int) -> <io> Int>) => match p { Err(h) | Ok(h) => h(1) }
+  g(Err(fn(x) => { print("effect ${x}")  x }))
   let f = fn(e) => { let Entry(n, _) = e  n + id }
   for Entry(n, _) in [Entry(7, "")] do print(show(n))
   print("${id} ${name} ${all} ${v} ${f(first())} ${sum(first())}")
 }
-`}, "7\n4 four [1, 2] 2 8 5")
+`}, "effect 1\n7\n4 four [1, 2] 2 8 5")
 }
 
 func TestExpressionAndPatternErrors(t *testing.T) {
@@ -134,24 +138,34 @@ func TestExpressionAndPatternErrors(t *testing.T) {
 		src   string
 		parts []string
 	}{
-		"let that can fail":      {body("let Some(x) = Some(1)\nprint(show(x))"), []string{"E308", "missing None"}},
-		"let list that can fail": {body("let [a] = [1]\nprint(show(a))"), []string{"E308"}},
-		"let constructor name":   {body("let Red = Blue\n()"), []string{"E317", "constructor of Color"}},
-		"value without else":     {body("if true then 5"), []string{"E302", "without else", "Int"}},
-		"value into Any":         {c + "f : (b: Bool) -> <> Any = if b then 5\nmain : () -> <> () = ()", []string{"E302"}},
-		"indented statements":    {body("  if true then\n    print(\"a\")\n    print(\"b\")"), []string{"E100", "braces"}},
-		"indented under if":      {body("  if true then print(\"a\")\n    print(\"b\")"), []string{"E100", "braces"}},
-		"indented under else if": {body("  if true then print(\"a\")\n  else if true then print(\"a\")\n    print(\"b\")"), []string{"E100", "braces"}},
-		"let as then":            {body("  if true then\n    let x = 1\n    print(show(x))"), []string{"E100", "braces"}},
-		"only guarded arms":      {body("match 3 { x if x > 1 => () }"), []string{"E308", "arm with 'if' covers nothing"}},
-		"guarded constructor":    {body("match Red { Red if true => ()  Red => ()  Blue => ()  Mix(n) if n > 1 => () }"), []string{"E308", "missing Mix"}},
-		"alternatives missing":   {body("match Red { Red | Mix(1 | 2) => () }"), []string{"E308", "missing Blue, Mix(_)"}},
-		"guard type":             {body("match 3 { x if x => ()  _ => () }"), []string{"E301", "must be Bool, got Int"}},
-		"guard effect":           {c + "f : (n: Int) -> <> Int = match n { x if raise(\"x\") => 1  _ => 2 }\nmain : () -> <> () = ()", []string{"E401", "exn"}},
-		"names differ":           {body("match Red { Mix(x) | Red => ()  Blue => () }"), []string{"E316", "'x'"}},
-		"later name differs":     {body("match Red { Red | Mix(x) => ()  Blue => () }"), []string{"E316", "'x'"}},
-		"types differ":           {body("match (1, \"a\") { (x, _) | (_, x) => () }"), []string{"E316", "Int vs Str"}},
-		"field alternatives":     {body("match {k: Red} { {k: Red | Blue} => ()  _ => () }"), []string{"E100", "parentheses"}},
+		"let that can fail":             {body("let Some(x) = Some(1)\nprint(show(x))"), []string{"E308", "missing None"}},
+		"let list that can fail":        {body("let [a] = [1]\nprint(show(a))"), []string{"E308"}},
+		"let constructor name":          {body("let Red = Blue\n()"), []string{"E317", "constructor of Color"}},
+		"value without else":            {body("if true then 5"), []string{"E302", "without else", "Int"}},
+		"value into Any":                {c + "f : (b: Bool) -> <> Any = if b then 5\nmain : () -> <> () = ()", []string{"E302"}},
+		"indented statements":           {body("  if true then\n    print(\"a\")\n    print(\"b\")"), []string{"E100", "braces"}},
+		"indented under if":             {body("  if true then print(\"a\")\n    print(\"b\")"), []string{"E100", "braces"}},
+		"indented under else if":        {body("  if true then print(\"a\")\n  else if true then print(\"a\")\n    print(\"b\")"), []string{"E100", "braces"}},
+		"indented under one-line chain": {body("  if false then print(\"a\") else if false then print(\"b\")\n    print(\"c\")"), []string{"E100", "braces"}},
+		"indented under for":            {body("  for i in [1] do if i > 1 then print(\"b\")\n    print(\"c\")"), []string{"E100", "braces"}},
+		"effect of one alternative": {c + `f : (p: Result<(Int) -> <> Int, (Int) -> <io> Int>) -> <> Int = match p { Ok(g) | Err(g) => g(1) }
+main : () -> <> () = ()`, []string{"E401", "io"}},
+		"effect of the other alternative": {c + `f : (p: Result<(Int) -> <> Int, (Int) -> <io> Int>) -> <> Int = match p { Err(g) | Ok(g) => g(1) }
+main : () -> <> () = ()`, []string{"E401", "io"}},
+		"effect variable of one alternative": {c + `f : (p: Result<(Int) -> <E> Int, (Int) -> <F> Int>) -> <E> Int = match p { Ok(g) | Err(g) => g(1) }
+main : () -> <> () = ()`, []string{"E401", "F"}},
+		"effect in condition and let": {c + `f : (p: Result<(Int) -> <> Int, (Int) -> <io> Int>) -> <> Int = { let Ok(g) | Err(g) = p  match 1 { n if g(n) > 0 => 1  _ => 2 } }
+main : () -> <> () = ()`, []string{"E401", "io"}},
+		"let as then":          {body("  if true then\n    let x = 1\n    print(show(x))"), []string{"E100", "braces"}},
+		"only guarded arms":    {body("match 3 { x if x > 1 => () }"), []string{"E308", "arm with 'if' covers nothing"}},
+		"guarded constructor":  {body("match Red { Red if true => ()  Red => ()  Blue => ()  Mix(n) if n > 1 => () }"), []string{"E308", "missing Mix"}},
+		"alternatives missing": {body("match Red { Red | Mix(1 | 2) => () }"), []string{"E308", "missing Blue, Mix(_)"}},
+		"guard type":           {body("match 3 { x if x => ()  _ => () }"), []string{"E301", "must be Bool, got Int"}},
+		"guard effect":         {c + "f : (n: Int) -> <> Int = match n { x if raise(\"x\") => 1  _ => 2 }\nmain : () -> <> () = ()", []string{"E401", "exn"}},
+		"names differ":         {body("match Red { Mix(x) | Red => ()  Blue => () }"), []string{"E316", "'x'"}},
+		"later name differs":   {body("match Red { Red | Mix(x) => ()  Blue => () }"), []string{"E316", "'x'"}},
+		"types differ":         {body("match (1, \"a\") { (x, _) | (_, x) => () }"), []string{"E316", "Int vs Str"}},
+		"field alternatives":   {body("match {k: Red} { {k: Red | Blue} => ()  _ => () }"), []string{"E100", "parentheses"}},
 		"guard uses up affine": {c + `affine type H = H(Int)
 used : (h: H) -> <> Bool = match h { H(_) => true }
 f : (h: H) -> <> Int = match 1 { n if used(h) => { discard h  1 }  _ => { discard h  2 } }

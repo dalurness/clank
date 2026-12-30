@@ -3853,6 +3853,11 @@ func (s *checkerState) inferExprType(
 	return TAny
 }
 
+func isTypeVar(t Type) bool {
+	_, ok := t.(TVar)
+	return ok
+}
+
 // typeOfConstructor returns the variant type that declares a constructor, or
 // "" if the name is none.
 func (s *checkerState) typeOfConstructor(name string) string {
@@ -3927,11 +3932,17 @@ func (s *checkerState) bindAlternatives(p ast.PatOr, env *typeEnv, aff *affineCt
 			want, _ := env.get(name)
 			got, _ := altEnv.get(name)
 			want, got = s.applyTypeSubst(want), s.applyTypeSubst(got)
-			if !typeEqual(want, got) || !s.unifyTypes(want, got) {
+			if !typeEqual(want, got) {
 				a, b := s.showT2(want, got)
 				fail(alt, fmt.Sprintf("alternatives bind '%s' to different types: %s vs %s", name, a, b))
 			} else if isAnyType(got) {
 				env.set(name, got)
+			} else if !isTypeVar(want) && !isTypeVar(got) {
+				// Whichever alternative matches, a function in the variable
+				// may have the effects of either.
+				env.set(name, s.mergeFnEffects(want, got))
+			} else {
+				s.unifyTypes(want, got)
 			}
 		}
 		for _, name := range ast.PatternVars(p.Alts[0]) {
