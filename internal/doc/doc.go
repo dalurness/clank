@@ -273,7 +273,7 @@ func builtinRegistry() []BuiltinEntry {
 		{"fs.append", tAny, "Add text to the end of a file (path, text), creating it if needed"},
 		{"fs.mv", tAny, "Move or rename a file or directory (from, to); replaces an existing file"},
 		{"fs.cp", tAny, "Copy a file, or a directory with its contents (from, to); replaces existing files"},
-		{"fs.stat", tAny, "Size in bytes, time modified in unix seconds (dt.from takes it) and whether it is a directory"},
+		{"fs.stat", tAny, "{size: Int in bytes, modified: Int in unix seconds (dt.from takes it), dir: Bool, link: Bool}. For a symbolic link, link is true and the rest describes what it points to; a link to nothing raises"},
 		{"fs.walk", tAny, "Paths of all files in a directory and everything below it, in name order"},
 		{"fs.rm", fn(tStr, tUnit), "Remove file or directory"},
 
@@ -369,7 +369,7 @@ func builtinRegistry() []BuiltinEntry {
 		{"str.pad", fn(tStr, fn(tInt, fn(tStr, tStr))), "Pad right to width with char"},
 		{"str.lpad", fn(tStr, fn(tInt, fn(tStr, tStr))), "Pad left to width with char"},
 		{"str.rev", fn(tStr, tStr), "Reverse string"},
-		{"str.lines", fn(tStr, tAnyList), "Split into lines; text that ends in a newline gives a last empty line"},
+		{"str.lines", fn(tStr, tAnyList), "Split into lines; a newline at the end starts no further line, so \"a\\nb\\n\" gives [\"a\", \"b\"] and \"\" gives []"},
 		{"str.words", fn(tStr, tAnyList), "Split into words (whitespace-separated)"},
 		{"str.chars", fn(tStr, tAnyList), "Split into individual characters"},
 		{"str.int", fn(tStr, tAny), "Parse integer, returns Option[Int]"},
@@ -384,8 +384,8 @@ func builtinRegistry() []BuiltinEntry {
 		{"srv.post", fn(tAny, fn(tStr, fn(tAny, tAny))), "Add POST route handler"},
 		{"srv.put", fn(tAny, fn(tStr, fn(tAny, tAny))), "Add PUT route handler"},
 		{"srv.del", fn(tAny, fn(tStr, fn(tAny, tAny))), "Add DELETE route handler"},
-		{"srv.start", fn(tAny, fn(tInt, tAny)), "Start the server and return at once. The server ends with the program, so keep main going, for example with a long sleep"},
-		{"srv.stop", fn(tAny, tUnit), "Stop HTTP server"},
+		{"srv.start", fn(tAny, fn(tInt, tAny)), "Start the server and return at once. When main ends, clank run keeps serving until srv.stop, proc.exit or Ctrl-C; clank test and clank eval stop the server"},
+		{"srv.stop", fn(tAny, tUnit), "Stop the HTTP server once running requests are answered. A handler may call it"},
 		{"srv.res", fn(tInt, fn(tStr, tAny)), "Create response: status body"},
 		{"srv.json", fn(tInt, fn(tAny, tAny)), "Create JSON response: status json"},
 		{"srv.hdr", fn(tAny, fn(tStr, fn(tStr, tAny))), "Add header to response"},
@@ -431,12 +431,13 @@ func builtinRegistry() []BuiltinEntry {
 
 		// CLI
 		{"cli.args", fn(tUnit, checker.NewTList(tStr)), "Program arguments as [Str] (script path and runner flags excluded)"},
-		{"cli.parse", fn(checker.NewTList(tAny), tAny), "cli.parse([opts]) parses program args against cli.opt descriptors; returns {cmd: Str, args: [Str] positionals, opts: record of --name values, flags: record of Bool}; traps if a required option is missing"},
-		{"cli.opt", fn(tStr, fn(tStr, fn(tStr, tAny))), "cli.opt(name, short, desc) builds an option descriptor: accepts --name VALUE, --name=VALUE, -short VALUE"},
-		{"cli.req", fn(tAny, tAny), "cli.req(opt) marks the option required — cli.parse traps when it is absent"},
+		{"cli.parse", fn(checker.NewTList(tAny), tAny), "cli.parse([cli.opt(\"top\", \"t\", \"How many\"), cli.switch(\"delete\", \"d\", \"Delete them\")]) reads the program's arguments; returns {cmd: Str, args: [Str] positionals, opts: record of values, flags: record of Bool}, best read with cli.get, cli.flag and cli.pos. Raises on an option that is not declared, lacks its value or is required and missing. After -- all arguments are positional"},
+		{"cli.opt", fn(tStr, fn(tStr, fn(tStr, tAny))), "cli.opt(name, short, desc) declares an option with a value: --name VALUE, --name=VALUE or -short VALUE. For one without a value use cli.switch"},
+		{"cli.switch", fn(tStr, fn(tStr, fn(tStr, tAny))), "cli.switch(name, short, desc) declares an option without a value, such as --delete or -d; read it with cli.flag"},
+		{"cli.req", fn(tAny, tAny), "cli.req(opt) marks the option required: cli.parse raises when it is absent"},
 		{"cli.def", fn(tAny, fn(tStr, tAny)), "cli.def(opt, value) sets the default used when the option is absent"},
 		{"cli.get", fn(tAny, fn(tStr, tAny)), "cli.get(parsed, name) looks up an option value from cli.parse's result: Some(Str) or None"},
-		{"cli.flag", fn(tAny, fn(tStr, tBool)), "cli.flag(parsed, name) is true when --name was passed with no value"},
+		{"cli.flag", fn(tAny, fn(tStr, tBool)), "cli.flag(parsed, name) is true when the switch --name was given"},
 		{"cli.pos", fn(tAny, fn(tInt, tAny)), "cli.pos(parsed, i) is the i-th positional argument: Some(Str) or None"},
 
 		// Iterator combinators

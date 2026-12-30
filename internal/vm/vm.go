@@ -133,6 +133,11 @@ type VM struct {
 	logContext map[string]string  // persistent key-value context
 	logJSON    bool              // JSON output mode; default true
 
+	// HTTP servers that have not stopped (on the root VM), and the server
+	// whose request this VM handles, if any.
+	servers map[*HttpServerState]bool
+	serving *HttpServerState
+
 	// Testing overrides
 	testArgs  []string   // if non-nil, cli.args uses this instead of os.Args
 	testStdin io.Reader  // if non-nil, io.stdin-lines reads from this
@@ -3333,15 +3338,17 @@ func (vm *VM) opSelectBuild(code []byte) error {
 // ── Public API ──
 
 // Execute creates a VM, runs the module, and returns the result + captured stdout.
+// HTTP servers still running at the end are stopped.
 // When the program calls proc.exit, the error is an *ExitError.
 func Execute(mod *compiler.BytecodeModule) (*Value, []string, error) {
-	return New(mod).runToExit()
+	return New(mod).runToExit(false)
 }
 
 // ExecuteArgs runs a module with an explicit program argument list —
 // cli.args and cli.parse see these instead of raw os.Args, so programs
 // receive only their own args (not "run" and the script path). Printed lines
-// are written to out as they come; a nil out returns them instead.
+// are written to out as they come; a nil out returns them instead. When main
+// has ended, the program goes on for as long as an HTTP server runs.
 func ExecuteArgs(mod *compiler.BytecodeModule, args []string, out io.Writer) (*Value, []string, error) {
 	v := New(mod)
 	if args == nil {
@@ -3349,13 +3356,14 @@ func ExecuteArgs(mod *compiler.BytecodeModule, args []string, out io.Writer) (*V
 	}
 	v.testArgs = args
 	v.out = out
-	return v.runToExit()
+	return v.runToExit(true)
 }
 
 // runToExit runs the entry word until it finishes or any task calls
 // proc.exit. The entry word runs in its own goroutine because it may be
-// blocked (on an await, a channel, a server) when another task exits.
-func (vm *VM) runToExit() (*Value, []string, error) {
+// blocked (on an await, a channel) when another task exits. With serve, it
+// then waits for the program's servers to stop.
+func (vm *VM) runToExit(serve bool) (*Value, []string, error) {
 	type outcome struct {
 		result *Value
 		err    error
@@ -3363,6 +3371,9 @@ func (vm *VM) runToExit() (*Value, []string, error) {
 	done := make(chan outcome, 1)
 	go func() {
 		result, err := vm.Run()
+		if err == nil && serve {
+			err = vm.waitForServers()
+		}
 		done <- outcome{result, err}
 	}()
 
@@ -3374,6 +3385,7 @@ func (vm *VM) runToExit() (*Value, []string, error) {
 	if ex := vm.exit.Load(); ex != nil {
 		out = outcome{err: ex}
 	}
+	vm.closeServers()
 
 	vm.mu.Lock()
 	stdout := append([]string(nil), vm.Stdout...)

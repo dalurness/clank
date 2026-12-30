@@ -19,7 +19,7 @@ type native struct {
 var natives = map[int]native{}
 
 func init() {
-	for _, table := range []map[string]NativeFunc{dictBuiltins, utilBuiltins, fileBuiltins, jsonBuiltins} {
+	for _, table := range []map[string]NativeFunc{dictBuiltins, utilBuiltins, fileBuiltins, jsonBuiltins, cliBuiltins} {
 		for name, fn := range table {
 			id, arity, ok := compiler.BuiltinWord(name)
 			if !ok {

@@ -3,7 +3,9 @@ package vm
 
 import (
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,6 +150,9 @@ type HttpServerState struct {
 	Routes     []HttpRoute
 	Middleware []Value
 	RootVM     interface{} // *VM
+
+	done chan struct{} // closed when the server has stopped
+	err  error         // why it stopped, unless the program stopped it
 }
 
 // HttpRoute is a single route in the HTTP server.
@@ -311,7 +316,7 @@ func ValueToString(v Value) string {
 	case TagINT:
 		return fmt.Sprintf("%d", v.IntVal)
 	case TagRAT:
-		return fmt.Sprintf("%g", v.RatVal)
+		return ratToString(v.RatVal)
 	case TagBOOL:
 		if v.BoolVal {
 			return "true"
@@ -329,6 +334,23 @@ func ValueToString(v Value) string {
 		return heapToString(v.Heap)
 	}
 	return "?"
+}
+
+// ratToString writes a Rat with the fewest digits that read back as the same
+// number, and always as a decimal: 1.0, not 1. Only very large and very small
+// numbers get an exponent.
+func ratToString(f float64) string {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return strconv.FormatFloat(f, 'g', -1, 64)
+	}
+	if abs := math.Abs(f); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		return strconv.FormatFloat(f, 'e', -1, 64)
+	}
+	s := strconv.FormatFloat(f, 'f', -1, 64)
+	if !strings.Contains(s, ".") {
+		s += ".0"
+	}
+	return s
 }
 
 func heapToString(o *HeapObject) string {

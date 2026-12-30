@@ -2,6 +2,7 @@ package vm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -114,6 +115,7 @@ func (vm *VM) builtinSrvStart() error {
 		Routes:     routes,
 		Middleware: middleware,
 		RootVM:     vm.root(),
+		done:       make(chan struct{}),
 	}
 
 	mux := http.NewServeMux()
@@ -135,8 +137,20 @@ func (vm *VM) builtinSrvStart() error {
 		return vm.raiseOrTrap("E900", fmt.Sprintf("srv.start: %v", listenErr))
 	}
 
+	root := vm.root()
+	root.mu.Lock()
+	if root.servers == nil {
+		root.servers = make(map[*HttpServerState]bool)
+	}
+	root.servers[srvState] = true
+	root.mu.Unlock()
+
 	go func() {
-		server.Serve(ln)
+		// After srv.stop, Serve returns while requests are still being
+		// answered; srv.stop then reports the end.
+		if err := server.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+			root.serverStopped(srvState, err)
+		}
 	}()
 
 	// Brief pause to let the server start accepting
@@ -144,6 +158,52 @@ func (vm *VM) builtinSrvStart() error {
 
 	vm.push(ValServer(srvState))
 	return nil
+}
+
+// serverStopped records that a server has ended, with the error that ended it
+// if the program didn't.
+func (vm *VM) serverStopped(srv *HttpServerState, err error) {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	if vm.servers[srv] {
+		delete(vm.servers, srv)
+		srv.err = err
+		close(srv.done)
+	}
+}
+
+// runningServer returns one of the servers that have not stopped, or nil.
+func (vm *VM) runningServer() *HttpServerState {
+	vm.mu.Lock()
+	defer vm.mu.Unlock()
+	for srv := range vm.servers {
+		return srv
+	}
+	return nil
+}
+
+// waitForServers returns when no server runs any more, or a task calls
+// proc.exit.
+func (vm *VM) waitForServers() error {
+	for srv := vm.runningServer(); srv != nil; srv = vm.runningServer() {
+		select {
+		case <-srv.done:
+			if srv.err != nil {
+				return vm.trap("E900", fmt.Sprintf("srv.start: %v", srv.err))
+			}
+		case <-vm.exitCh:
+			return nil
+		}
+	}
+	return nil
+}
+
+// closeServers ends the servers that still run, and their connections.
+func (vm *VM) closeServers() {
+	for srv := vm.runningServer(); srv != nil; srv = vm.runningServer() {
+		srv.Server.(*http.Server).Close()
+		vm.serverStopped(srv, nil)
+	}
 }
 
 func (vm *VM) handleRequest(srvState *HttpServerState, w http.ResponseWriter, r *http.Request) {
@@ -200,6 +260,7 @@ func (vm *VM) handleRequest(srvState *HttpServerState, w http.ResponseWriter, r 
 	// Spawn a child VM for this request
 	rootVM := srvState.RootVM.(*VM)
 	child := rootVM.spawnRequestVM()
+	child.serving = srvState
 
 	// Compose middleware around the handler: first-registered runs outermost.
 	// Each middleware is fn(req, next); its next is the rest of the chain.
@@ -279,18 +340,30 @@ func (vm *VM) builtinSrvStop() error {
 	if v.Tag != TagHEAP || v.Heap.Kind != KindServer || v.Heap.Server == nil {
 		return vm.trap("E002", "srv.stop: expected Server")
 	}
-	srv := v.Heap.Server.Server.(*http.Server)
+	state := v.Heap.Server
+	if vm.serving == state {
+		// Called by one of the server's own handlers: waiting here for
+		// all requests to end would wait for this one.
+		go vm.root().stopServer(state)
+	} else if err := vm.root().stopServer(state); err != nil {
+		return vm.trap("E900", fmt.Sprintf("srv.stop: %v", err))
+	}
+	vm.push(ValUnit())
+	return nil
+}
+
+// stopServer lets running requests finish, for up to two seconds.
+func (vm *VM) stopServer(state *HttpServerState) error {
+	defer vm.serverStopped(state, nil)
+	srv := state.Server.(*http.Server)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		// Graceful shutdown can stall on connections the client dialed but
 		// never used (they look non-idle to Shutdown until they age out).
 		// Force-close them rather than failing the program.
-		if closeErr := srv.Close(); closeErr != nil {
-			return vm.trap("E900", fmt.Sprintf("srv.stop: %v", closeErr))
-		}
+		return srv.Close()
 	}
-	vm.push(ValUnit())
 	return nil
 }
 

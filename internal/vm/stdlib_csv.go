@@ -199,7 +199,7 @@ func valueToCsvRecords(list []Value) [][]string {
 				if cell.Tag == TagSTR {
 					cells[j] = cell.StrVal
 				} else {
-					cells[j] = valShow(cell)
+					cells[j] = ValueToString(cell)
 				}
 			}
 			records[i] = cells

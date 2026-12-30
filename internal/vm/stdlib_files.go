@@ -52,11 +52,16 @@ var fileBuiltins = map[string]NativeFunc{
 		if err != nil {
 			return Value{}, err
 		}
+		entry, err := os.Lstat(path)
+		if err != nil {
+			return Value{}, err
+		}
 		return ValRecord(map[string]Value{
 			"size":     ValInt(int(info.Size())),
 			"modified": ValInt(int(info.ModTime().Unix())),
 			"dir":      ValBool(info.IsDir()),
-		}, []string{"size", "modified", "dir"}), nil
+			"link":     ValBool(entry.Mode()&fs.ModeSymlink != 0),
+		}, []string{"size", "modified", "dir", "link"}), nil
 	}),
 	"fs.walk": onPath("fs.walk", func(vm *VM, root string) (Value, error) {
 		files := []Value{}

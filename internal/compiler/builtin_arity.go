@@ -41,7 +41,7 @@ var builtinArity = parseArities(
 	str.join str.pfx str.ridx str.sfx str.split sub tuple.get tvar-put tvar-write zip`,
 
 	`dict.get-or dict.set par-map
-	cli.opt col.scan fold iter.fold iter.scan json.set ref-cas rx.replace
+	cli.opt cli.switch col.scan fold iter.fold iter.scan json.set ref-cas rx.replace
 	srv.del srv.get srv.hdr srv.post srv.put str.lpad str.pad str.rep str.rep1 str.slc`,
 
 	`dict.update`,
