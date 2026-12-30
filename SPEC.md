@@ -134,7 +134,8 @@ both. Rules worth knowing:
   the callback runs when it is pulled.
 - `div` and `mod` are pure: division by zero can be caught with a `raise` arm
   but does not add `exn`. Likewise `<async>` already includes a closed channel
-  or a failed task, so `recv` and `await` do not add `exn`.
+  or a failed task, so `recv` and `await` do not add `exn`, and `cli.parse`
+  raises on wrong arguments without adding it.
 - Registering a `srv.*` handler is pure; it runs under `srv.start`, and a
   raise inside it becomes a 500 response.
 - Not tracked: a function that has become an `Any` value, for example one read
@@ -326,8 +327,10 @@ and lists of those. Ordering functions is error **E205**.
 `col.sum`, `col.prod` and `iter.sum` return an `Int` while every element is
 one, and a `Rat` otherwise. The comparator of `col.sortby` returns an `Int`
 (negative, zero, positive) or an `Ordering`, so `fn(a, b) => cmp(a, b)` works.
-`json.dec` keeps whole numbers in the `Int` range exact; larger ones become
-the nearest `Rat`.
+`json.dec` gives an `Int` for a number written without a decimal point or
+exponent, and the nearest `Rat` for others and for those outside the `Int`
+range. A `Rat` is always written as a decimal, by `show` and `json.enc` alike:
+`1.0`, not `1`. `json.as` takes `5.0` where the template has an `Int`.
 
 | Category | Functions |
 |----------|-----------|
@@ -375,7 +378,7 @@ keys, give `json.as` a dict with one example entry:
 
 | Module | Functions | Purpose |
 |--------|-----------|---------|
-| `fs` | `fs.read`, `fs.write`, `fs.exists`, `fs.ls`, `fs.mkdir`, `fs.rm`, `fs.append`, `fs.mv`, `fs.cp`, `fs.stat`, `fs.walk` | File I/O. `fs.cp` copies a directory with its contents, and symbolic links in it as links; `fs.stat` returns `{size: Int, modified: Int, dir: Bool}` with the time in unix seconds; `fs.walk` lists every file below a directory |
+| `fs` | `fs.read`, `fs.write`, `fs.exists`, `fs.ls`, `fs.mkdir`, `fs.rm`, `fs.append`, `fs.mv`, `fs.cp`, `fs.stat`, `fs.walk` | File I/O. `fs.cp` copies a directory with its contents, and symbolic links in it as links; `fs.stat` returns `{size: Int, modified: Int, dir: Bool, link: Bool}` with the time in unix seconds, and for a symbolic link describes its target, with `link` true; `fs.walk` lists every file below a directory |
 | `path` | `path.base`, `path.dir`, `path.ext`, `path.join(a, b)` | File paths, with the system's separator |
 | `json` | `json.enc`, `json.dec`, `json.get`, `json.set`, `json.keys`, `json.del`, `json.merge`, `json.type`, `json.pretty`, `json.as`, `json.or` | JSON encode/decode; `json.as(raw, template)` is the typed decode: the template value doubles as the schema (`json.as(json.dec(body), {name: "", age: 0, nick: Some("")})` returns `{name: Str, age: Int, nick: Option<Str>}`; mismatches raise with a path like `user.roles[1]: expected Str, got Int`). `json.or` is the lenient variant: missing/mismatched fields take the template's defaults |
 | `env` | `env.get`, `env.set`, `env.has`, `env.all` | Environment variables |
@@ -389,8 +392,8 @@ keys, give `json.as` a dict with one example entry:
 | `dt` | `dt.now`, `dt.unix`, `dt.from`, `dt.to`, `dt.parse`, `dt.fmt`, `dt.add`, `dt.sub`, `dt.tz`, `dt.iso`, `dt.ms`, `dt.sec`, `dt.min`, `dt.hr`, `dt.day` | Date/time. Formats are written `YYYY-MM-DD HH:mm:ss` or `%Y-%m-%d %H:%M:%S` |
 | `csv` | `csv.dec`, `csv.enc`, `csv.decf`, `csv.encf`, `csv.hdr`, `csv.rows`, `csv.maps`, `csv.opts` | CSV encode/decode; `csv.opts({delim: ";"}, text)` parses with another separator. Rows must all have as many fields as the first; others raise |
 | `log` | `log.trace`, `log.debug`, `log.info`, `log.warn`, `log.error`, `log.level`, `log.ctx`, `log.json` | Structured logging (stderr) |
-| `cli` | `cli.args`, `cli.parse`, `cli.opt`, `cli.req`, `cli.def`, `cli.get`, `cli.flag`, `cli.pos` | CLI argument parsing |
-| `srv` | `srv.new`, `srv.get`, `srv.post`, `srv.put`, `srv.del`, `srv.start`, `srv.stop`, `srv.res`, `srv.json`, `srv.hdr`, `srv.mw` | HTTP server. A handler takes `{method, path, headers, body, params, query}` and returns `srv.res(status, text)` or `srv.json(status, value)`; the path `/users/:id` puts `id` in `params`. `srv.start` returns at once and the server ends with the program |
+| `cli` | `cli.args`, `cli.parse`, `cli.opt`, `cli.switch`, `cli.req`, `cli.def`, `cli.get`, `cli.flag`, `cli.pos` | CLI argument parsing. `cli.opt(name, short, desc)` declares an option with a value (`cli.get`), `cli.switch(name, short, desc)` one without (`cli.flag`). `cli.parse` raises on an option that is not declared, lacks its value, or is required (`cli.req`) and missing |
+| `srv` | `srv.new`, `srv.get`, `srv.post`, `srv.put`, `srv.del`, `srv.start`, `srv.stop`, `srv.res`, `srv.json`, `srv.hdr`, `srv.mw` | HTTP server. A handler takes `{method, path, headers, body, params, query}` and returns `srv.res(status, text)` or `srv.json(status, value)`; the path `/users/:id` puts `id` in `params`. `srv.start` returns at once; when `main` ends, `clank run` keeps serving until `srv.stop`, `proc.exit` or Ctrl-C |
 | streaming | `fs.stream-lines`, `http.stream-lines`, `proc.stream`, `io.stdin-lines` | Lazy line iterators |
 
 ### Async & Concurrency

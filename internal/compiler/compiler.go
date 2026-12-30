@@ -137,7 +137,7 @@ var vmBuiltins = map[string]int{
 	"path.dir": 428, "path.ext": 429, "path.join": 430, "par-map": 431,
 	"fs.append": 432, "fs.mv": 433, "fs.cp": 434, "fs.stat": 435,
 	"fs.walk": 436, "json.del": 437, "json.type": 438, "json.pretty": 439,
-	"show$Dict": 440, "eq$Dict": 441, "clone$Dict": 442,
+	"show$Dict": 440, "eq$Dict": 441, "clone$Dict": 442, "cli.switch": 443,
 }
 
 // ── Code Emitter ──

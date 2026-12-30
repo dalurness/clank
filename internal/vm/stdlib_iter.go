@@ -724,7 +724,7 @@ func (vm *VM) builtinIterJoin() error {
 		if v == nil {
 			break
 		}
-		parts = append(parts, valShow(*v))
+		parts = append(parts, ValueToString(*v))
 	}
 	result := ""
 	for i, p := range parts {
