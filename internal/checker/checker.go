@@ -3090,7 +3090,7 @@ func (s *checkerState) inferExprType(
 		for i, p := range e.Params {
 			var pt Type
 			if p.Type != nil {
-				pt = resolveType(s.records.typ(p.Type, nil), s)
+				pt = resolveTypeWithVars(s.records.typ(p.Type, nil), s.sigTypeParams, s)
 			} else if i < len(hint) && hint[i] != nil {
 				pt = hint[i]
 			} else {

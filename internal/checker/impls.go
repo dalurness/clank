@@ -45,6 +45,7 @@ func (s *checkerState) checkImplBodies(
 		result := resolveTypeWithVars(sig.ReturnType, types, s)
 		declared := s.declaredEffectRow(sig.Effects, sig.Subtracted, aliases, types)
 
+		s.sigTypeParams = nil // those of another definition
 		var got Type
 		var scope *effectScope
 		lam, isLambda := m.Body.(ast.ExprLambda)

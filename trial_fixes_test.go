@@ -279,3 +279,25 @@ func checkOnly(t *testing.T, src string) (stderr string, code int) {
 	_, stderr, code = runClank(t, "check", filepath.Join(writeProject(t, map[string]string{"a.clk": src}), "a.clk"))
 	return stderr, code
 }
+
+func TestLambdaTypesCanUseTheSignaturesParameters(t *testing.T) {
+	expectOutput(t, `
+type Box<A> = Box(A)
+pair : (xs: [A], z: B) -> <> [(A, B)] = map(xs, fn(x: A) => (x, z))
+unbox : (bs: [Box<A>]) -> <> [A] = map(bs, fn(b: Box<A>) => match b { Box(x) => x })
+pick : (f: (A) -> Bool, xs: [A]) -> <> [A] = fold(xs, [], fn(acc: [A], x: A) => if f(x) then acc ++ [x] else acc)
+impl Show for Box<A> { show = fn(b) => { let f = fn(x: A) => "box" match b { Box(x) => f(x) } } }
+main : () -> <io> () = {
+  print(show(pair([1], "a")))
+  print(show(unbox([Box(1), Box(2)])))
+  print(show(pick(fn(n) => n > 1, [1, 2])))
+  print(show(Box(1)))
+}
+`, "[(1, a)]\n[1, 2]\n[2]\nbox")
+	if stderr, code := checkOnly(t, `
+swap : (x: A, y: B) -> <> [A] = map([y], fn(v: A) => v)
+main : () -> <> () = ()
+`); code == 0 {
+		t.Errorf("a B was accepted as an A: %s", stderr)
+	}
+}
