@@ -30,7 +30,7 @@ one pass.
 
 ## Cold start
 
-- ` + "`clank spec`" + ` — the full language spec (~3500 tokens, read it once)
+- ` + "`clank spec`" + ` — the full language spec (about 10,000 tokens, read it once)
 - ` + "`clank doc`" + ` / ` + "`clank doc search <q>`" + ` / ` + "`clank doc show <name>`" + ` — stdlib + project docs
 - Every command accepts ` + "`--json`" + ` for structured output and ` + "`--help`" + ` for usage
 
@@ -102,6 +102,8 @@ Gotchas:
 - Match arms take conditions and alternatives: ` + "`x if x > 9 => ...`" + `,
   ` + "`Ok(n) | Err(n) => ...`" + `. An arm with a condition doesn't make a match exhaustive
 - ` + "`let Entry(id, _) = e`" + ` works when the type has one constructor; else use ` + "`match`" + `
+- Lambdas and ` + "`fold`" + ` take patterns too: ` + "`map(pairs, fn((a, b)) => a + b)`" + `.
+  ` + "`let xs: [Int] = []`" + ` states a type where one is needed
 - ` + "`if c then f()`" + ` needs no ` + "`else`" + ` when ` + "`f()`" + ` gives ` + "`()`" + `. ` + "`then`" + `, ` + "`else`" + ` and
   ` + "`do`" + ` take one expression: put several in ` + "`{ ... }`" + `
 - Type parameters and effect variables are uppercase:
