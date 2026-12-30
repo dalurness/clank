@@ -124,15 +124,6 @@ type SelectArm struct {
 	Handler Value
 }
 
-// RefCell is a mutable reference cell.
-type RefCell struct {
-	ID          int
-	Val         Value
-	Closed      bool
-	HandleCount int
-	Empty       bool
-}
-
 // TVar is an STM transactional variable.
 type TVar struct {
 	mu          sync.Mutex

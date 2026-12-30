@@ -294,7 +294,7 @@ func (vm *VM) builtinCloneRef() error {
 	if v.Tag != TagHEAP || v.Heap.Kind != KindRef {
 		return vm.trap("E002", "clone$Ref: expected Ref")
 	}
-	v.Heap.Ref.HandleCount++
+	v.Heap.Ref.addHandles(1)
 	vm.push(ValRef(v.Heap.Ref))
 	return nil
 }

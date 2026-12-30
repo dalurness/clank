@@ -82,6 +82,7 @@ type VM struct {
 	ip          int
 	currentWord *compiler.BytecodeWord
 	halted      bool
+	waitsFor    *RefCell // the ref this task waits to change; see refTurns
 
 	// Set on the root VM by proc.exit; exitCh closes at the same moment.
 	exit   atomic.Pointer[ExitError]
@@ -1221,60 +1222,26 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		initial, _ := vm.pop()
 		root := vm.root()
 		root.mu.Lock()
-		ref := &RefCell{ID: root.nextRefID, Val: initial, HandleCount: 1}
+		ref := newRefCell(root.nextRefID, initial)
 		root.nextRefID++
 		root.mu.Unlock()
 		vm.push(ValRef(ref))
 	case compiler.OpREF_READ:
-		v, _ := vm.pop()
-		if v.Tag != TagHEAP || v.Heap.Kind != KindRef {
-			return vm.trap("E002", "REF_READ: expected Ref")
-		}
-		vm.push(v.Heap.Ref.Val)
-	case compiler.OpREF_WRITE:
-		newVal, _ := vm.pop()
-		refVal, _ := vm.pop()
-		if refVal.Tag != TagHEAP || refVal.Heap.Kind != KindRef {
-			return vm.trap("E002", "REF_WRITE: expected Ref")
-		}
-		refVal.Heap.Ref.Val = newVal
-		vm.push(ValUnit())
-	case compiler.OpREF_CAS:
-		newVal, _ := vm.pop()
-		expected, _ := vm.pop()
-		refVal, _ := vm.pop()
-		if refVal.Tag != TagHEAP || refVal.Heap.Kind != KindRef {
-			return vm.trap("E002", "REF_CAS: expected Ref")
-		}
-		ref := refVal.Heap.Ref
-		old := ref.Val
-		if ValuesEqual(old, expected) {
-			ref.Val = newVal
-			vm.push(ValTuple([]Value{ValBool(true), old}))
-		} else {
-			vm.push(ValTuple([]Value{ValBool(false), old}))
-		}
-
-	case compiler.OpREF_MODIFY:
-		fn, _ := vm.pop()
-		refVal, _ := vm.pop()
-		if refVal.Tag != TagHEAP || refVal.Heap.Kind != KindRef {
-			return vm.trap("E002", "REF_MODIFY: expected Ref")
-		}
-		ref := refVal.Heap.Ref
-		result, err := vm.callBuiltinFn(fn, []Value{ref.Val})
+		ref, err := vm.popRef("ref-read")
 		if err != nil {
 			return err
 		}
-		ref.Val = result
-		vm.push(result)
+		vm.push(ref.read())
+	case compiler.OpREF_WRITE:
+		return vm.refWrite()
+	case compiler.OpREF_CAS:
+		return vm.refCas()
+	case compiler.OpREF_MODIFY:
+		return vm.refModify()
 	case compiler.OpREF_CLOSE:
 		v, _ := vm.pop()
 		if v.Tag == TagHEAP && v.Heap.Kind == KindRef {
-			v.Heap.Ref.HandleCount--
-			if v.Heap.Ref.HandleCount <= 0 {
-				v.Heap.Ref.Closed = true
-			}
+			v.Heap.Ref.addHandles(-1)
 		} else if v.Tag == TagHEAP && v.Heap.Kind == KindTVar {
 			v.Heap.TVar.HandleCount--
 			if v.Heap.TVar.HandleCount <= 0 {
@@ -1805,17 +1772,8 @@ func (vm *VM) callBuiltin(wordID int) error {
 		return vm.builtinCloneRef()
 	case 259:
 		return vm.builtinCloneTVar()
-	case 260: // ref-swap
-		newVal, _ := vm.pop()
-		refVal, _ := vm.pop()
-		if refVal.Tag != TagHEAP || refVal.Heap.Kind != KindRef {
-			return vm.trap("E002", "ref-swap: expected Ref")
-		}
-		ref := refVal.Heap.Ref
-		old := ref.Val
-		ref.Val = newVal
-		vm.push(old)
-		return nil
+	case 260:
+		return vm.refSwap()
 
 	// Iterator combinators
 	case 70: // iter.of
