@@ -267,7 +267,7 @@ test/
 - **[SPEC.md](SPEC.md)** — Complete language specification (~3500 tokens, fits in one context window)
 - **[RATIONALE.md](RATIONALE.md)** — Design decisions and the reasoning behind them
 - **[ROADMAP.md](ROADMAP.md)** — What's done, what's next
-- **[docs/](docs/)** — Feature deep-dives (effect system, affine types, refinement types, VM instruction set, etc.)
+- **[docs/](docs/README.md)** — Packages in detail, affine and refinement types, and an archive of the original design documents
 
 ## Current Status
 

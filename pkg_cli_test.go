@@ -178,7 +178,7 @@ main : () -> <io> () = print(dot() ++ show(Box) ++ match kind() { First => "1", 
 func TestPkgIdenticalTypesAreShared(t *testing.T) {
 	p := newPkgProject(t)
 	p.write("lib/clank.pkg", manifestOf("lib", "0.1.0", ""))
-	p.write("lib/src/lib.clk", "pub type Option<a> = None | Some(a)\npub half : (x: Int) -> <> Option<Int> = if x % 2 == 0 then Some(x / 2) else None\n")
+	p.write("lib/src/lib.clk", "pub type Option<A> = None | Some(A)\npub half : (x: Int) -> <> Option<Int> = if x % 2 == 0 then Some(x / 2) else None\n")
 	p.ok("pkg", "add", "./lib")
 	p.write("main.clk", `use &lib (half)
 type Option<t> = None | Some(t)
