@@ -498,7 +498,7 @@ func (b *binder) adopt(inner *binder) {
 func (b *binder) effects(refs []ast.EffectRef) []ast.EffectRef {
 	out := make([]ast.EffectRef, len(refs))
 	for i, r := range refs {
-		out[i] = ast.EffectRef{Name: b.typeName(r.Name), Args: b.nameList(r.Args)}
+		out[i] = ast.EffectRef{Name: b.typeName(r.Name), Args: b.typeExprs(r.Args)}
 		if r.Raises != nil {
 			out[i].Raises = b.typeExpr(r.Raises)
 		}

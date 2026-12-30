@@ -143,7 +143,8 @@ both. Rules worth knowing:
   out of an `Option` by an unannotated lambda.
 - `exn[T]` names the type raised. The body may then raise nothing else (E401),
   and `e` in a handler's `raise e` arm has type `T`; under a plain `exn` it can
-  be anything. Library functions raise `Str` messages, so `<io, exn[Str]>` fits
+  be anything. Awaiting a failed task raises the text of its error, a `Str`.
+  Library functions raise `Str` messages, so `<io, exn[Str]>` fits
   a function that calls `fs.read`. Runtime errors that no row shows, such as
   division by zero, reach a `raise` arm as a `Str` whatever `T` is.
 - A name in a row must be a built-in effect, a declared or imported one, or an
@@ -273,7 +274,7 @@ pub mean : (xs: [Rat]) -> <> Rat = ...
 - **Aliased import**: `use foo as f` — call as `f.x()`, `f.y()`; `use foo (x as z)` — call as `z()`
 - **Importing a type** automatically includes its constructors, importing an effect its operations, and importing an interface its methods
 - **Visibility**: private by default, `pub` to export
-- **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it. A file may declare its own `Result`, `Ok` or `Err`, which then differs from the built-in one in that file and in files that import it
+- **Names**: each file sees its own functions and what it imports, nothing else. This covers types, constructors, effects and interfaces as well as functions. Files may reuse a name; two types of one name in different files are different types, unless their declarations are identical. A file's own definition wins over an import, and a name it neither defines nor imports is the builtin. `Option`, `Ordering`, their constructors and `raise` belong to the language: a file may repeat their declaration but not change it. A file may declare its own `Result`, `Ok` or `Err`, which then differs from the built-in one in that file and in files that use it
 - **Type parameters**: an uppercase name in a signature that is no type of the file, of a module it uses or of the library is a type parameter (`T`, `Elem`). A lowercase name in a function signature that is no type is error **E313**
 - **Duplicates**: defining a function, type, constructor or effect operation twice in one file is error **E309**
 - **Builtins need no import**: `print`, `show`, `map`, `filter`, etc. and all `std.*` modules are always available

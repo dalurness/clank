@@ -3,6 +3,7 @@ package checker
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/dalurness/clank/internal/ast"
 	"github.com/dalurness/clank/internal/token"
@@ -23,7 +24,15 @@ type recordTypes struct {
 	// inDecl is the record type whose declaration is being read, which has
 	// to name its type parameters.
 	inDecl string
+	// uses counts the names replaced in that declaration, see maxRecordUses.
+	uses     int
+	tooLarge bool
 }
+
+// maxRecordUses limits how many record types one declaration may mention,
+// counting those inside them. Pairs of pairs of pairs double with every step,
+// and the checker sees them written out.
+const maxRecordUses = 5000
 
 // newRecordTypes collects the program's record types and reports those that
 // can't be expanded.
@@ -47,7 +56,16 @@ func newRecordTypes(s *checkerState, program *ast.Program, errors *[]TypeError) 
 	}
 	for _, tl := range program.TopLevels {
 		if d, ok := tl.(ast.TopTypeDecl); ok && d.Record != nil && !r.broken[d.Name] {
-			r.inDecl = d.Name
+			fields := map[string]bool{}
+			if rec, ok := d.Record.(ast.TypeRecord); ok {
+				for _, f := range rec.Fields {
+					if fields[f.Name] {
+						r.report("E309", d.Loc, "record type '%s' has two fields named '%s'", d.Name, f.Name)
+					}
+					fields[f.Name] = true
+				}
+			}
+			r.inDecl, r.uses = d.Name, 0
 			r.open = []string{d.Name}
 			r.typ(d.Record, own(d.TypeParams))
 		}
@@ -96,6 +114,10 @@ func (r *recordTypes) typ(te ast.TypeExpr, bound map[string]ast.TypeExpr) ast.Ty
 func (r *recordTypes) name(te ast.TypeExpr, name string, args []ast.TypeExpr, loc token.Loc) ast.TypeExpr {
 	unknown := ast.TypeName{Name: "Any", Loc: loc}
 	if module, member, ok := cutModule(name); ok {
+		if i := strings.LastIndexByte(module, '.'); i >= 0 {
+			r.report("E300", loc, "unknown type '%s': the last part of a module's path stands for it — add `use %s` and write '%s.%s'", name, module, module[i+1:], member)
+			return unknown
+		}
 		r.report("E300", loc, "unknown type '%s': '%s' is no module this file uses as a whole — add `use %s`, or write '%s' if you import it by name", name, module, module, member)
 		return unknown
 	}
@@ -121,6 +143,14 @@ func (r *recordTypes) name(te ast.TypeExpr, name string, args []ast.TypeExpr, lo
 	}
 	if len(args) != len(d.TypeParams) {
 		r.report("E314", loc, "type '%s' takes %d type parameter(s), got %d", name, len(d.TypeParams), len(args))
+		return unknown
+	}
+	if r.uses++; r.inDecl != "" && r.uses > maxRecordUses {
+		r.broken[r.inDecl] = true
+		if !r.tooLarge {
+			r.tooLarge = true
+			r.report("E315", r.decls[r.inDecl].Loc, "record type '%s' is too large with the record types in it written out; give one of them a constructor, as in `type %s = %s({...})`", r.inDecl, name, name)
+		}
 		return unknown
 	}
 	bound := make(map[string]ast.TypeExpr, len(args))
@@ -162,6 +192,11 @@ func (r *recordTypes) effects(row []ast.EffectRef, bound map[string]ast.TypeExpr
 		if e.Raises != nil {
 			e.Raises = r.typ(e.Raises, bound)
 		}
+		args := make([]ast.TypeExpr, len(e.Args))
+		for j, a := range e.Args {
+			args[j] = r.typ(a, bound)
+		}
+		e.Args = args
 		out[i] = e
 	}
 	return out
@@ -237,7 +272,88 @@ func (r *recordTypes) program(p *ast.Program) *ast.Program {
 		}
 		out = append(out, tl)
 	}
+	r.checkAliases(out)
 	return &ast.Program{TopLevels: out}
+}
+
+// checkAliases reports effect aliases that contain themselves inside a type,
+// as in `effect alias A = <exn[() -> <A> Int]>`, and takes the types out.
+func (r *recordTypes) checkAliases(tls []ast.TopLevel) {
+	refs := map[string][]string{}   // every name an alias mentions
+	inType := map[string][]string{} // those inside a type
+	for _, tl := range tls {
+		d, ok := tl.(ast.TopEffectAlias)
+		if !ok {
+			continue
+		}
+		var typ func(ast.TypeExpr) ast.TypeExpr
+		var row func([]ast.EffectRef) []ast.EffectRef
+		mention := func(name string) { inType[d.Name] = append(inType[d.Name], name) }
+		typ = func(t ast.TypeExpr) ast.TypeExpr {
+			if name, ok := t.(ast.TypeName); ok {
+				mention(name.Name)
+			}
+			return ast.MapType(t, typ, row)
+		}
+		types := func(e ast.EffectRef) {
+			if e.Raises != nil {
+				typ(e.Raises)
+			}
+			for _, a := range e.Args {
+				typ(a)
+			}
+		}
+		row = func(es []ast.EffectRef) []ast.EffectRef {
+			for _, e := range es {
+				mention(e.Name)
+				types(e)
+			}
+			return es
+		}
+		for _, e := range slices.Concat(d.Effects, d.Subtracted) {
+			refs[d.Name] = append(refs[d.Name], e.Name)
+			types(e)
+		}
+		refs[d.Name] = append(refs[d.Name], inType[d.Name]...)
+	}
+	reaches := func(from, to string) bool {
+		seen := map[string]bool{}
+		var walk func(string) bool
+		walk = func(name string) bool {
+			if name == to {
+				return true
+			}
+			if seen[name] {
+				return false
+			}
+			seen[name] = true
+			return slices.ContainsFunc(refs[name], walk)
+		}
+		return walk(from)
+	}
+	plain := func(row []ast.EffectRef) []ast.EffectRef {
+		out := make([]ast.EffectRef, len(row))
+		for i, e := range row {
+			out[i] = ast.EffectRef{Name: e.Name}
+		}
+		return out
+	}
+	for i, tl := range tls {
+		d, ok := tl.(ast.TopEffectAlias)
+		if ok && slices.ContainsFunc(inType[d.Name], func(name string) bool { return reaches(name, d.Name) }) {
+			r.report("E315", d.Loc, "effect alias '%s' contains itself, inside a type in its row", d.Name)
+			d.Effects, d.Subtracted = plain(d.Effects), plain(d.Subtracted)
+			tls[i] = d
+		}
+	}
+}
+
+// constructorHint explains `User({...})` for a record type.
+func (r *recordTypes) constructorHint(name string) string {
+	if r == nil || r.decls[name].Record == nil {
+		return ""
+	}
+	return fmt.Sprintf("; '%s' names a record type, which has no constructor: write the record itself, {...}", ast.SourceName(name))
 }
 
 func typeHead(te ast.TypeExpr) string {

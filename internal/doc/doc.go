@@ -154,6 +154,13 @@ func showEffect(e ast.EffectRef) string {
 	if e.Raises != nil {
 		return e.Name + "[" + ShowTypeExpr(e.Raises) + "]"
 	}
+	if len(e.Args) > 0 {
+		args := make([]string, len(e.Args))
+		for i, a := range e.Args {
+			args[i] = ShowTypeExpr(a)
+		}
+		return e.Name + "<" + strings.Join(args, ", ") + ">"
+	}
 	return e.Name
 }
 

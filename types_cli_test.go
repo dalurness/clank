@@ -1,6 +1,7 @@
 package clank_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -95,6 +96,10 @@ main : () -> <io> () = print(f({name: "ann"}, bank.Cash))
 
 func TestRecordTypeErrors(t *testing.T) {
 	const main = "\nmain : () -> <io> () = print(\"x\")\n"
+	doubling := "type A0 = {x: Int}\n"
+	for i := 1; i < 40; i++ {
+		doubling += fmt.Sprintf("type A%d = {a: A%d, b: A%d}\n", i, i-1, i-1)
+	}
 	for name, c := range map[string]struct {
 		src  string
 		want []string
@@ -117,6 +122,11 @@ func TestRecordTypeErrors(t *testing.T) {
 		"no such module":      {`f : (x: ledgr.Account) -> <> Int = 1`, []string{"E300", "add `use ledgr`"}},
 		"in a lambda":         {`f : () -> <> [Int] = map([1], fn(x: ledgr.A) => 1)`, []string{"E300", "ledgr.A"}},
 		"Result with one":     {`f : () -> <> Result<Int> = Ok(1)`, []string{"E314", "Result<value, error>"}},
+		"doubling":            {doubling, []string{"E315", "too large"}},
+		"field twice":         {`type U = {n: Int, n: Str}`, []string{"E309", "two fields named 'n'"}},
+		"as a constructor":    {"type U = {n: Int}\nu : () -> <> U = U({n: 1})", []string{"E300", "'U' names a record type"}},
+		"alias in itself":     {"effect alias A = <exn[() -> <B> Int]>\neffect alias B = <io, A>\nf : () -> <A> Int = 1", []string{"E315", "effect alias 'A'"}},
+		"whole path":          {`f : (x: util.shapes.S) -> <> Int = 1`, []string{"E300", "`use util.shapes` and write 'shapes.S'"}},
 		"brackets":            {`f : () -> <state[Int]> Int = 1`, []string{"E100", "only exn takes a type"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -232,8 +242,14 @@ main : () -> <io> () = {
 		"plain callback": {"r : (f: () -> <exn[ParseErr]> Int) -> <exn> Int = f()\nh : () -> <exn> Int = 1\ng : () -> <exn> Int = r(h)", []string{"E304"}},
 		"interface": {"interface Go { go : (Self) -> <exn[Str]> Int }\nimpl Go for ParseErr { go = fn(e) => raise(e) }",
 			[]string{"E401", "method 'go' of interface Go declares exn[Str]"}},
-		"lowercase":  {`f : () -> <exn[t]> Int = raise(1)`, []string{"E313", "write T"}},
-		"undeclared": {`f : () -> <> Int = raise("x")`, []string{"E401", "'exn' not declared"}},
+		"task":                    {`f : () -> <async, exn[ParseErr]> Int = await(spawn(fn() => parse("x")))`, []string{"E401", "raises Str"}},
+		"type parameter":          {`f : (x: A) -> <exn[Str]> Int = raise(x)`, []string{"E401", "raises A"}},
+		"callback's parameter":    {`f : (g: () -> <exn[E]> Int) -> <exn[Str]> Int = { let a = g()  raise("s") }`, []string{"E401", "raises E"}},
+		"returned lambda":         {`f : (s: Str) -> <> (Int -> <exn[Str]> Int) = fn(n) => raise(n)`, []string{"E307", "exn[Int]"}},
+		"lambda in a record":      {`f : (s: Str) -> <> {run: Int -> <exn[Str]> Int} = {run: fn(n) => raise(n)}`, []string{"E302", "exn[Int]"}},
+		"record through an alias": {"type U = {n: Str}\neffect alias F<E> = <io, exn[E]>\ng : (u: U) -> <F<U>> Int = raise(u)\nh : (u: U) -> <F<[Str]>> Int = raise(u)", []string{"E401", "function 'h' declares exn[[Str]]"}},
+		"lowercase":               {`f : () -> <exn[t]> Int = raise(1)`, []string{"E313", "write T"}},
+		"undeclared":              {`f : () -> <> Int = raise("x")`, []string{"E401", "'exn' not declared"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			checkFails(t, map[string]string{"main.clk": parseErr + c.src + main}, c.want...)
@@ -255,5 +271,63 @@ pub f : (u:ledger.Account)-><io,exn[User]> Int = 1
 		if code != 0 || !(strings.Contains(out, "exn[User]") || strings.Contains(out, "type User = {name: Str, age: Int}")) {
 			t.Errorf("%v: %s%s", cmd, out, stderr)
 		}
+	}
+}
+
+// These ran before exn[T] and Result came in.
+func TestOlderProgramsKeepTheirMeaning(t *testing.T) {
+	for name, c := range map[string]struct{ src, want string }{
+		"own order of Ok and Err": {`
+type Status = Err | Warn | Ok deriving (Show, Eq, Ord)
+main : () -> <io> () = print(show(Ok < Err) ++ show(col.sort([Ok, Warn, Err])))
+`, "false[Err, Warn, Ok]"},
+		"own order in a Result": {`
+type Result = Err(Str) | Ok(Int) deriving (Show, Eq, Ord)
+main : () -> <io> () = print(show(cmp(Ok(1), Err("a"))))
+`, "Gt"},
+		"a failed task": {`
+type MyErr = Bad(Int) | Worse
+main : () -> <io, async> () = handle { await(spawn(fn() => raise(Bad(3)))) } {
+  return _ -> (), raise e resume _ -> print("failed: " ++ e) }
+`, "failed: Bad(3)"},
+		"functions that raise different things": {`
+mine : (p: Str) -> <io, exn> Str = "mine"
+pick : (b: Bool, x: A, y: A) -> <> A = if b then x else y
+main : () -> <io, exn> () = {
+  print(dict.get-or(dict.of([("a", fs.read)]), "zz", mine)("n"))
+  let list = [fs.read] ++ cons(mine, [fs.read])
+  let r = ref-new(fs.read)
+  ref-write(r, fn(s) => raise(3))
+  print(handle ref-read(r)("a") { raise e resume _ -> show(e) })
+  print(pick(false, fs.read, mine)("a"))
+  let d = dict.set(dict.of([("a", fn(s: Str) => raise("bad"))]), "b", fn(s: Str) => raise(404))
+  let w = fold([3], fs.read, fn(acc, n) => fn(p) => if n == 3 then raise(4) else acc(p))
+  print(handle w("/nope") { raise e resume _ -> show(e) })
+}
+`, "mine\n3\nmine\n4"},
+		"an error only the caller knows": {`
+type E1 = E1(Int)
+f : (h: () -> <E> Int) -> <E> Str = handle { if h() > 100 then raise("too big") else "fine" } {
+  raise e resume _ -> match e { E1(n) => "E1 " ++ show(n)  other => show(other) } }
+g : (x: A) -> <> Str = handle { if false then raise("s") else raise(x) } {
+  raise e resume _ -> match e { E1(n) => "E1 " ++ show(n)  other => show(other) } }
+main : () -> <io, exn> () = print(f(fn() => raise(E1(7))) ++ g(E1(3)))
+`, "E1 7E1 3"},
+	} {
+		t.Run(name, func(t *testing.T) { runOK(t, map[string]string{"main.clk": c.src}, c.want) })
+	}
+}
+
+func TestLintCountsNamesInTypes(t *testing.T) {
+	dir := writeProject(t, map[string]string{
+		"lib.clk": "pub type E1 = E1\npub type E2 = E2\npub type E3 = E3\npub type E4 = E4\n",
+		"main.clk": `use lib (E1, E2, E3, E4)
+effect alias Fails = <io, exn[E1]>
+effect ask { q : E2 -> Int }
+interface Go { go : (Self, E3) -> Str }
+main : () -> <Fails> () = print(show(len(map([], fn(x: E4) => x))))
+`})
+	if out, stderr, _ := runClank(t, "lint", dir+"/main.clk"); strings.Contains(out+stderr, "unused import") {
+		t.Errorf("%s%s", out, stderr)
 	}
 }

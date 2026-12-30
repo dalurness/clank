@@ -503,7 +503,7 @@ type effectAnn struct {
 
 func (p *parser) parseEffectRef() ast.EffectRef {
 	name := p.typeName()
-	var args []string
+	var args []ast.TypeExpr
 	if name == "exn" && (p.at(token.Delim, "[") || p.at(token.Op, "<")) {
 		closing, tag := "]", token.Delim
 		if p.advance().Value == "<" {
@@ -519,7 +519,7 @@ func (p *parser) parseEffectRef() ast.EffectRef {
 	if p.at(token.Op, "<") {
 		p.advance()
 		for {
-			args = append(args, p.expect(token.Ident).Value)
+			args = append(args, p.parseTypeExpr())
 			if !p.at(token.Delim, ",") {
 				break
 			}

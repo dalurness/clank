@@ -80,6 +80,9 @@ type checkerState struct {
 	callLoc token.Loc
 	// records expands the names of record types in annotations.
 	records *recordTypes
+	// widened and exnSources belong to inferred exn effects, see widen.
+	widened    map[int]bool
+	exnSources map[int][]int
 	// sigTypeParams are the type parameters of the definition being checked.
 	sigTypeParams map[string]Type
 	effectScopes  []*effectScope
@@ -102,6 +105,9 @@ type effectScope struct {
 	named  map[string]bool
 	tails  map[int]bool
 	raises []raise // what makes up the exn in named
+	// unknownRaise is set when the body runs a function whose effects are
+	// known only to the caller, and may raise anything.
+	unknownRaise bool
 }
 
 // pushEffectScope begins accumulating effects for a new body.
@@ -163,7 +169,7 @@ func (s *checkerState) effectScopeToRow(sc *effectScope) []Effect {
 	row := make([]Effect, 0, len(names)+1)
 	for _, n := range names {
 		if n == "exn" {
-			row = append(row, exnEffect(s.raisedIn(sc)))
+			row = append(row, s.inferExn(s.raisedIn(sc), sc.raises))
 		} else {
 			row = append(row, ENamed{Name: n})
 		}
@@ -187,7 +193,9 @@ func (s *checkerState) addEffectRow(effects []Effect) {
 		return
 	}
 	sc := s.effectScopes[n-1]
-	for _, e := range s.resolveEffectRow(effects) {
+	row := s.resolveEffectRow(effects)
+	_, saysWhatItRaises := exnIn(row)
+	for _, e := range row {
 		switch e := e.(type) {
 		case ENamed:
 			sc.named[e.Name] = true
@@ -196,10 +204,13 @@ func (s *checkerState) addEffectRow(effects []Effect) {
 			}
 		case EExn:
 			sc.named["exn"] = true
-			sc.raises = append(sc.raises, raise{of: e.Raised, loc: s.callLoc})
+			sc.raises = append(sc.raises, raise{of: e.Raised, inferred: e.Inferred, loc: s.callLoc})
 		case EVar:
 			if !s.slackEffects[e.ID] {
 				sc.tails[e.ID] = true
+				if !saysWhatItRaises && (s.rigidEffects[e.ID] != "" || s.paramEffect(e.ID)) {
+					sc.unknownRaise = true
+				}
 			}
 		}
 	}
@@ -991,6 +1002,8 @@ func (s *checkerState) freshenRowVars(t Type, mapping map[int]int) Type {
 		for _, e := range s.resolveEffectRow(t.Effects) {
 			if ev, ok := e.(EVar); ok && s.rigidEffects[ev.ID] == "" && !s.paramEffect(ev.ID) {
 				freshEffects = append(freshEffects, EVar{ID: freshenID(ev.ID)})
+			} else if exn, ok := e.(EExn); ok && exn.Inferred == libraryExn {
+				freshEffects = append(freshEffects, EExn{Raised: exn.Raised, Inferred: FreshVar()})
 			} else {
 				freshEffects = append(freshEffects, e)
 			}
@@ -1132,24 +1145,35 @@ func (s *checkerState) resolveEffectRow(effects []Effect) []Effect {
 	names := make(map[string]bool)
 	vars := make(map[int]bool)
 	exnAt := -1
-	addExn := func(e Effect, raised Type) {
+	addExn := func(e EExn) {
+		if s.isWidened(e.Inferred) {
+			e = EExn{}
+		}
 		if exnAt < 0 {
 			exnAt = len(out)
-			out = append(out, e)
+			out = append(out, nil)
+		} else if before, ok := out[exnAt].(EExn); ok {
+			e.Raised = s.joinRaised(before.Raised, e.Raised)
+			if before.Inferred == 0 {
+				e.Inferred = 0
+			}
+		} else {
 			return
 		}
-		before, _ := exnIn(out[exnAt : exnAt+1])
-		out[exnAt] = exnEffect(s.joinRaised(before, raised))
+		out[exnAt] = e
+		if e.Raised == nil {
+			out[exnAt] = ENamed{Name: "exn"}
+		}
 	}
 	var walk func([]Effect)
 	walk = func(row []Effect) {
 		for _, e := range row {
 			switch e := e.(type) {
 			case EExn:
-				addExn(e, e.Raised)
+				addExn(e)
 			case ENamed:
 				if e.Name == "exn" {
-					addExn(e, nil)
+					addExn(EExn{})
 				} else if !names[e.Name] {
 					names[e.Name] = true
 					out = append(out, e)
@@ -1179,7 +1203,7 @@ func (s *checkerState) applyEffectRowSubst(effects []Effect) []Effect {
 			continue
 		}
 		if exn, ok := e.(EExn); ok {
-			e = EExn{Raised: s.applyRowSubst(exn.Raised)}
+			e = EExn{Raised: s.applyRowSubst(exn.Raised), Inferred: exn.Inferred}
 		}
 		out = append(out, e)
 	}
@@ -1243,12 +1267,16 @@ func (s *checkerState) unifyEffectRows(got, want []Effect) bool {
 	names, vars := effectsMissing(a, b)
 	if gotRaised, raises := exnIn(a); raises {
 		if wantRaised, allowed := exnIn(b); allowed && !s.admitRaised(gotRaised, wantRaised) {
-			if _, written := exnIn(want); written || s.bindableEffect(b) < 0 {
+			// Without a signature that says exn[T], want has it from a function
+			// that was used here before; both together may raise anything.
+			i := slices.IndexFunc(b, func(e Effect) bool { exn, ok := e.(EExn); return ok && exn.Inferred != 0 })
+			if i >= 0 {
+				s.widen(b[i].(EExn).Inferred)
+			} else if _, written := exnIn(want); written || s.bindableEffect(b) < 0 {
 				return false
+			} else {
+				names = append(names, ENamed{Name: "exn"})
 			}
-			// want is a variable that an earlier callback gave this type to;
-			// with both, it stands for any.
-			names = append(names, ENamed{Name: "exn"})
 		}
 	}
 	if id := s.bindableEffect(b); id >= 0 {
@@ -1285,6 +1313,13 @@ func (s *checkerState) admitEffects(got, want Type) bool {
 	switch w := want.(type) {
 	case TFn:
 		g, ok := got.(TFn)
+		if ok {
+			// A lambda's parameter may still be open; what it raises depends
+			// on it.
+			if v, open := g.Param.(TVar); open && !s.isSigParam(v) {
+				s.unifyTypes(v, w.Param)
+			}
+		}
 		return !ok || s.admitEffects(w.Param, g.Param) && s.admitEffects(g.Result, w.Result) && s.unifyEffectRows(g.Effects, w.Effects)
 	case TList:
 		if g, ok := got.(TList); ok {
@@ -1913,7 +1948,7 @@ func (s *checkerState) showType(t Type) string {
 func (s *checkerState) varNames() map[int]string {
 	names := map[int]string{}
 	for name, t := range s.sigTypeParams {
-		if v, ok := t.(TVar); ok {
+		if v, ok := s.applyTypeSubst(t).(TVar); ok {
 			names[v.ID] = ast.SourceName(name)
 		}
 	}
@@ -2807,7 +2842,7 @@ func (s *checkerState) inferExprType(
 		}
 		t, ok := env.get(e.Name)
 		if !ok {
-			*errors = append(*errors, TypeError{Code: "E300", Message: fmt.Sprintf("unbound variable '%s'", e.Name), Location: e.Loc})
+			*errors = append(*errors, TypeError{Code: "E300", Message: fmt.Sprintf("unbound variable '%s'%s", e.Name, s.records.constructorHint(e.Name)), Location: e.Loc})
 			return TAny
 		}
 		if aff.isAffineVar(e.Name) {
@@ -3063,6 +3098,9 @@ func (s *checkerState) inferExprType(
 			s.callLoc = e.Loc
 			for _, row := range consumedRows {
 				if len(row) > 0 {
+					if builtin == "spawn" {
+						row = s.failsAsText(row)
+					}
 					s.addEffectRow(row)
 				}
 			}
@@ -4576,42 +4614,41 @@ type effectAliasEntry struct {
 
 func effectRefKey(ref ast.EffectRef) string {
 	if len(ref.Args) > 0 {
-		return ref.Name + "<" + strings.Join(ref.Args, ", ") + ">"
+		args := make([]string, len(ref.Args))
+		for i, a := range ref.Args {
+			args[i] = typeExprName(a)
+		}
+		return ref.Name + "<" + strings.Join(args, ", ") + ">"
 	}
 	return ref.Name
 }
 
-func substituteEffectRefs(effects []ast.EffectRef, params, args []string) []ast.EffectRef {
-	subst := make(map[string]string, len(params))
+func substituteEffectRefs(effects []ast.EffectRef, params []string, args []ast.TypeExpr) []ast.EffectRef {
+	subst := make(map[string]ast.TypeExpr, len(params))
 	for i := 0; i < len(params) && i < len(args); i++ {
 		subst[params[i]] = args[i]
 	}
 	result := make([]ast.EffectRef, len(effects))
 	for i, ref := range effects {
 		name := ref.Name
-		if s, ok := subst[name]; ok {
-			name = s
+		if s, ok := subst[name].(ast.TypeName); ok {
+			name = s.Name
 		}
-		refArgs := make([]string, len(ref.Args))
-		for j, a := range ref.Args {
-			if s, ok := subst[a]; ok {
-				refArgs[j] = s
-			} else {
-				refArgs[j] = a
+		var replace func(ast.TypeExpr) ast.TypeExpr
+		replace = func(te ast.TypeExpr) ast.TypeExpr {
+			if t, ok := te.(ast.TypeName); ok && subst[t.Name] != nil {
+				return subst[t.Name]
 			}
+			return ast.MapType(te, replace, func(row []ast.EffectRef) []ast.EffectRef {
+				return substituteEffectRefs(row, params, args)
+			})
+		}
+		refArgs := make([]ast.TypeExpr, len(ref.Args))
+		for j, a := range ref.Args {
+			refArgs[j] = replace(a)
 		}
 		result[i] = ast.EffectRef{Name: name, Args: refArgs}
 		if ref.Raises != nil {
-			var replace func(ast.TypeExpr) ast.TypeExpr
-			replace = func(te ast.TypeExpr) ast.TypeExpr {
-				if t, ok := te.(ast.TypeName); ok && subst[t.Name] != "" {
-					t.Name = subst[t.Name]
-					return t
-				}
-				return ast.MapType(te, replace, func(row []ast.EffectRef) []ast.EffectRef {
-					return substituteEffectRefs(row, params, args)
-				})
-			}
 			result[i].Raises = replace(ref.Raises)
 		}
 	}

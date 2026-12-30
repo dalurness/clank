@@ -566,6 +566,10 @@ func (c *Compiler) Compile(program *ast.Program) (mod *BytecodeModule) {
 	}
 }
 
+func isBuiltinResult(t ast.TopTypeDecl) bool {
+	return t.Name == "Result" && len(t.Variants) == 2 && t.Variants[0].Name == "Ok" && t.Variants[1].Name == "Err"
+}
+
 func (c *Compiler) firstPass(tl ast.TopLevel) {
 	switch t := tl.(type) {
 	case ast.TopDefinition:
@@ -578,6 +582,11 @@ func (c *Compiler) firstPass(tl ast.TopLevel) {
 		c.wordParams[t.Name] = len(t.Sig.Params)
 	case ast.TopTypeDecl:
 		for _, v := range t.Variants {
+			if (v.Name == "Ok" || v.Name == "Err") && !isBuiltinResult(t) {
+				// Tags decide the derived order, so a type of the program's
+				// own takes none from the built-in Result.
+				delete(c.variantInfos, v.Name)
+			}
 			if existing, ok := c.variantInfos[v.Name]; ok {
 				// Reuse existing tag, update arity from user definition
 				c.variantInfos[v.Name] = variantInfo{tag: existing.tag, arity: len(v.Fields)}

@@ -108,7 +108,7 @@ func (p PatList) PatLoc() token.Loc     { return p.Loc }
 // EffectRef is an effect name with optional type arguments.
 type EffectRef struct {
 	Name string
-	Args []string
+	Args []TypeExpr // of an effect alias: types, or names of effects
 	// Raises is the T of `exn[T]`, nil for a plain effect.
 	Raises TypeExpr
 }
