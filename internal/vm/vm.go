@@ -112,7 +112,6 @@ type VM struct {
 	nextTaskID    int
 	nextGroupID   int
 	nextChannelID int
-	nextTVarID    int
 	nextIterID    int
 	nextRefID     int
 	currentTaskID int
@@ -120,11 +119,6 @@ type VM struct {
 	taskGroups    map[int]*taskGroup
 	activeGroups  []int
 	asyncMode     bool
-
-	// STM transaction write-log — records pre-modification TVar state
-	// so that atomically/or-else can restore on abort.
-	txnWriteLog []tvarSnapshot
-	inTxn       bool
 
 	// Configurable timeouts
 	httpTimeout int // HTTP request timeout in milliseconds (0 = use default 30s)
@@ -198,7 +192,6 @@ func New(mod *compiler.BytecodeModule) *VM {
 		nextTaskID:    1,
 		nextGroupID:   1,
 		nextChannelID: 1,
-		nextTVarID:    1,
 		nextIterID:    1,
 		nextRefID:     1,
 		tasks:         make(map[int]*taskState),
@@ -1135,88 +1128,6 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			root.mu.Unlock()
 		}
 
-	// ── STM ──
-	case compiler.OpTVAR_NEW:
-		initial, _ := vm.pop()
-		root := vm.root()
-		root.mu.Lock()
-		tv := &TVar{ID: root.nextTVarID, Version: 0, Val: initial, Occupied: true, HandleCount: 1}
-		root.nextTVarID++
-		root.mu.Unlock()
-		vm.push(ValTVarVal(tv))
-	case compiler.OpTVAR_READ:
-		v, _ := vm.pop()
-		if v.Tag != TagHEAP || v.Heap.Kind != KindTVar {
-			return vm.trap("E002", "TVAR_READ: expected TVar")
-		}
-		tv := v.Heap.TVar
-		tv.mu.Lock()
-		val := tv.Val
-		tv.mu.Unlock()
-		vm.push(val)
-	case compiler.OpTVAR_WRITE:
-		newVal, _ := vm.pop()
-		tvVal, _ := vm.pop()
-		if tvVal.Tag != TagHEAP || tvVal.Heap.Kind != KindTVar {
-			return vm.trap("E002", "TVAR_WRITE: expected TVar")
-		}
-		tv := tvVal.Heap.TVar
-		tv.mu.Lock()
-		if tv.Closed {
-			tv.mu.Unlock()
-			return vm.trap("E020", "TVAR_WRITE: TVar is closed")
-		}
-		vm.recordTVarSnapshot(tv)
-		tv.Val = newVal
-		tv.Occupied = true
-		tv.Version++
-		tv.mu.Unlock()
-		vm.push(ValUnit())
-	case compiler.OpTVAR_TAKE:
-		tvVal, _ := vm.pop()
-		if tvVal.Tag != TagHEAP || tvVal.Heap.Kind != KindTVar {
-			return vm.trap("E002", "TVAR_TAKE: expected TVar")
-		}
-		tv := tvVal.Heap.TVar
-		tv.mu.Lock()
-		if tv.Closed {
-			tv.mu.Unlock()
-			return vm.trap("E020", "TVAR_TAKE: TVar is closed")
-		}
-		if !tv.Occupied {
-			tv.mu.Unlock()
-			return vm.trap("E020", "TVAR_TAKE: TVar is empty")
-		}
-		vm.recordTVarSnapshot(tv)
-		val := tv.Val
-		tv.Val = ValUnit()
-		tv.Occupied = false
-		tv.Version++
-		tv.mu.Unlock()
-		vm.push(val)
-	case compiler.OpTVAR_PUT:
-		newVal, _ := vm.pop()
-		tvVal, _ := vm.pop()
-		if tvVal.Tag != TagHEAP || tvVal.Heap.Kind != KindTVar {
-			return vm.trap("E002", "TVAR_PUT: expected TVar")
-		}
-		tv := tvVal.Heap.TVar
-		tv.mu.Lock()
-		if tv.Closed {
-			tv.mu.Unlock()
-			return vm.trap("E020", "TVAR_PUT: TVar is closed")
-		}
-		if tv.Occupied {
-			tv.mu.Unlock()
-			return vm.trap("E020", "TVAR_PUT: TVar is already occupied")
-		}
-		vm.recordTVarSnapshot(tv)
-		tv.Val = newVal
-		tv.Occupied = true
-		tv.Version++
-		tv.mu.Unlock()
-		vm.push(ValUnit())
-
 	// ── Ref ──
 	case compiler.OpREF_NEW:
 		initial, _ := vm.pop()
@@ -1242,11 +1153,6 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 		v, _ := vm.pop()
 		if v.Tag == TagHEAP && v.Heap.Kind == KindRef {
 			v.Heap.Ref.addHandles(-1)
-		} else if v.Tag == TagHEAP && v.Heap.Kind == KindTVar {
-			v.Heap.TVar.HandleCount--
-			if v.Heap.TVar.HandleCount <= 0 {
-				v.Heap.TVar.Closed = true
-			}
 		}
 		vm.push(ValUnit())
 
@@ -1725,14 +1631,6 @@ func (vm *VM) callBuiltin(wordID int) error {
 		vm.push(ValUnit())
 		return nil
 
-	// STM builtins
-	case 65: // atomically
-		return vm.builtinAtomically()
-	case 66: // or-else
-		return vm.builtinOrElse()
-	case 67: // retry
-		return vm.trap("E020", "STM retry: no alternative branch (single-threaded runtime)")
-
 	// Cmp builtins
 	case 230, 231, 232, 243, 256, 257: // cmp for primitives, records, lists, tuples
 		return vm.builtinCmp()
@@ -1767,11 +1665,9 @@ func (vm *VM) callBuiltin(wordID int) error {
 
 	// Cmp for lists/tuples
 
-	// Clone Ref/TVar
+	// Ref
 	case 258:
 		return vm.builtinCloneRef()
-	case 259:
-		return vm.builtinCloneTVar()
 	case 260:
 		return vm.refSwap()
 
@@ -2132,22 +2028,16 @@ func (vm *VM) callBuiltin(wordID int) error {
 		return vm.builtinStrOrd()
 
 	// Collections (std.col)
-	case 320: // col.rev
-		return vm.builtinColRev()
 	case 321: // col.sort
 		return vm.builtinColSort()
 	case 322: // col.sortby
 		return vm.builtinColSortBy()
 	case 323: // col.uniq
 		return vm.builtinColUniq()
-	case 324: // col.zip
-		return vm.builtinColZip()
 	case 325: // col.unzip
 		return vm.builtinColUnzip()
 	case 326: // col.flat
 		return vm.builtinColFlat()
-	case 327: // col.flatmap
-		return vm.builtinColFlatMap()
 	case 328: // col.take
 		return vm.builtinColTake()
 	case 329: // col.drop
@@ -2393,8 +2283,6 @@ func (vm *VM) runtimeTypeTag(v Value) string {
 			return "Continuation"
 		case KindFuture:
 			return "Future"
-		case KindTVar:
-			return "TVar"
 		case KindIterator:
 			return "Iter"
 		case KindRef:
@@ -2586,120 +2474,6 @@ func (vm *VM) builtinShield() error {
 	if err != nil {
 		return err
 	}
-	vm.push(result)
-	return nil
-}
-
-// ── STM builtins ──
-
-// tvarSnapshot captures TVar state for rollback on transaction abort.
-type tvarSnapshot struct {
-	tv       *TVar
-	val      Value
-	occupied bool
-	version  int
-}
-
-// recordTVarSnapshot records the pre-modification state of a TVar into the
-// transaction write-log. Only the first modification per TVar per transaction
-// is recorded — subsequent modifications don't overwrite the original snapshot.
-func (vm *VM) recordTVarSnapshot(tv *TVar) {
-	if !vm.inTxn {
-		return
-	}
-	for _, s := range vm.txnWriteLog {
-		if s.tv == tv {
-			return // already recorded
-		}
-	}
-	vm.txnWriteLog = append(vm.txnWriteLog, tvarSnapshot{
-		tv: tv, val: tv.Val, occupied: tv.Occupied, version: tv.Version,
-	})
-}
-
-// restoreTVars rolls back TVars to their pre-transaction state.
-func restoreTVars(snaps []tvarSnapshot) {
-	for _, s := range snaps {
-		s.tv.Val = s.val
-		s.tv.Occupied = s.occupied
-		s.tv.Version = s.version
-	}
-}
-
-func (vm *VM) builtinAtomically() error {
-	bodyFn, _ := vm.pop()
-	prevInTxn := vm.inTxn
-	prevLog := vm.txnWriteLog
-	vm.inTxn = true
-	vm.txnWriteLog = nil
-	result, err := vm.callBuiltinFn(bodyFn, nil)
-	if err != nil {
-		// Transaction aborted — restore all TVars modified during the txn.
-		restoreTVars(vm.txnWriteLog)
-		vm.inTxn = prevInTxn
-		vm.txnWriteLog = prevLog
-		return err
-	}
-	// Commit — merge write-log into parent transaction if nested.
-	if prevInTxn {
-		prevLog = append(prevLog, vm.txnWriteLog...)
-	}
-	vm.inTxn = prevInTxn
-	vm.txnWriteLog = prevLog
-	vm.push(result)
-	return nil
-}
-
-// markStacks returns a function that abandons everything called since: a
-// builtin that recovers from a callback's error must drop the frames and
-// handlers the callback left behind.
-func (vm *VM) markStacks() func() {
-	data, calls, handlers, groups := len(vm.dataStack), len(vm.callStack), len(vm.handlerStack), len(vm.activeGroups)
-	word, ip := vm.currentWord, vm.ip
-	return func() {
-		vm.dataStack = vm.dataStack[:data]
-		vm.callStack = vm.callStack[:calls]
-		vm.handlerStack = vm.handlerStack[:handlers]
-		vm.activeGroups = vm.activeGroups[:groups]
-		vm.currentWord, vm.ip = word, ip
-	}
-}
-
-func (vm *VM) builtinOrElse() error {
-	altFn, _ := vm.pop()
-	bodyFn, _ := vm.pop()
-	prevInTxn := vm.inTxn
-	prevLog := vm.txnWriteLog
-	vm.inTxn = true
-	vm.txnWriteLog = nil
-	undo := vm.markStacks()
-	result, err := vm.callBuiltinFn(bodyFn, nil)
-	if err != nil {
-		// First branch failed — restore TVars and try alternative, unless a
-		// handler outside or-else has already taken over.
-		restoreTVars(vm.txnWriteLog)
-		vm.txnWriteLog = nil
-		var exit *ExitError
-		if err == errTransfer || errors.As(err, &exit) {
-			vm.inTxn = prevInTxn
-			vm.txnWriteLog = prevLog
-			return err
-		}
-		undo()
-		result, err = vm.callBuiltinFn(altFn, nil)
-		if err != nil {
-			restoreTVars(vm.txnWriteLog)
-			vm.inTxn = prevInTxn
-			vm.txnWriteLog = prevLog
-			return err
-		}
-	}
-	// Commit — merge into parent.
-	if prevInTxn {
-		prevLog = append(prevLog, vm.txnWriteLog...)
-	}
-	vm.inTxn = prevInTxn
-	vm.txnWriteLog = prevLog
 	vm.push(result)
 	return nil
 }

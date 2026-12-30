@@ -1403,6 +1403,9 @@ func unknownMemberMessage(module, member string, env *typeEnv) string {
 	if _, ok := env.get(module); ok {
 		return ""
 	}
+	if hint := RemovedNameHint(module + "." + member); hint != "" {
+		return hint
+	}
 	known := false
 	best, bestDist := "", min(3, len(member))
 	for e := env; e != nil; e = e.parent {
@@ -1536,7 +1539,7 @@ var primitiveTypeNames = map[string]bool{"Int": true, "Rat": true, "Bool": true,
 // its library.
 var BuiltinTypeNames = map[string]bool{
 	"Int": true, "Rat": true, "Bool": true, "Str": true, "Unit": true, "Any": true, "Self": true,
-	"Option": true, "Result": true, "Ordering": true, "Dict": true, "Ref": true, "TVar": true,
+	"Option": true, "Result": true, "Ordering": true, "Dict": true, "Ref": true,
 	"Show": true, "Eq": true, "Ord": true, "Clone": true, "Default": true, "Into": true, "From": true,
 	"io": true, "exn": true, "async": true,
 }
@@ -1572,13 +1575,17 @@ func (s *checkerState) isEffectRowVar(name string) bool {
 // checkTypeNames reports the lowercase names of a signature that are no type.
 // It adds them to params, so that calls and the body give no second error.
 func (s *checkerState) checkTypeNames(te ast.TypeExpr, params map[string]bool) {
-	s.walkTypeNames(te, s.reportLowercase(params))
+	s.walkTypeNames(te, s.reportTypeNames(params))
 }
 
-// reportLowercase is the visit function of checkTypeNames.
-func (s *checkerState) reportLowercase(params map[string]bool) func(string, int, token.Loc) {
-	return func(name string, _ int, loc token.Loc) {
+// reportTypeNames is the visit function of checkTypeNames.
+func (s *checkerState) reportTypeNames(params map[string]bool) func(string, int, token.Loc) {
+	return func(name string, args int, loc token.Loc) {
 		written := ast.SourceName(name)
+		if written == "TVar" && args > 0 && !s.knownTypes[name] && !s.importedNames[name] {
+			s.lateErrors = append(s.lateErrors, TypeError{Code: "E313", Message: RemovedNameHint(written), Location: loc})
+			return
+		}
 		if written == "" || written[0] < 'a' || written[0] > 'z' || s.knownTypes[name] || s.importedNames[name] {
 			return
 		}
@@ -2704,7 +2711,6 @@ var libraryImpls = map[string]map[string]bool{
 	"Ordering": {"Show": true, "Eq": true, "Ord": true, "Clone": true},
 	"Dict":     {"Show": true, "Eq": true, "Clone": true},
 	"Ref":      {"Show": true, "Clone": true},
-	"TVar":     {"Show": true, "Clone": true},
 }
 
 func (s *checkerState) hasImpl(interfaceName, typeName string, constraintTypeArgs []string) bool {
@@ -2843,7 +2849,7 @@ func (s *checkerState) inferExprType(
 		}
 		t, ok := env.get(e.Name)
 		if !ok {
-			*errors = append(*errors, TypeError{Code: "E300", Message: fmt.Sprintf("unbound variable '%s'%s", e.Name, s.records.constructorHint(e.Name)), Location: e.Loc})
+			*errors = append(*errors, TypeError{Code: "E300", Message: unboundMessage(e.Name) + s.records.constructorHint(e.Name), Location: e.Loc})
 			return TAny
 		}
 		if aff.isAffineVar(e.Name) {
@@ -3071,7 +3077,7 @@ func (s *checkerState) inferExprType(
 					s.lambdaHint = s.lambdaParamHint(lam, paramTypes[i], builtin)
 				}
 				argType := s.inferExpr(e.Args[i], env, errors, registry, aff)
-				if builtin == "ref-new" || builtin == "tvar-new" {
+				if builtin == "ref-new" {
 					s.widenAll(argType)
 				} else if builtinCallee(e.Args[i], env) == "spawn" {
 					argType = s.spawnAsValue()
@@ -3183,7 +3189,7 @@ func (s *checkerState) inferExprType(
 			}
 
 			switch builtin {
-			case "ref-read", "ref-swap", "ref-cas", "ref-modify", "tvar-read", "tvar-take":
+			case "ref-read", "ref-swap", "ref-cas", "ref-modify":
 				s.widenAll(cur)
 			}
 			if builtin == "__for_each" && s.forResultUnused(cur) {
@@ -4198,10 +4204,9 @@ func registerBuiltins(env *typeEnv) {
 	env.set("close-sender", NewTFn(TAny, TUnit, ENamed{"async"}))
 	env.set("close-receiver", NewTFn(TAny, TUnit, ENamed{"async"}))
 
-	// Shared state: Ref and STM. No effect is recorded for touching a cell;
+	// Shared state: Ref. No effect is recorded for touching a cell;
 	// callbacks still contribute theirs.
 	refOf := func(t Type) Type { return TGeneric{Name: "Ref", Args: []Type{t}} }
-	tvarOf := func(t Type) Type { return TGeneric{Name: "TVar", Args: []Type{t}} }
 	registerPolyBuiltin(env, "ref-new", 1, func(v []Type) Type { return NewTFn(v[0], refOf(v[0])) })
 	registerPolyBuiltin(env, "ref-read", 1, func(v []Type) Type { return NewTFn(refOf(v[0]), v[0]) })
 	registerPolyBuiltin(env, "ref-write", 1, func(v []Type) Type { return NewTFn(refOf(v[0]), NewTFn(v[0], TUnit)) })
@@ -4215,22 +4220,7 @@ func registerBuiltins(env *typeEnv) {
 		e := EVar{ID: FreshVar()}
 		return NewTFn(refOf(v[0]), NewTFn(TFn{Param: v[0], Result: v[0], Effects: []Effect{e}}, v[0], e))
 	})
-	env.set("ref-close", NewTFn(TAny, TUnit)) // closes a Ref or a TVar
-	registerPolyBuiltin(env, "tvar-new", 1, func(v []Type) Type { return NewTFn(v[0], tvarOf(v[0])) })
-	registerPolyBuiltin(env, "tvar-read", 1, func(v []Type) Type { return NewTFn(tvarOf(v[0]), v[0]) })
-	registerPolyBuiltin(env, "tvar-write", 1, func(v []Type) Type { return NewTFn(tvarOf(v[0]), NewTFn(v[0], TUnit)) })
-	registerPolyBuiltin(env, "tvar-take", 1, func(v []Type) Type { return NewTFn(tvarOf(v[0]), v[0]) })
-	registerPolyBuiltin(env, "tvar-put", 1, func(v []Type) Type { return NewTFn(tvarOf(v[0]), NewTFn(v[0], TUnit)) })
-	registerPolyBuiltin(env, "atomically", 1, func(v []Type) Type {
-		e := EVar{ID: FreshVar()}
-		return NewTFn(thunk(v[0], e), v[0], e)
-	})
-	registerPolyBuiltin(env, "or-else", 1, func(v []Type) Type {
-		// Each branch has its own row, carried by the arrow that takes it.
-		e1, e2 := EVar{ID: FreshVar()}, EVar{ID: FreshVar()}
-		return NewTFn(thunk(v[0], e1), NewTFn(thunk(v[0], e2), v[0], e2), e1)
-	})
-	registerPolyBuiltin(env, "retry", 1, func(v []Type) Type { return NewTFn(TUnit, v[0]) })
+	registerPolyBuiltin(env, "ref-close", 1, func(v []Type) Type { return NewTFn(refOf(v[0]), TUnit) })
 
 	// Filesystem (std.fs). Anything that raises when the operating system
 	// refuses carries <io, exn>; fs.exists only answers, so <io>.
@@ -4509,7 +4499,6 @@ func registerBuiltins(env *typeEnv) {
 	env.set("iter-close", NewTFn(TAny, TUnit))
 
 	// Collections (std.col)
-	registerPolyBuiltin(env, "col.rev", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
 	registerPolyBuiltin(env, "col.sort", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
 	// The comparator returns a number or an Ordering: see checkBuiltinOperands.
 	registerPolyBuiltin(env, "col.sortby", 2, func(v []Type) Type {
@@ -4517,14 +4506,10 @@ func registerBuiltins(env *typeEnv) {
 		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], NewTFn(v[0], v[1], e)), TList{Element: v[0]}, e))
 	})
 	registerPolyBuiltin(env, "col.uniq", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, TList{Element: v[0]}) })
-	registerPolyBuiltin(env, "col.zip", 2, func(v []Type) Type {
-		return NewTFn(TList{Element: v[0]}, NewTFn(TList{Element: v[1]}, TList{Element: TTuple{Elements: []Type{v[0], v[1]}}}))
-	})
 	registerPolyBuiltin(env, "col.unzip", 2, func(v []Type) Type {
 		return NewTFn(TList{Element: TTuple{Elements: []Type{v[0], v[1]}}}, TTuple{Elements: []Type{TList{Element: v[0]}, TList{Element: v[1]}}})
 	})
 	registerPolyBuiltin(env, "col.flat", 1, func(v []Type) Type { return NewTFn(TList{Element: TList{Element: v[0]}}, TList{Element: v[0]}) })
-	registerPolyBuiltin(env, "col.flatmap", 2, flatMapType)
 	registerPolyBuiltin(env, "col.take", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(TInt, TList{Element: v[0]})) })
 	registerPolyBuiltin(env, "col.drop", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(TInt, TList{Element: v[0]})) })
 	registerPolyBuiltin(env, "col.nth", 1, func(v []Type) Type { return NewTFn(TList{Element: v[0]}, NewTFn(TInt, optionOf(v[0]))) })
@@ -5236,7 +5221,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 					s.checkTypeNames(p.Type, sigTypeParams)
 				}
 				s.checkTypeNames(d.Sig.ReturnType, sigTypeParams)
-				s.walkRaisedNames(d.Sig.Effects, s.reportLowercase(sigTypeParams))
+				s.walkRaisedNames(d.Sig.Effects, s.reportTypeNames(sigTypeParams))
 				for _, c := range d.Constraints {
 					s.checkTypeNames(ast.TypeName{Name: c.TypeParam, Loc: c.Loc}, sigTypeParams)
 				}

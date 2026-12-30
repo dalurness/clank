@@ -86,14 +86,11 @@ var qualifiedExpansions = [][2]string{
 	{"fs.with", "filesystem.with"},
 
 	// Collection functions — Lists
-	{"col.rev", "collection.reverse"},
 	{"col.sort", "collection.sort"},
 	{"col.sortby", "collection.sort-by"},
 	{"col.uniq", "collection.unique"},
-	{"col.zip", "collection.zip"},
 	{"col.unzip", "collection.unzip"},
 	{"col.flat", "collection.flatten"},
-	{"col.flatmap", "collection.flat-map"},
 	{"col.take", "collection.take"},
 	{"col.drop", "collection.drop"},
 	{"col.nth", "collection.nth"},

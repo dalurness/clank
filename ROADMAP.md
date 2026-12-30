@@ -61,7 +61,6 @@ Clank is implemented in Go. The execution model is: source → lexer → parser 
 - Context threading — cancellation interrupts blocked I/O (sleep, HTTP, proc, channels)
 - Channels: `channel`, `send`, `recv`, `try-recv`, `close-sender`, `close-receiver`
 - `sleep` (interruptible via context cancellation)
-- Software transactional memory: `atomically`, `or-else`, `retry`, `tvar-new/read/write/take/put`
 - Refs: `ref-new`, `ref-read`, `ref-write`, `ref-cas`, `ref-modify`, `ref-close`, `ref-swap`
 
 ### Module System
@@ -94,7 +93,7 @@ Clank is implemented in Go. The execution model is: source → lexer → parser 
 
 ### Testing
 - 382+ integration and unit tests (Go)
-- Coverage: core language, type system, refs, STM, async/concurrency, all stdlib modules, CLI commands, streaming I/O, lazy iterators
+- Coverage: core language, type system, refs, async/concurrency, all stdlib modules, CLI commands, streaming I/O, lazy iterators
 - All tests run on every push via GitHub Actions CI
 
 ---

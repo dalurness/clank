@@ -29,9 +29,6 @@ var builtinOps = map[string][]byte{
 	"try-recv": {OpCHAN_TRY_RECV}, "close-sender": {OpCHAN_CLOSE}, "close-receiver": {OpCHAN_CLOSE},
 	"select-wait": {OpSELECT_WAIT},
 	"str.split": {OpSTR_SPLIT}, "str.join": {OpSTR_JOIN}, "str.trim": {OpSTR_TRIM},
-	// STM
-	"tvar-new": {OpTVAR_NEW}, "tvar-read": {OpTVAR_READ}, "tvar-write": {OpTVAR_WRITE},
-	"tvar-take": {OpTVAR_TAKE}, "tvar-put": {OpTVAR_PUT},
 	// Iterator
 	"iter-new": {OpITER_NEW}, "iter-next": {OpITER_NEXT}, "iter-close": {OpITER_CLOSE},
 	// Ref
@@ -43,14 +40,13 @@ var builtinOps = map[string][]byte{
 var vmBuiltins = map[string]int{
 	"map": 1, "filter": 2, "fold": 3, "flat-map": 4, "range": 5, "zip": 6,
 	"task-group": 7, "shield": 8, "check-cancel": 9,
-	"atomically": 65, "or-else": 66, "retry": 67,
 	"cmp$Int": 230, "cmp$Rat": 231, "cmp$Str": 232,
 	"show$Record": 240, "eq$Record": 241, "clone$Record": 242,
 	"cmp$Record": 243, "default$Record": 244,
 	"show$List": 250, "eq$List": 251, "clone$List": 252,
 	"show$Tuple": 253, "eq$Tuple": 254, "clone$Tuple": 255,
 	"cmp$List": 256, "cmp$Tuple": 257,
-	"clone$Ref": 258, "clone$TVar": 259, "ref-swap": 260,
+	"clone$Ref": 258, "ref-swap": 260,
 	// Tier 2
 	"http.get": 120, "http.post": 121, "http.put": 122, "http.del": 123,
 	"http.patch": 124, "http.req": 125, "http.hdr": 126, "http.json": 127, "http.ok?": 128, "http.set-timeout": 129,
@@ -117,8 +113,8 @@ var vmBuiltins = map[string]int{
 	"str.chars": 366, "str.int": 367, "str.rat": 368, "str.len": 369,
 	"str.chr": 370, "str.ord": 371,
 	// Collections
-	"col.rev": 320, "col.sort": 321, "col.sortby": 322, "col.uniq": 323,
-	"col.zip": 324, "col.unzip": 325, "col.flat": 326, "col.flatmap": 327,
+	"col.sort": 321, "col.sortby": 322, "col.uniq": 323,
+	"col.unzip": 325, "col.flat": 326,
 	"col.take": 328, "col.drop": 329, "col.nth": 330, "col.find": 331,
 	"col.any": 332, "col.all": 333, "col.count": 334, "col.enum": 335,
 	"col.chunk": 336, "col.win": 337, "col.intersperse": 338, "col.rep": 339,
@@ -1757,7 +1753,7 @@ func (c *Compiler) finalizeBuiltinImpls() {
 		{"show", "Tuple", "show$Tuple"}, {"eq", "Tuple", "eq$Tuple"}, {"clone", "Tuple", "clone$Tuple"},
 		{"cmp", "Tuple", "cmp$Tuple"},
 		{"show", "Dict", "show$Dict"}, {"eq", "Dict", "eq$Dict"}, {"clone", "Dict", "clone$Dict"},
-		{"clone", "Ref", "clone$Ref"}, {"clone", "TVar", "clone$TVar"},
+		{"clone", "Ref", "clone$Ref"},
 	} {
 		registerCompositeBuiltin(entry.method, entry.typeTag, entry.builtin)
 	}

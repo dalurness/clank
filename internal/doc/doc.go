@@ -497,14 +497,11 @@ func builtinRegistry() []BuiltinEntry {
 		{"iter.generate", fn(fn(tUnit, tAny), tAny), "Generate from () -> Option<A> function"},
 
 		// Collections
-		{"col.rev", fn(tAnyList, tAnyList), "Reverse a list"},
 		{"col.sort", fn(tAnyList, tAnyList), "Sort list (numbers or strings)"},
 		{"col.sortby", fn(tAnyList, fn(fn(tAny, fn(tAny, tInt)), tAnyList)), "col.sortby(xs, fn(a, b) => Int or Ordering) sorts with a comparator (negative = a first, positive = b first) — not a key function; for key sorts return cmp-style Int from the pair"},
 		{"col.uniq", fn(tAnyList, tAnyList), "Remove adjacent duplicates"},
-		{"col.zip", fn(tAnyList, fn(tAnyList, tAnyList)), "Zip two lists into list of tuples"},
 		{"col.unzip", fn(tAnyList, tAny), "Unzip list of tuples into tuple of lists"},
 		{"col.flat", fn(tAnyList, tAnyList), "Flatten one level of nesting"},
-		{"col.flatmap", fn(tAnyList, fn(fn(tAny, tAnyList), tAnyList)), "Map then flatten"},
 		{"col.take", fn(tAnyList, fn(tInt, tAnyList)), "First n elements"},
 		{"col.drop", fn(tAnyList, fn(tInt, tAnyList)), "Drop first n elements"},
 		{"col.nth", fn(tAnyList, fn(tInt, tAny)), "Element at index, returns Option"},
