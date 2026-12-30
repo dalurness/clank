@@ -37,7 +37,7 @@ func TestRefsAcrossTasks(t *testing.T) {
   print(show(ref-read(r)))`, "no\n2"},
 		{"cancellation ends the wait", `
   let r = ref-new(1)
-  let t = spawn(fn() => ref-modify(r, fn(n) => { sleep(300) n + 1 }))
+  let t = spawn(fn() => ref-modify(r, fn(n) => { sleep(1200) n + 1 }))
   sleep(30)
   print(handle show(par-map([1, 2], 2, fn(x) => if x == 1 then { sleep(30) raise("stop") } else ref-modify(r, fn(n) => n + 100))) { return x -> x, raise e resume _ -> e })
   await(t)
@@ -50,9 +50,17 @@ func TestRefsAcrossTasks(t *testing.T) {
     5
   })
   print(show((v, ref-read(r))))`, "(5, 50)"},
+		{"a cancelled task gets its turn at a busy ref", `
+  let r = ref-new(0)
+  let v = task-group(fn() => {
+    for i in 1..=16 do spawn(fn() => { spin(20000) ref-modify(r, fn(n) => n + 1) })
+    sleep(5)
+    5
+  })
+  print(show((v, ref-read(r))))`, "(5, 16)"},
 		{"a shielded change waits even when cancelled", `
   let r = ref-new(1)
-  let t = spawn(fn() => ref-modify(r, fn(n) => { sleep(200) n + 1 }))
+  let t = spawn(fn() => ref-modify(r, fn(n) => { sleep(800) n + 1 }))
   sleep(30)
   task-group(fn() => { spawn(fn() => shield(fn() => ref-modify(r, fn(n) => n * 10))) sleep(20) })
   await(t)

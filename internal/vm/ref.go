@@ -1,6 +1,9 @@
 package vm
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 // RefCell is a mutable reference cell that tasks can share. A change that
 // depends on the old value must not lose one another task makes meanwhile,
@@ -69,8 +72,13 @@ func (vm *VM) changeRef(r *RefCell, change func(old Value) (Value, error)) (Valu
 	return old, nil
 }
 
-// takeTurn waits until this task may change r. Cancelling the task ends the
-// wait, but a change that needn't wait goes ahead, and so does one in shield.
+// cancelledTurnWait is how long a cancelled task still waits for its turn.
+// Most changes take microseconds, and whether a task meets one is chance:
+// that must not decide if its cleanup works. Only a long change is given up on.
+const cancelledTurnWait = 500 * time.Millisecond
+
+// takeTurn waits until this task may change r. Cancelling the task ends a
+// long wait, except in shield.
 func (vm *VM) takeTurn(r *RefCell) error {
 	select {
 	case r.turn <- struct{}{}:
@@ -93,15 +101,21 @@ func (vm *VM) takeTurn(r *RefCell) error {
 	if vm.shielded() {
 		cancelled = nil
 	}
-	select {
-	case r.turn <- struct{}{}:
-		vm.setTurn(r)
-		return nil
-	case <-cancelled:
-		refTurns.Lock()
-		vm.waitsFor = nil
-		refTurns.Unlock()
-		return vm.trap("E011", "task cancelled")
+	var giveUp <-chan time.Time
+	for {
+		select {
+		case r.turn <- struct{}{}:
+			vm.setTurn(r)
+			return nil
+		case <-cancelled:
+			cancelled = nil
+			giveUp = time.After(cancelledTurnWait)
+		case <-giveUp:
+			refTurns.Lock()
+			vm.waitsFor = nil
+			refTurns.Unlock()
+			return vm.trap("E011", "task cancelled")
+		}
 	}
 }
 
