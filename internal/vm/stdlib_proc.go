@@ -12,10 +12,17 @@ import (
 
 // ── Process execution (proc.*) ──
 
+// runningProgram is stopped by its cancel function.
+type runningProgram struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // command prepares a program that is killed, with those it started, when this
 // task is cancelled.
 func (vm *VM) command(name string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(vm.ctx, name, args...)
+	ctx, cancel := context.WithCancel(vm.ctx)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Cancel = func() error {
 		defer vm.forgetCommand(cmd)
 		return killTree(cmd.Process)
@@ -24,9 +31,9 @@ func (vm *VM) command(name string, args ...string) *exec.Cmd {
 	root.mu.Lock()
 	defer root.mu.Unlock()
 	if root.programs == nil {
-		root.programs = map[*exec.Cmd]context.Context{}
+		root.programs = map[*exec.Cmd]runningProgram{}
 	}
-	root.programs[cmd] = vm.ctx
+	root.programs[cmd] = runningProgram{ctx, cancel}
 	return cmd
 }
 
@@ -34,18 +41,25 @@ func (vm *VM) command(name string, args ...string) *exec.Cmd {
 func (vm *VM) forgetCommand(cmd *exec.Cmd) {
 	root := vm.root()
 	root.mu.Lock()
+	if program, ok := root.programs[cmd]; ok && program.ctx.Err() == nil {
+		defer program.cancel() // it has ended; this frees the context
+	}
 	delete(root.programs, cmd)
 	root.mu.Unlock()
 }
 
 // awaitKills waits, for two seconds at most, until the programs that were told
-// to stop are killed. It is called before clank itself ends.
+// to stop are killed: all of them when the script exits early, even those in a
+// shield. It is called before clank itself ends.
 func (vm *VM) awaitKills() {
 	for wait := 0; wait < 200; wait++ {
 		vm.mu.Lock()
 		stopping := false
-		for _, ctx := range vm.programs {
-			stopping = stopping || ctx.Err() != nil
+		for _, program := range vm.programs {
+			if vm.exit.Load() != nil {
+				program.cancel()
+			}
+			stopping = stopping || program.ctx.Err() != nil
 		}
 		vm.mu.Unlock()
 		if !stopping {

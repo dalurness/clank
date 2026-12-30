@@ -5690,7 +5690,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			resolvedBody := s.applyTypeSubst(s.applyRowSubst(bodyType))
 			resolvedExpected := s.applyTypeSubst(s.applyRowSubst(expectedRet))
 			if rb, ok := resolvedBody.(TRecord); ok {
-				if re, ok := resolvedExpected.(TRecord); ok {
+				if re, ok := resolvedExpected.(TRecord); ok && !s.confusesParams(rb, re) {
 					s.unifyRecords(re, rb, &errors, def.Loc)
 					goto afterReturnCheck
 				}

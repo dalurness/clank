@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -27,11 +28,13 @@ func TestFailedTaskStopsTheGroup(t *testing.T) {
 		{"a stream that outlives the group", `
   let it = task-group(fn() => iter.map(iter.range(1, 3), fn(n) => n * 2))
   print(show(collect(it)))`, "[2, 4, 6]\nfine"},
+		{"a busy body that checks", `task-group(fn() => { spawn(fn() => { sleep(50) raise("boom") }) count-up(0) })`, "boom"},
 		{"groups in a row", `for n in 1..=3 do print(handle { task-group(fn() => { spawn(fn() => raise("no " ++ show(n))) sleep(20000) }) "?" } { return x -> x, raise e resume _ -> e })`, "no 1\nno 2\nno 3\nfine"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			start := time.Now()
 			expectOutput(t, `
+count-up : (n: Int) -> <async> () = { check-cancel() if is-cancelled() then () else count-up(n + 1) }
 go : () -> <io, async, exn> () = {
 `+c.body+`
   ()
@@ -85,12 +88,13 @@ func TestStoppingKillsTheWholeProgram(t *testing.T) {
 		t.Skip("uses a Unix shell")
 	}
 	for name, body := range map[string]string{
-		"sh timeout":      `with-timeout(500, fn() => proc.sh("CMD"))`,
-		"run timeout":     `with-timeout(500, fn() => proc.run("sh", ["-c", "CMD"]))`,
-		"stream timeout":  `with-timeout(500, fn() => iter.count(proc.stream("CMD")))`,
-		"stream given up": `iter.first(proc.stream("echo a; CMD"))`,
-		"exit":            `{ spawn(fn() => proc.sh("CMD")) spawn(fn() => iter.count(proc.stream("sleep 0.4"))) sleep(500) proc.exit(0) }`,
-		"iter-close":      `{ let it = proc.stream("echo a; CMD") next(it) sleep(300) iter-close(it) }`,
+		"sh timeout":         `with-timeout(500, fn() => proc.sh("CMD"))`,
+		"run timeout":        `with-timeout(500, fn() => proc.run("sh", ["-c", "CMD"]))`,
+		"stream timeout":     `with-timeout(500, fn() => iter.count(proc.stream("CMD")))`,
+		"stream given up":    `iter.first(proc.stream("echo a; CMD"))`,
+		"exit":               `{ spawn(fn() => proc.sh("CMD")) spawn(fn() => iter.count(proc.stream("sleep 0.4"))) sleep(500) proc.exit(0) }`,
+		"exit past a shield": `{ spawn(fn() => shield(fn() => proc.sh("CMD"))) sleep(500) proc.exit(0) }`,
+		"iter-close":         `{ let it = proc.stream("echo a; CMD") next(it) sleep(300) iter-close(it) }`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -144,6 +148,40 @@ main : () -> <io, async, exn> () = {
 	}
 }
 
+// Ctrl-C in a terminal reaches clank and the program it runs at the same
+// moment. The script must not take the program's death for a result.
+func TestCtrlCDoesNotLetTheScriptGoOn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses signals")
+	}
+	clank := buildClank(t)
+	for _, call := range []string{`proc.run("sleep", ["5"])`, `iter.count(proc.stream("exec sleep 5"))`, `handle proc.sh("sleep 5") { return x -> x, raise e resume _ -> e }`} {
+		dir := writeProject(t, map[string]string{"main.clk": "main : () -> <io, async, exn> () = {\n  " + call + "\n  print(\"went on\")\n}\n"})
+		var wg sync.WaitGroup
+		for i := 0; i < 15; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var out strings.Builder
+				cmd := exec.Command(clank, "run", "main.clk")
+				cmd.Dir, cmd.Stdout = dir, &out
+				ownGroup(cmd)
+				if err := cmd.Start(); err != nil {
+					t.Error(err)
+					return
+				}
+				time.Sleep(700 * time.Millisecond)
+				interruptGroup(cmd)
+				cmd.Wait()
+				if code := cmd.ProcessState.ExitCode(); code != 130 || out.Len() > 0 {
+					t.Errorf("%s: exit %d, output %q", call, code, out.String())
+				}
+			}()
+		}
+		wg.Wait()
+	}
+}
+
 func TestNextLeavesOnlyTheValue(t *testing.T) {
 	expectOutput(t, `
 main : () -> <io, exn> () = {
@@ -177,6 +215,8 @@ main : () -> <io> () = {
 func TestMistakesAreExplained(t *testing.T) {
 	const main = "\nmain : () -> <io> () = print(\"x\")\n"
 	for src, want := range map[string]string{
+		"f : () -> <> Rat = 1e999" + main:                                       "number too large",
+		"f : (a: A) -> <> {v: A} = {v: 1}" + main:                               "E307",
 		"type Unit = A" + main:                                                  "'Unit' is a type of the language itself",
 		"type Str = S(Int)" + main:                                              "'Str' is a type of the language itself",
 		"f : () -> <> Int = { let x : Int = 3 x }" + main:                       "let takes no type",

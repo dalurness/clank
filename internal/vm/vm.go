@@ -93,10 +93,10 @@ type VM struct {
 	// Set on the root VM by proc.exit; exitCh closes at the same moment.
 	exit     atomic.Pointer[ExitError]
 	exitCh   chan struct{}
-	programs map[*exec.Cmd]context.Context // on the root VM: the programs that run, with what stops them
-	progCtx  context.Context               // on the root VM: done when the program is
-	cancel   context.CancelFunc            // cancels ctx, interrupting blocked I/O
-	topFrame *CallFrame                    // implicit top-level frame
+	programs map[*exec.Cmd]runningProgram // on the root VM: the programs that run
+	progCtx  context.Context              // on the root VM: done when the program is
+	cancel   context.CancelFunc           // cancels ctx, interrupting blocked I/O
+	topFrame *CallFrame                   // implicit top-level frame
 
 	// Concurrency: parent pointer for child VMs spawned by goroutines.
 	// nil for the root VM. Child VMs route shared state access through root().
@@ -1119,7 +1119,7 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 			}
 			root.mu.Unlock()
 		}
-		vm.push(ValBool(cancelled))
+		vm.push(ValBool(cancelled || vm.ctx.Err() != nil))
 	case compiler.OpTASK_SHIELD_ENTER:
 		if vm.currentTaskID != 0 {
 			root := vm.root()
@@ -2759,6 +2759,9 @@ func (vm *VM) checkCancellation() error {
 			root.mu.Unlock()
 			return vm.trap("E011", "task cancelled")
 		}
+	}
+	if vm.ctx.Err() != nil { // also when a task-group stops only its body
+		return vm.trap("E011", "task cancelled")
 	}
 	return nil
 }

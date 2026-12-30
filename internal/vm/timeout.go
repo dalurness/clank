@@ -2,9 +2,11 @@ package vm
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os/exec"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -158,6 +160,26 @@ func (vm *VM) lockIterator(iter *IteratorState) error {
 	}
 }
 
+// interrupted reports whether the task was told to stop by the time a program
+// ended with err. Ctrl-C reaches the program and clank at the same moment, so
+// after a program that failed, clank's own signal gets a moment to arrive.
+func (vm *VM) interrupted(err error) bool {
+	root := vm.root()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		grace := 5 * time.Millisecond
+		if code := exit.ExitCode(); code < 0 || code == 128+int(syscall.SIGINT) || code == 128+int(syscall.SIGTERM) {
+			grace = 200 * time.Millisecond // a signal ended it
+		}
+		select {
+		case <-vm.ctx.Done():
+		case <-root.exitCh:
+		case <-time.After(grace):
+		}
+	}
+	return vm.ctx.Err() != nil || root.exit.Load() != nil
+}
+
 // runCommand waits for run, which runs a command made by vm.command. When
 // the task is cancelled the command is killed; a daemon it started may still
 // keep its output open, which is not waited for.
@@ -171,6 +193,9 @@ func (vm *VM) runCommand(cmd *exec.Cmd, run func() error) error {
 	}()
 	select {
 	case err := <-done:
+		if vm.interrupted(err) {
+			return context.Canceled
+		}
 		return err
 	case <-ctx.Done():
 	}

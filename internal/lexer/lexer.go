@@ -161,6 +161,9 @@ func (l *lexer) lex() ([]token.Token, *token.LexError) {
 				num.WriteByte(l.advance())
 			}
 			if fraction || exponent != "" {
+				if _, err := strconv.ParseFloat(num.String(), 64); err != nil {
+					return nil, l.lexError("number too large: "+num.String(), &start)
+				}
 				endLine, endCol := l.endLoc()
 				tokens = append(tokens, token.Token{Tag: token.Rat, Value: num.String(), Loc: token.Loc{Line: start.Line, Col: start.Col, EndLine: endLine, EndCol: endCol}})
 			} else {

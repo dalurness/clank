@@ -17,7 +17,9 @@ import (
 // can start another one meanwhile.
 func killTree(p *os.Process) error {
 	found := map[int]bool{p.Pid: true}
-	syscall.Kill(p.Pid, syscall.SIGSTOP)
+	if err := p.Signal(syscall.SIGSTOP); err != nil {
+		return err // it has ended
+	}
 	for grew := true; grew; {
 		grew = false
 		for child, parent := range parentPids() {
