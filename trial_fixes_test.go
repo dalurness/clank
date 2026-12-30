@@ -2,6 +2,7 @@ package clank_test
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -163,25 +164,28 @@ func TestCtrlCDoesNotLetTheScriptGoOn(t *testing.T) {
 	}
 	clank := buildClank(t)
 	for _, call := range []string{`proc.sh("trap 'echo saved; exit 0' INT; sleep 5")`, `proc.sh("trap 'exit 1' INT; sleep 5")`, `proc.run("sleep", ["5"])`, `iter.count(proc.stream("exec sleep 5"))`, `handle proc.sh("sleep 5") { return x -> x, raise e resume _ -> e }`} {
-		dir := writeProject(t, map[string]string{"main.clk": "main : () -> <io, async, exn> () = {\n  " + call + "\n  print(\"went on\")\n}\n"})
+		dir := writeProject(t, map[string]string{"main.clk": "main : () -> <io, async, exn> () = {\n  print(\"ready\")\n  " + call + "\n  print(\"went on\")\n}\n"})
 		var wg sync.WaitGroup
 		for i := 0; i < 15; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				var out strings.Builder
 				cmd := exec.Command(clank, "run", "main.clk")
-				cmd.Dir, cmd.Stdout = dir, &out
+				cmd.Dir = dir
 				ownGroup(cmd)
+				pipe, _ := cmd.StdoutPipe()
+				out := bufio.NewReader(pipe)
 				if err := cmd.Start(); err != nil {
 					t.Error(err)
 					return
 				}
-				time.Sleep(700 * time.Millisecond)
+				out.ReadString('\n')
+				time.Sleep(500 * time.Millisecond) // for the program to start
 				interruptGroup(cmd)
+				rest, _ := io.ReadAll(out)
 				cmd.Wait()
-				if code := cmd.ProcessState.ExitCode(); code != 130 || out.Len() > 0 {
-					t.Errorf("%s: exit %d, output %q", call, code, out.String())
+				if code := cmd.ProcessState.ExitCode(); code != 130 || len(rest) > 0 {
+					t.Errorf("%s: exit %d, output %q", call, code, rest)
 				}
 			}()
 		}

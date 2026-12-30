@@ -166,29 +166,36 @@ func (vm *VM) lockIterator(iter *IteratorState) error {
 func (vm *VM) interrupted(err error) bool {
 	root := vm.root()
 	root.settleSignals()
-	if root.echo != nil && endedBySignal(err) {
+	if grace := signalGrace(err); root.echo != nil && grace > 0 {
 		// On a busy machine clank's own signal can still be on its way.
 		select {
 		case <-vm.ctx.Done():
 		case <-root.exitCh:
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(grace):
 		}
 	}
 	return vm.ctx.Err() != nil || root.exit.Load() != nil
 }
 
-// endedBySignal reports whether SIGINT or SIGTERM ended a program, or one
-// that a shell ran for it.
-func endedBySignal(err error) bool {
+// signalGrace is how long to wait for a signal to clank after a program ended
+// with err: long if it was SIGINT that ended it, or a program that a shell ran
+// for it, as that comes from Ctrl-C.
+func signalGrace(err error) time.Duration {
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {
-		return false
+		return 0
 	}
 	code := exit.ExitCode()
 	if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 		code = 128 + int(status.Signal())
 	}
-	return code == 128+int(syscall.SIGINT) || code == 128+int(syscall.SIGTERM)
+	switch code {
+	case 128 + int(syscall.SIGINT):
+		return 2 * time.Second
+	case 128 + int(syscall.SIGTERM):
+		return 200 * time.Millisecond
+	}
+	return 0
 }
 
 // settleSignals returns once the signals sent to clank so far have had their
