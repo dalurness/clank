@@ -726,6 +726,9 @@ func (b *binder) expr(expr ast.Expr, s *locals) ast.Expr {
 		e.Object = b.expr(e.Object, s)
 		return e
 	case ast.ExprLet:
+		if e.Type != nil {
+			e.Type = b.typeExpr(e.Type)
+		}
 		e.Value = b.expr(e.Value, s)
 		e.Body = b.expr(e.Body, s.bind(e.Name))
 		return e

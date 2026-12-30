@@ -70,8 +70,9 @@ postfix-expr = atom { '(' args ')' | '.' ident } ;
 
 atom        = literal | ident | lambda | '(' expr ')' | tuple | list | record
             | block | match-expr | if-expr ;
-lambda      = 'fn' '(' params ')' '=>' expr ;
-let-expr    = 'let' pattern '=' expr ['in' expr] ;  (* 'in' is optional in match arms and lambdas — the next expression becomes the body *)
+lambda      = 'fn' '(' [ lam-param { ',' lam-param } ] ')' '=>' expr ;
+lam-param   = pattern [':' type] ;
+let-expr    = 'let' (pattern | ident ':' type) '=' expr ['in' expr] ;  (* 'in' is optional in match arms and lambdas — the next expression becomes the body *)
 if-expr     = 'if' expr 'then' expr ['else' expr] ;
 match-expr  = 'match' expr '{' { pattern ['if' expr] '=>' expr [','] } '}' ;  (* comma between arms optional, like handle arms *)
 block       = '{' expr { expr } '}' ;
@@ -79,7 +80,7 @@ handle-expr = 'handle' expr '{' handler-arms '}' ;
 handler-arms = handler-arm { ',' handler-arm } ;
 handler-arm  = 'return' ident '->' expr
              | op-name ident* 'resume' ident '->' expr ;
-for-expr    = 'for' pattern 'in' expr ['if' expr] ['fold' ident '=' expr] 'do' expr ;
+for-expr    = 'for' pattern 'in' expr ['if' expr] ['fold' pattern '=' expr] 'do' expr ;
 
 pattern     = single-pat { '|' single-pat } ;
 single-pat  = '_' | ident | literal | ident '(' patterns ')' | '(' patterns ')'
@@ -363,7 +364,11 @@ value : (r: Result<Int, Int>) -> <> Int = match r { Ok(n) | Err(n) => n }
 **Patterns in `let`.** `let` takes any pattern that fits every value of its
 type: `let (a, b) = p`, `let {name, age} = user`, and `let Entry(id, _) = e`
 when `Entry` is the only constructor of its type. A lone constructor name, as
-in `let None = x`, is error **E317**.
+in `let None = x`, is error **E317**. Lambda parameters and `fold` take such
+patterns too: `map(pairs, fn((a, b)) => a + b)`,
+`for x in xs fold (lo, hi) = (0, 0) do ...`.
+
+Types are inferred; `let xs: [Int] = []` states one where that helps.
 
 A constructor in a pattern must belong to the matched value's type, and is
 written without its module: `Red`, not `colors.Red`.

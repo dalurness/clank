@@ -55,7 +55,7 @@ func Desugar(expr ast.Expr) ast.Expr {
 		if e.Body != nil {
 			body = Desugar(e.Body)
 		}
-		return ast.ExprLet{Name: e.Name, Value: Desugar(e.Value), Body: body, Loc: e.Loc}
+		return ast.ExprLet{Name: e.Name, Type: e.Type, Value: Desugar(e.Value), Body: body, Loc: e.Loc}
 	case ast.ExprLetPattern:
 		desugaredValue := Desugar(e.Value)
 		var desugaredBody ast.Expr
@@ -249,6 +249,7 @@ func desugarBlock(exprs []ast.Expr, loc token.Loc) ast.Expr {
 	if letExpr, ok := head.(ast.ExprLet); ok && letExpr.Body == nil {
 		return ast.ExprLet{
 			Name:  letExpr.Name,
+			Type:  letExpr.Type,
 			Value: Desugar(letExpr.Value),
 			Body:  rest,
 			Loc:   letExpr.Loc,

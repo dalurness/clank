@@ -159,6 +159,7 @@ func collectRefs(expr ast.Expr, refs map[string]bool) {
 	case ast.ExprLiteral:
 		// no refs
 	case ast.ExprLet:
+		collectTypeRefs(e.Type, refs)
 		collectRefs(e.Value, refs)
 		if e.Body != nil {
 			collectRefs(e.Body, refs)
@@ -656,7 +657,8 @@ func checkShadowedBindings(expr ast.Expr, scope map[string]bool, diags *[]LintDi
 	case ast.ExprLambda:
 		lamScope := copySet(scope)
 		for _, p := range e.Params {
-			if p.Name != "_" && scope[p.Name] {
+			// A name with $ stands for a pattern, see the parser's parseBinder.
+			if p.Name != "_" && p.Name[0] != '$' && scope[p.Name] {
 				*diags = append(*diags, LintDiagnostic{
 					Code:     "W102",
 					Message:  fmt.Sprintf("'%s' shadows an existing binding", p.Name),

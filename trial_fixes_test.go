@@ -226,13 +226,10 @@ main : () -> <io> () = {
 func TestMistakesAreExplained(t *testing.T) {
 	const main = "\nmain : () -> <io> () = print(\"x\")\n"
 	for src, want := range map[string]string{
-		"f : () -> <> Rat = 1e999" + main:                                       "number too large",
-		"f : (a: A) -> <> {v: A} = {v: 1}" + main:                               "E307",
-		"type Unit = A" + main:                                                  "'Unit' is a type of the language itself",
-		"type Str = S(Int)" + main:                                              "'Str' is a type of the language itself",
-		"f : () -> <> Int = { let x : Int = 3 x }" + main:                       "let takes no type",
-		"f : () -> <> [Int] = map([(1, 2)], fn((a, b)) => a)" + main:            "fn takes a plain name",
-		"f : () -> <> Int = for x in [1] fold (a, b) = (1, 2) do (a, b)" + main: "fold takes a plain name",
+		"f : () -> <> Rat = 1e999" + main:         "number too large",
+		"f : (a: A) -> <> {v: A} = {v: 1}" + main: "E307",
+		"type Unit = A" + main:                    "'Unit' is a type of the language itself",
+		"type Str = S(Int)" + main:                "'Str' is a type of the language itself",
 	} {
 		if stderr, code := checkOnly(t, src); code == 0 || !strings.Contains(stderr, want) {
 			t.Errorf("%s: exit %d, %s", src, code, stderr)
@@ -341,5 +338,148 @@ swap : (x: A, y: B) -> <> [A] = map([y], fn(v: A) => v)
 main : () -> <> () = ()
 `); code == 0 {
 		t.Errorf("a B was accepted as an A: %s", stderr)
+	}
+}
+
+func TestPatternsAndTypesWhereValuesGetNames(t *testing.T) {
+	expectOutput(t, `
+type Entry = Entry(Int, Str)
+swap-all : (xs: [(A, B)]) -> <> [(B, A)] = map(xs, fn((a, b)) => (b, a))
+first : (x: A, y: B) -> <> A = { let kept: A = x kept }
+main : () -> <io> () = {
+  print(show(swap-all([(1, "a"), (2, "b")])))
+  print(show(map([{name: "x", age: 3}], fn({name, age}) => name ++ show(age))))
+  print(show(map([Entry(1, "one")], fn(Entry(n, s)) => s ++ show(n))))
+  print(show(fold([(1, 2), (3, 4)], 0, fn(acc, (a, b)) => acc + a * b)))
+  print(show(filter([(1, 2), (4, 3)], fn((a, b): (Int, Int)) => a > b)))
+  let f = fn((a, _), (_, d)) => fn((x, y)) => a + d + x + y
+  print(show(f((1, 0), (0, 2))((3, 4))))
+  let (lo, hi) = for x in [3, 1, 2] fold (lo, hi) = (9, 0) do (math.min(lo, x), math.max(hi, x))
+  print(show((lo, hi)))
+  print(show(for (i, x) in [(1, 10), (2, 20)] if i > 1 fold (n, sum) = (0, 0) do (n + 1, sum + x)))
+  print(show(for x in [1, 2] fold (n, inner) = (0, 0) do (n + x, for y in [x, x] fold k = inner do k + y)))
+  let none: Option<Int> = None
+  let xs: [Str] = []
+  let g: (Int) -> Int = fn(n) => n + 1
+  let r: {a: Int} = {a: g(1)}
+  let half: Rat = 0.5 in print(show((none, xs, r, half)))
+  print(show(first(1, "b")))
+}
+`, `[(a, 1), (b, 2)]
+[x3]
+[one1]
+14
+[(4, 3)]
+10
+(1, 3)
+(1, 20)
+(3, 6)
+(None, [], {a: 2}, 0.5)
+1`)
+	const main = "\nmain : () -> <io> () = "
+	for src, want := range map[string]string{
+		main + `{ let n: Int = "a" print(show(n)) }`:                                   "let n: expected Int, got Str",
+		main + `{ let n: Integer = 1 print(show(n)) }`:                                 "did you mean Int",
+		main + `{ let n: Int{n > 0} = 1 print(show(n)) }`:                              "E318",
+		main + `{ let ns: [Int{n > 0}] = [1] print(show(ns)) }`:                        "E318",
+		"f : (x: A) -> <> A = { let z: {v: A} = {v: 1} z.v }" + main + `()`:            "let z: expected {v: A}",
+		main + `{ let f: (Int) -> Int = fn(n) => { print("x") n } print(show(f(1))) }`: "let f:",
+		main + `{ let r: {a: Str} = {a: 1} print(show(r)) }`:                           "E302",
+		main + `{ let xs: [Str] = [] print(show(xs ++ [1])) }`:                         "Str",
+		main + `print(show(map([Some(1)], fn(Some(x)) => x)))`:                         "E308",
+		main + `print(show(map([(1, 2)], fn((a, b, c)) => a)))`:                        "expected (Int, Int), got a pattern for a tuple of 3",
+		main + `print(show(map([(1, 2)], fn((a, b)) => a ++ "x")))`:                    "Str",
+		"f : (x: A, y: B) -> <> A = { let z: A = y z }" + main + `()`:                  "E307",
+	} {
+		if stderr, code := checkOnly(t, src); code == 0 || !strings.Contains(stderr, want) {
+			t.Errorf("%s: exit %d, %s", src, code, stderr)
+		}
+	}
+	runOK(t, map[string]string{
+		"shapes.clk": "pub type Shape = Dot | Line(Int)\n",
+		"main.clk":   "use shapes as s\ntype Shape = Mine\nmain : () -> <io> () = { let a: s.Shape = s.Line(2) let b: Shape = Mine print(show((a, b))) }\n",
+	}, "(Line(2), Mine)")
+	file := filepath.Join(writeProject(t, map[string]string{"a.clk": `main : () -> <io> () = {
+  let xs: [Int] = [1]
+  print(show(map([(1, 2)], fn((a, b)) => map([(a, b)], fn((c, d)) => a + b + c + d))))
+  print(show(for x in xs fold (a, b) = (0, 0) do (a + x, b)))
+}
+`}), "a.clk")
+	if out, stderr, code := runClank(t, "lint", file); code != 0 || strings.Contains(out+stderr, "$") || strings.Contains(out+stderr, "W") {
+		t.Errorf("lint: %s%s", out, stderr)
+	}
+	if out, stderr, code := runClank(t, "fmt", "--check", file); code != 0 {
+		t.Errorf("fmt: %s%s", out, stderr)
+	}
+}
+
+func TestPatternsMustFitTheType(t *testing.T) {
+	const main = "\nmain : () -> <io, exn> () = "
+	for src, ok := range map[string]bool{
+		`print(match (1, 2, 3) { (a, b) => "x", _ => "o" })`:                          false,
+		`print(match (1, 2) { [a] => "x", _ => "o" })`:                                false,
+		`print(match "s" { 1 => "x", _ => "o" })`:                                     false,
+		`print(match [1] { Some(a) => "x", _ => "o" })`:                               false,
+		`print(match Some(1) { {a} => "x", _ => "o" })`:                               false,
+		`{ let (a, b, c) = (1, 2) print(show(a)) }`:                                   false,
+		`for (a, b) in [1, 2] do print(show(a))`:                                      false,
+		`print(match Some((1, 2)) { Some((a, b, c)) => "x", _ => "o" })`:              false,
+		`print(match json.dec("[1]") { [a] => "x", {b} => "y", 1 => "z", _ => "o" })`: true,
+		`print(match 1.5 { 1 => "x", _ => "o" })`:                                     true,
+		`print(match () { () => "x" })`:                                               true,
+		`print(show(for (k, v) in dict.of([("a", 1)]) do (v, k)))`:                    true,
+		`print(show(for (k, v) in iter.enumerate(iter-of(["a"])) do (v, k)))`:         true,
+		`print(match {a: 1, b: 2} { {a, ..} => "x" })`:                                false, // not the syntax
+		`print(match {a: 1, b: 2} { {a} => "x" })`:                                    true,
+		`print(match ("a", [1]) { ("a", [n]) => show(n), _ => "o" })`:                 true,
+	} {
+		if stderr, code := checkOnly(t, main+src+"\n"); (code == 0) != ok {
+			t.Errorf("%s: exit %d, %s", src, code, stderr)
+		}
+	}
+}
+
+// Like TestStoppingKillsTheWholeProgram, but it also runs on Windows: the
+// program started by the shell shows that it lives by appending to a file.
+func TestTimeoutKillsProgramsOnEverySystem(t *testing.T) {
+	bin := buildClank(t)
+	name := filepath.Base(bin)
+	for i, call := range []string{
+		`proc.sh("` + name + ` run beat.clk && echo done")`,
+		`iter.count(proc.stream("` + name + ` run beat.clk && echo done"))`,
+	} {
+		dir := writeProject(t, map[string]string{
+			"beat.clk": `main : () -> <io, async, exn> () = for _ in 1..=600 do { fs.append("beats", "x") sleep(50) }`,
+			"main.clk": `
+wait-for-beats : () -> <io, async, exn> () = if fs.exists("beats") then () else { sleep(20) wait-for-beats() }
+main : () -> <io, async, exn> () = {
+  let r = handle {
+    task-group(fn() => { spawn(fn() => { ` + call + `
+    () }) wait-for-beats() sleep(300) "stopped" })
+  } { return x -> x, raise e resume _ -> "failed: " ++ e }
+  let limited = with-timeout(2500, fn() => { ` + call + `
+    () })
+  print(r ++ show(limited))
+}`,
+		})
+		cmd := exec.Command(bin, "run", "main.clk")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if strings.TrimSpace(string(out)) != "stoppedNone" {
+			t.Fatalf("%d: %v, %s", i, err, out)
+		}
+		size := func() int64 {
+			info, err := os.Stat(filepath.Join(dir, "beats"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return info.Size()
+		}
+		before := size()
+		time.Sleep(600 * time.Millisecond)
+		if after := size(); after != before {
+			t.Errorf("%s: the program still runs", call)
+		}
 	}
 }
