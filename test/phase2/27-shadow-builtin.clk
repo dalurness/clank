@@ -14,7 +14,7 @@ maybe-name : (flag: Bool) -> <> Option<Str> =
     Some(n)
   }
 
-type Option<a> = Some(a) | None
+type Option<A> = Some(A) | None
 
 main : () -> <io> () =
   print(shadowed())

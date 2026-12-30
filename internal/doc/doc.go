@@ -160,7 +160,7 @@ func SigToString(sig ast.TypeSig) string {
 		for i, e := range sig.Effects {
 			names[i] = e.Name
 		}
-		effs = " {" + strings.Join(names, ", ") + "}"
+		effs = " <" + strings.Join(names, ", ") + ">"
 	}
 	return "(" + strings.Join(params, ", ") + ") ->" + effs + " " + ShowTypeExpr(sig.ReturnType)
 }
@@ -291,10 +291,10 @@ func builtinRegistry() []BuiltinEntry {
 		{"json.or", fn(tAny, fn(tAny, tAny)), "Lenient typed decode: missing/mismatched fields take the template's defaults; never fails"},
 
 		// Environment
-		{"env.get", fn(tStr, tAny), "Get environment variable, returns Option[Str]"},
+		{"env.get", fn(tStr, tAny), "Get environment variable, returns Option<Str>"},
 		{"env.set", fn(tStr, fn(tStr, tUnit)), "Set environment variable (key, value)"},
 		{"env.has", fn(tStr, tBool), "Check if environment variable exists"},
-		{"env.all", fn(tUnit, tAny), "Get all environment variables as List[(Str, Str)]"},
+		{"env.all", fn(tUnit, tAny), "Get all environment variables as [(Str, Str)]"},
 
 		// Process execution
 		{"proc.run", fn(tStr, fn(checker.NewTList(tStr), tAny)), "Run command with args, returns {stdout, stderr, code}"},
@@ -372,8 +372,8 @@ func builtinRegistry() []BuiltinEntry {
 		{"str.lines", fn(tStr, tAnyList), "Split into lines; text that ends in a newline gives a last empty line"},
 		{"str.words", fn(tStr, tAnyList), "Split into words (whitespace-separated)"},
 		{"str.chars", fn(tStr, tAnyList), "Split into individual characters"},
-		{"str.int", fn(tStr, tAny), "Parse integer, returns Option[Int]"},
-		{"str.rat", fn(tStr, tAny), "Parse float, returns Option[Rat]"},
+		{"str.int", fn(tStr, tAny), "Parse integer, returns Option<Int>"},
+		{"str.rat", fn(tStr, tAny), "Parse float, returns Option<Rat>"},
 		{"str.len", fn(tStr, tInt), "String length in characters"},
 		{"str.chr", fn(tInt, tStr), "Character from Unicode code point (27 -> escape)"},
 		{"str.ord", fn(tStr, tInt), "Unicode code point of first character"},
@@ -477,7 +477,7 @@ func builtinRegistry() []BuiltinEntry {
 		{"iter.nth", fn(tAny, fn(tInt, tAny)), "Nth element as Option"},
 		{"iter.min", fn(tAny, tAny), "Minimum element as Option"},
 		{"iter.max", fn(tAny, tAny), "Maximum element as Option"},
-		{"iter.generate", fn(fn(tUnit, tAny), tAny), "Generate from () -> Option[a] function"},
+		{"iter.generate", fn(fn(tUnit, tAny), tAny), "Generate from () -> Option<A> function"},
 
 		// Collections
 		{"col.rev", fn(tAnyList, tAnyList), "Reverse a list"},
@@ -514,19 +514,22 @@ func builtinRegistry() []BuiltinEntry {
 var typeVarPattern = regexp.MustCompile(`\b[te][0-9]+\b`)
 
 // nameTypeVars renames the checker's numbered variables in order of
-// appearance: types a, b, c and effect rows e, e2.
+// appearance: types A, B, C and effect rows E, E2.
 func nameTypeVars(sig string) string {
 	names := map[string]string{}
 	types, effects := 0, 0
 	return typeVarPattern.ReplaceAllStringFunc(sig, func(v string) string {
 		if _, ok := names[v]; !ok {
 			if v[0] == 't' {
-				names[v] = string(rune('a' + types))
+				if types == 'E'-'A' {
+					types++ // E is for effects
+				}
+				names[v] = string(rune('A' + types))
 				types++
 			} else if effects++; effects == 1 {
-				names[v] = "e"
+				names[v] = "E"
 			} else {
-				names[v] = fmt.Sprintf("e%d", effects)
+				names[v] = fmt.Sprintf("E%d", effects)
 			}
 		}
 		return names[v]
@@ -701,11 +704,11 @@ func ExtractProgramEntries(program ast.Program, file string) []DocEntry {
 
 // ── Type pattern matching ──
 
-var singleLowerLetter = regexp.MustCompile(`^[a-z]$`)
+var singleLetter = regexp.MustCompile(`^[A-Za-z]$`)
 var namedTypeRe = regexp.MustCompile(`^[A-Z][A-Za-z0-9]*$`)
 
 // ParseTypePattern parses a simple type pattern like "Int -> Bool".
-// Lowercase single letters are treated as type variables (match anything).
+// Single letters are treated as type variables (match anything).
 func ParseTypePattern(pattern string) checker.Type {
 	trimmed := strings.TrimSpace(pattern)
 	if trimmed == "" {
@@ -750,8 +753,8 @@ func ParseTypePattern(pattern string) checker.Type {
 		return checker.TUnit
 	}
 
-	// Single lowercase letter = type variable (wildcard)
-	if singleLowerLetter.MatchString(trimmed) {
+	// Single letter = type variable (wildcard)
+	if singleLetter.MatchString(trimmed) {
 		return checker.TAny
 	}
 

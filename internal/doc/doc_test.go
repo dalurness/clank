@@ -1,6 +1,7 @@
 package doc
 
 import (
+	"regexp"
 	"testing"
 
 	"github.com/dalurness/clank/internal/ast"
@@ -369,4 +370,22 @@ func containsStr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// People copy these signatures into programs, where a lowercase type
+// parameter or effect variable is an error.
+func TestSignaturesShowUppercaseVariables(t *testing.T) {
+	entries := GetBuiltinEntries()
+	lower := regexp.MustCompile(`\b[a-z][0-9]*\b`)
+	for _, e := range entries {
+		if v := lower.FindString(e.Signature); v != "" {
+			t.Errorf("%s shows lowercase %s: %s", e.Name, v, e.Signature)
+		}
+	}
+	if got, want := FindEntry(entries, "map").Signature, "[A] -> (A -> <E> B) -> <E> [B]"; got != want {
+		t.Errorf("map: got %s, want %s", got, want)
+	}
+	if FindEntry(SearchEntries(entries, "[A] -> (A -> Bool) -> [A]"), "filter") == nil {
+		t.Error("a pattern written as signatures are shown should find filter")
+	}
 }

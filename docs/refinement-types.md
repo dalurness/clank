@@ -30,7 +30,7 @@ quantifier-free linear integer/rational arithmetic plus uninterpreted functions
 
 ### 2.1 Grammar
 
-The predicate language extends the grammar from core-syntax.md with precise
+The predicate language extends the grammar from [core-syntax.md](archive/core-syntax.md) with precise
 semantics. All predicates are boolean-valued expressions over a fixed vocabulary.
 
 ```ebnf
@@ -102,10 +102,10 @@ of built-in measures and allows user-defined measures with restrictions.
 
 | Measure   | Type           | Description                    |
 |-----------|----------------|--------------------------------|
-| `len`     | `[a] -> Int`   | List length                    |
+| `len`     | `[A] -> Int`   | List length                    |
 | `len`     | `Str -> Int`   | String length                  |
-| `fst`     | `(a, b) -> a`  | First element of pair          |
-| `snd`     | `(a, b) -> b`  | Second element of pair         |
+| `fst`     | `(A, B) -> A`  | First element of pair          |
+| `snd`     | `(A, B) -> B`  | Second element of pair         |
 
 #### User-Defined Measures
 
@@ -115,7 +115,7 @@ Users can declare measures with the `measure` keyword. Measures must be:
 - Pure (`<>` effect row)
 
 ```
-measure depth : Tree a -> Int
+measure depth : Tree A -> Int
   = match {
       Leaf(_)    => 0
       Node(l, _, r) => 1 + max (depth l) (depth r)
@@ -132,11 +132,11 @@ as opaque by the SMT solver — only equalities and specified axioms about them
 are used. This supports abstract specifications:
 
 ```
-type SortedList a = {[a] | sorted(v)}
+type SortedList A = {[A] | sorted(v)}
 ```
 
 Here `sorted` is uninterpreted — the type checker knows nothing about its
-definition, but it can track that if `xs : SortedList a` then `sorted(xs)`
+definition, but it can track that if `xs : SortedList A` then `sorted(xs)`
 holds.
 
 ### 2.5 What Is NOT Allowed
@@ -161,7 +161,7 @@ The predicate language deliberately excludes:
 ```
 -- Standalone refinement type
 type Pos = {Int | v > 0}
-type NonEmpty a = {[a] | len(v) > 0}
+type NonEmpty A = {[A] | len(v) > 0}
 type Bounded = {Int | v >= 0 && v < 256}
 
 -- In function signatures
@@ -202,7 +202,7 @@ shorthand form.
 ```
 type Pos = {Int | v > 0}
 type Nat = {Int | v >= 0}
-type NonEmpty a = {[a] | len(v) > 0}
+type NonEmpty A = {[A] | len(v) > 0}
 type Idx a = {Int | v >= 0 && v < len(a)}
 ```
 
@@ -224,7 +224,7 @@ for measures and abstract predicates. Combined: **QF_UFLIRA**.
 | `Rat`      | `Real`   |
 | `Bool`     | `Bool`   |
 | `Str`      | `Int` (via `len` measure only) |
-| `[a]`      | `Int` (via `len` measure only) |
+| `[A]`      | `Int` (via `len` measure only) |
 | User ADTs  | Uninterpreted sorts + measure axioms |
 
 ### 4.2 Encoding Rules
@@ -324,7 +324,7 @@ The query is UNSAT iff the refinement holds.
 For a user-defined measure:
 
 ```
-measure depth : Tree a -> Int
+measure depth : Tree A -> Int
   = match {
       Leaf(_)    => 0
       Node(l, _, r) => 1 + max (depth l) (depth r)
@@ -468,7 +468,7 @@ When an effect handler transforms a computation, refinements on the
 computation's return type flow through the handler's `return` clause:
 
 ```
--- try : (() -> <exn[E] | e> {Int | v > 0}) -> <e> {Int | v > 0}?
+-- try : (() -> <exn[X] | E> {Int | v > 0}) -> <E> {Int | v > 0}?
 -- The refinement v > 0 is preserved in the Some case
 ```
 
@@ -660,13 +660,13 @@ SMT encoding for the call `n d div` inside the `then` branch:
 ### 10.2 List Head with NonEmpty
 
 ```
-type NonEmpty a = {[a] | len(v) > 0}
+type NonEmpty A = {[A] | len(v) > 0}
 
-safe-head : (xs: NonEmpty a) -> <> a
+safe-head : (xs: NonEmpty A) -> <> A
   = xs head
 
 -- Caller must prove non-emptiness
-first-or : (xs: [a], default: a) -> <> a
+first-or : (xs: [A], default: A) -> <> A
   = xs len 0 gt
     [xs safe-head]
     [default]
@@ -719,16 +719,16 @@ The type checker verifies:
 ### 10.5 Measure-Based Refinement
 
 ```
-measure depth : Tree a -> Int
+measure depth : Tree A -> Int
   = match {
       Leaf(_)       => 0
       Node(l, _, r) => 1 + max (depth l) (depth r)
     }
 
-type Balanced a = {Tree a | balanced(v)}
+type Balanced A = {Tree A | balanced(v)}
 
 -- Insert preserves balance (abstract specification)
-insert : (x: a, t: Balanced a) -> <> {Tree a | depth(v) <= depth(t) + 1}
+insert : (x: A, t: Balanced A) -> <> {Tree A | depth(v) <= depth(t) + 1}
 ```
 
 ---

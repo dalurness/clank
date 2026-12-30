@@ -96,6 +96,8 @@ Gotchas:
 - ` + "`range(a, b)`" + ` and ` + "`iter.range(a, b)`" + ` include ` + "`b`" + `
 - List patterns: ` + "`match xs { [] => ... [x, ..rest] => ... }`" + `; also
   ` + "`[a, b]`" + ` (exact), ` + "`[.., last]`" + `, ` + "`[first, ..mid, last]`" + `; one ` + "`..`" + ` max
+- Type parameters and effect variables are uppercase:
+  ` + "`keep : (xs: [A], f: (A) -> <E> Bool) -> <E> [A]`" + `
 - Effect operations take exactly one parameter (use a tuple for more)
 - Sort by a key: ` + "`col.sort-by(xs, fn(x) => x.age)`" + `; with a comparator:
   ` + "`col.sortby(xs, fn(a, b) => cmp(b.age, a.age))`" + `
