@@ -324,6 +324,20 @@ main : () -> <io> () = {
   print(go("x"))
 }
 `, "3"},
+		"a table of functions in a ref": {`
+type E = E(Int)
+main : () -> <io> () = {
+  let r = ref-new(dict.new())
+  let on = fn(k: Str, f) => ref-modify(r, fn(d) => dict.set(d, k, f))
+  on("a", fn(s: Str) => raise("unset"))
+  let go = fn(k: Str) => match dict.get(ref-read(r), k) {
+    Some(f) => handle f(k) { raise e resume _ -> match e { E(n) => show(n)  o => "other" } }
+    None => "none"
+  }
+  on("b", fn(s: Str) => raise(E(3)))
+  print(go("a") ++ go("b"))
+}
+`, "other3"},
 		"one use of a function among others": {`
 use-it : (f: (Str) -> <io, exn[Str]> Str) -> <io> Str = handle f("/q") { raise e resume _ -> e }
 main : () -> <io> () = {

@@ -3182,6 +3182,10 @@ func (s *checkerState) inferExprType(
 				return t
 			}
 
+			switch builtin {
+			case "ref-read", "ref-swap", "ref-cas", "ref-modify", "tvar-read", "tvar-take":
+				s.widenAll(cur)
+			}
 			if builtin == "__for_each" && s.forResultUnused(cur) {
 				return TAny
 			}
