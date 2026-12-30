@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -117,6 +118,9 @@ func TestSignalStopsTheProgramsItRuns(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses signals")
 	}
+	if signal.Ignored(syscall.SIGINT) {
+		t.Skip("SIGINT is ignored here, as for a job in the background, and clank keeps it so")
+	}
 	for sig, want := range map[syscall.Signal]int{syscall.SIGTERM: 143, syscall.SIGINT: 130} {
 		dir := writeProject(t, map[string]string{"main.clk": `
 main : () -> <io, async, exn> () = {
@@ -153,6 +157,9 @@ main : () -> <io, async, exn> () = {
 func TestCtrlCDoesNotLetTheScriptGoOn(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses signals")
+	}
+	if signal.Ignored(syscall.SIGINT) {
+		t.Skip("SIGINT is ignored here, as for a job in the background, and clank keeps it so")
 	}
 	clank := buildClank(t)
 	for _, call := range []string{`proc.sh("trap 'echo saved; exit 0' INT; sleep 5")`, `proc.sh("trap 'exit 1' INT; sleep 5")`, `proc.run("sleep", ["5"])`, `iter.count(proc.stream("exec sleep 5"))`, `handle proc.sh("sleep 5") { return x -> x, raise e resume _ -> e }`} {
@@ -278,6 +285,37 @@ func checkOnly(t *testing.T, src string) (stderr string, code int) {
 	t.Helper()
 	_, stderr, code = runClank(t, "check", filepath.Join(writeProject(t, map[string]string{"a.clk": src}), "a.clk"))
 	return stderr, code
+}
+
+func TestLetKeepsAFunctionGeneral(t *testing.T) {
+	expectOutput(t, `
+twice : (x: A) -> <> (A, A) = (x, x)
+f : (x: A, y: B) -> <> Str = { let s = show let t = twice s(x) ++ s(y) ++ s((t(x), t(y))) }
+main : () -> <io> () = {
+  print(f(1, "a"))
+  let n = len
+  print(show(n([1]) + n(["a", "b"])))
+  let r = ref-new([])
+  let q = r
+  ref-write(q, [1])
+  print(show(ref-read(r)))
+}
+`, "1a((1, 1), (a, a))\n3\n[1]")
+	if stderr, code := checkOnly(t, `
+main : () -> <io> () = {
+  let r = ref-new(1)
+  let q = r
+  ref-write(q, "a")
+}
+`); code == 0 {
+		t.Errorf("a Ref took two types: %s", stderr)
+	}
+	if stderr, _ := checkOnly(t, `
+f : (xs: [A]) -> <> [A] = map(xs, fn(x: String) => x)
+main : () -> <> () = ()
+`); !strings.Contains(stderr, "did you mean Str") {
+		t.Errorf("fn(x: String): %s", stderr)
+	}
 }
 
 func TestLambdaTypesCanUseTheSignaturesParameters(t *testing.T) {

@@ -2,9 +2,11 @@ package vm
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os/exec"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -159,12 +161,34 @@ func (vm *VM) lockIterator(iter *IteratorState) error {
 }
 
 // interrupted reports whether the task was told to stop by the time a program
-// ended. Ctrl-C reaches the program and clank at the same moment, and the
+// ended with err. Ctrl-C reaches the program and clank at the same moment, and the
 // script must not go on because the program's end was noticed first.
-func (vm *VM) interrupted() bool {
+func (vm *VM) interrupted(err error) bool {
 	root := vm.root()
 	root.settleSignals()
+	if root.echo != nil && endedBySignal(err) {
+		// On a busy machine clank's own signal can still be on its way.
+		select {
+		case <-vm.ctx.Done():
+		case <-root.exitCh:
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 	return vm.ctx.Err() != nil || root.exit.Load() != nil
+}
+
+// endedBySignal reports whether SIGINT or SIGTERM ended a program, or one
+// that a shell ran for it.
+func endedBySignal(err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	code := exit.ExitCode()
+	if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		code = 128 + int(status.Signal())
+	}
+	return code == 128+int(syscall.SIGINT) || code == 128+int(syscall.SIGTERM)
 }
 
 // settleSignals returns once the signals sent to clank so far have had their
@@ -207,7 +231,7 @@ func (vm *VM) runCommand(cmd *exec.Cmd, run func() error) error {
 	}()
 	select {
 	case err := <-done:
-		if vm.interrupted() {
+		if vm.interrupted(err) {
 			return context.Canceled
 		}
 		return err

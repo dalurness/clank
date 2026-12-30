@@ -2992,7 +2992,8 @@ func (s *checkerState) inferExprType(
 		child := env.extend()
 		resolvedVal := s.applyTypeSubst(valType)
 		child.set(e.Name, resolvedVal)
-		if _, ok := e.Value.(ast.ExprLambda); ok {
+		_, isLambda := e.Value.(ast.ExprLambda)
+		if _, isName := e.Value.(ast.ExprVar); isLambda || isName {
 			envFreeVars := env.freeTypeVars(s)
 			scheme := s.generalizeType(envFreeVars, resolvedVal)
 			if len(scheme.TypeVars) > 0 {
@@ -3090,6 +3091,7 @@ func (s *checkerState) inferExprType(
 		for i, p := range e.Params {
 			var pt Type
 			if p.Type != nil {
+				s.checkTypeNames(p.Type, map[string]bool{})
 				pt = resolveTypeWithVars(s.records.typ(p.Type, nil), s.sigTypeParams, s)
 			} else if i < len(hint) && hint[i] != nil {
 				pt = hint[i]
