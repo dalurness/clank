@@ -115,6 +115,7 @@ func (vm *VM) builtinSrvStart() error {
 		Routes:     routes,
 		Middleware: middleware,
 		RootVM:     vm.root(),
+		unbound:    make(chan struct{}),
 		done:       make(chan struct{}),
 	}
 
@@ -148,7 +149,9 @@ func (vm *VM) builtinSrvStart() error {
 	go func() {
 		// After srv.stop, Serve returns while requests are still being
 		// answered; srv.stop then reports the end.
-		if err := server.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+		err := server.Serve(ln)
+		close(srvState.unbound)
+		if !errors.Is(err, http.ErrServerClosed) {
 			root.serverStopped(srvState, err)
 		}
 	}()
@@ -345,6 +348,7 @@ func (vm *VM) builtinSrvStop() error {
 		// Called by one of the server's own handlers: waiting here for
 		// all requests to end would wait for this one.
 		go vm.root().stopServer(state)
+		<-state.unbound
 	} else if err := vm.root().stopServer(state); err != nil {
 		return vm.trap("E900", fmt.Sprintf("srv.stop: %v", err))
 	}

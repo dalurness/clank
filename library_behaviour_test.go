@@ -128,6 +128,16 @@ main : () -> <io> () =
 `, "usage: x --in FILE (cli.parse: required option --in missing)")
 }
 
+// Clank's own flags are not arguments of the program under test.
+func TestCliParseInTests(t *testing.T) {
+	path := writeTmpFile(t, "args.clk", `
+test "none" = assert-eq(cli.parse([cli.opt("top", "t", "")]).args ++ cli.args(), [])
+`)
+	if out, errOut, code := runClank(t, "test", "--json", path, "--filter", "none"); code != 0 {
+		t.Errorf("got %s%s", out, errOut)
+	}
+}
+
 // startServer runs a program that serves on 127.0.0.1:port and returns once
 // it answers.
 func startServer(t *testing.T, port, source string) (*exec.Cmd, *bytes.Buffer) {
@@ -182,7 +192,10 @@ main : () -> <io, exn, async> () = {
   let s = srv.new()
     |> srv.get("/ping", fn(_) => srv.res(200, "pong"))
     |> srv.get("/stop", fn(_) => {
-      let _ = srv.stop(recv(rx))
+      let s = recv(rx)
+      let _ = await(spawn(fn() => srv.stop(s)))
+      let again = srv.new() |> srv.start(18931)
+      let _ = srv.stop(again)
       srv.res(200, "bye")
     })
     |> srv.start(18931)

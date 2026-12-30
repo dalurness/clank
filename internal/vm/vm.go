@@ -271,6 +271,7 @@ func (vm *VM) spawnTaskVM(task *taskState) *VM {
 		// Parent pointer for shared state access
 		parent: root,
 		ctx:    task.ctx,
+		serving: vm.serving,
 
 		// Own async bookkeeping (nested spawns route through root)
 		currentTaskID: task.id,
@@ -3338,10 +3339,13 @@ func (vm *VM) opSelectBuild(code []byte) error {
 // ── Public API ──
 
 // Execute creates a VM, runs the module, and returns the result + captured stdout.
-// HTTP servers still running at the end are stopped.
+// HTTP servers still running at the end are stopped. The program has no
+// arguments: those of the process are clank's own.
 // When the program calls proc.exit, the error is an *ExitError.
 func Execute(mod *compiler.BytecodeModule) (*Value, []string, error) {
-	return New(mod).runToExit(false)
+	v := New(mod)
+	v.testArgs = []string{}
+	return v.runToExit(false)
 }
 
 // ExecuteArgs runs a module with an explicit program argument list —

@@ -151,7 +151,8 @@ type HttpServerState struct {
 	Middleware []Value
 	RootVM     interface{} // *VM
 
-	done chan struct{} // closed when the server has stopped
+	unbound chan struct{} // closed when the port is free
+	done    chan struct{} // closed when the server has stopped
 	err  error         // why it stopped, unless the program stopped it
 }
 

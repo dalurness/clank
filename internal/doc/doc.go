@@ -385,7 +385,7 @@ func builtinRegistry() []BuiltinEntry {
 		{"srv.put", fn(tAny, fn(tStr, fn(tAny, tAny))), "Add PUT route handler"},
 		{"srv.del", fn(tAny, fn(tStr, fn(tAny, tAny))), "Add DELETE route handler"},
 		{"srv.start", fn(tAny, fn(tInt, tAny)), "Start the server and return at once. When main ends, clank run keeps serving until srv.stop, proc.exit or Ctrl-C; clank test and clank eval stop the server"},
-		{"srv.stop", fn(tAny, tUnit), "Stop the HTTP server once running requests are answered. A handler may call it"},
+		{"srv.stop", fn(tAny, tUnit), "Stop the HTTP server; requests being answered get up to two seconds to finish. A handler may call it"},
 		{"srv.res", fn(tInt, fn(tStr, tAny)), "Create response: status body"},
 		{"srv.json", fn(tInt, fn(tAny, tAny)), "Create JSON response: status json"},
 		{"srv.hdr", fn(tAny, fn(tStr, fn(tStr, tAny))), "Add header to response"},
