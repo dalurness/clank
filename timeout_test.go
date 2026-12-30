@@ -137,6 +137,49 @@ main : () -> <io, async, exn> () = {
 	}
 }
 
+// A pull that runs out of time must not look like the end of the source.
+func TestIteratorsGoOnAfterATimeout(t *testing.T) {
+	for _, c := range []struct{ iter, want string }{
+		{"iter.chain(src, iter.of([99]))", "[1, 2, 3, 4, 5, 99]"},
+		{"iter.zip(iter.range(1, 9), src)", "[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]"},
+		{"iter.zip(src, iter.range(1, 9))", "[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)]"},
+		{"iter.chunk(src, 3)", "[[1, 2, 3], [4, 5]]"},
+		{"iter.window(src, 4)", "[[1, 2, 3, 4], [2, 3, 4, 5]]"},
+		{"iter.drop(src, 3)", "[4, 5]"},
+		{"iter.take(iter.cycle(src), 7)", "[1, 2, 3, 4, 5, 1, 2]"},
+		{"iter.map(src, fn(n) => n * 2)", "[2, 4, 6, 8, 10]"},
+	} {
+		expectOutput(t, `
+main : () -> <io, async, exn> () = {
+  let (tx, rx) = channel(9)
+  let src = iter-recv(rx)
+  let it = `+c.iter+`
+  let early = ref-new([])
+  let pull = fn() => with-timeout(30, fn() => for x in it do ref-write(early, ref-read(early) ++ [x]))
+  pull()
+  send(tx, 1)
+  send(tx, 2)
+  pull()
+  for n in 3..=5 do send(tx, n)
+  close-sender(tx)
+  print(show(ref-read(early) ++ collect(it)))
+}
+`, c.want)
+	}
+}
+
+func TestStreamedLines(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	expectOutput(t, `
+main : () -> <io, async, exn> () = {
+  print(show(collect(proc.stream("printf 'a\\r\\n\\nb'"))))
+  print(show(map(collect(proc.stream("head -c 200000 /dev/zero | tr '\\0' x; echo; echo end")), str.len)))
+}
+`, "[a, , b]\n[200000, 3]")
+}
+
 // Killing a shell leaves the programs it started running, with its output.
 func TestWithTimeoutStopsWaitingForPrograms(t *testing.T) {
 	if runtime.GOOS == "windows" {

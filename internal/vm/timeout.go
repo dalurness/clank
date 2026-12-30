@@ -92,6 +92,20 @@ func (vm *VM) withTimeout(ms int, fn Value) (Value, error) {
 	return vm.some(result)
 }
 
+// markStacks returns a function that puts the stacks back to where they are
+// now, for a builtin whose callback was cut off.
+func (vm *VM) markStacks() func() {
+	data, calls, handlers, groups := len(vm.dataStack), len(vm.callStack), len(vm.handlerStack), len(vm.activeGroups)
+	word, ip := vm.currentWord, vm.ip
+	return func() {
+		vm.dataStack = vm.dataStack[:data]
+		vm.callStack = vm.callStack[:calls]
+		vm.handlerStack = vm.handlerStack[:handlers]
+		vm.activeGroups = vm.activeGroups[:groups]
+		vm.currentWord, vm.ip = word, ip
+	}
+}
+
 // callShielded runs fn so that neither cancelling this task nor a time limit
 // around it interrupts fn or the tasks it starts, until fn is done.
 func (vm *VM) callShielded(fn Value) (Value, error) {

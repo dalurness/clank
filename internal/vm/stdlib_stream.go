@@ -2,6 +2,7 @@ package vm
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -49,20 +51,26 @@ func (vm *VM) builtinFsStreamLines() error {
 // lineReader returns a function that reads the next line, or nil at the end.
 // Reading can block for good, so a task that is cancelled stops waiting for
 // it and leaves the line to whoever reads next.
-func lineReader(scanner *bufio.Scanner) func(vm *VM) *Value {
+func lineReader(source io.Reader) func(vm *VM) *Value {
+	r := bufio.NewReaderSize(source, 64*1024)
+	read := func() *Value {
+		line, _ := r.ReadString('\n')
+		if line == "" {
+			return nil
+		}
+		v := ValStr(strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"))
+		return &v
+	}
 	var pending chan *Value
 	return func(vm *VM) *Value {
 		if pending == nil {
+			// A line that is here already needs no waiting.
+			if buffered, _ := r.Peek(r.Buffered()); bytes.IndexByte(buffered, '\n') >= 0 {
+				return read()
+			}
 			ch := make(chan *Value, 1)
 			pending = ch
-			go func() {
-				if !scanner.Scan() {
-					ch <- nil
-					return
-				}
-				v := ValStr(scanner.Text())
-				ch <- &v
-			}()
+			go func() { ch <- read() }()
 		}
 		select {
 		case v := <-pending:
@@ -101,7 +109,7 @@ func (vm *VM) builtinHttpStreamLines() error {
 		}
 		return vm.raiseOrTrap("E904", fmt.Sprintf("http.stream-lines: %v", doErr))
 	}
-	next := lineReader(bufio.NewScanner(resp.Body))
+	next := lineReader(resp.Body)
 	done := false
 	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
 		if done {
@@ -138,7 +146,7 @@ func (vm *VM) builtinProcStream() error {
 	if startErr := cmd.Start(); startErr != nil {
 		return vm.raiseOrTrap("E903", fmt.Sprintf("proc.stream: %v", startErr))
 	}
-	next := lineReader(bufio.NewScanner(stdout))
+	next := lineReader(stdout)
 	done := false
 	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
 		if done {
@@ -167,7 +175,7 @@ func (vm *VM) builtinStdinLines() error {
 	if testStdin := vm.root().testStdin; testStdin != nil {
 		reader = testStdin
 	}
-	next := lineReader(bufio.NewScanner(reader))
+	next := lineReader(reader)
 	done := false
 	vm.push(vm.newIter(func(vm *VM) *Value {
 		if done {
