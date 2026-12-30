@@ -28,7 +28,7 @@ func (vm *VM) builtinProcRun() error {
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	runErr := cmd.Run()
+	runErr := runCommand(vm.ctx, cmd.Run)
 	exitCode := 0
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) {
@@ -60,7 +60,12 @@ func (vm *VM) builtinProcSh() error {
 	} else {
 		cmd = exec.CommandContext(vm.ctx, "sh", "-c", cmdStr)
 	}
-	out, runErr := cmd.Output()
+	output := make(chan []byte, 1)
+	runErr := runCommand(vm.ctx, func() error {
+		out, err := cmd.Output()
+		output <- out
+		return err
+	})
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) {
 			return vm.trap("E011", "task cancelled")
@@ -70,7 +75,7 @@ func (vm *VM) builtinProcSh() error {
 		}
 		return vm.raiseOrTrap("E903", fmt.Sprintf("proc.sh: %v", runErr))
 	}
-	vm.push(ValStr(string(out)))
+	vm.push(ValStr(string(<-output)))
 	return nil
 }
 

@@ -436,7 +436,8 @@ Each `spawn` launches a real goroutine — spawned tasks run in parallel. This m
 | `close-receiver` | `Receiver<A> -> <async> ()` | Close receiver half |
 | `par-map` | `([A], Int, A -> <E> B) -> <E, async> [B]` | Map with at most that many calls running at once; keeps the order, and a raise cancels the rest (`shield` holds that off) |
 | `sleep` | `Int -> <async> ()` | Sleep milliseconds (interruptible) |
-| `task-group` | `(() -> <E> A) -> <E, async> A` | Structured concurrency (cancels children on failure) |
+| `task-group` | `(() -> <E> A) -> <E, async> A` | Run the body, then stop the tasks it spawned that are still running; a task that fails by itself fails the group |
+| `with-timeout` | `(Int, () -> <E> A) -> <E, async> Option<A>` | Run a function for at most that many milliseconds: `Some(result)`, or `None` when time runs out. Then the function and the tasks it spawned stop wherever they are (handlers don't see it); a `shield` in it finishes first |
 | `shield` | `(() -> <E> A) -> <E, async> A` | Cancellation protection |
 | `http.set-timeout` | `Int -> <io> ()` | Set HTTP timeout in ms (default: 30000) |
 

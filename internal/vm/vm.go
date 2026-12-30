@@ -83,10 +83,13 @@ type VM struct {
 	currentWord *compiler.BytecodeWord
 	halted      bool
 	waitsFor    *RefCell // the ref this task waits to change; see refTurns
+	limit       *timeLimit // set by with-timeout; nil without a limit
+	shieldErr   error // the last failure of a shield body
 
 	// Set on the root VM by proc.exit; exitCh closes at the same moment.
 	exit   atomic.Pointer[ExitError]
 	exitCh chan struct{}
+	progCtx context.Context // on the root VM: done when the program is
 	cancel context.CancelFunc // cancels ctx, interrupting blocked I/O
 	topFrame    *CallFrame // implicit top-level frame
 
@@ -160,6 +163,7 @@ type taskState struct {
 	result      *Value
 	errMsg      string
 	raised      string // see raisedMessage
+	stopped     bool   // see stoppedBy
 	parentID    int
 	groupID     int
 	cancelFlag  bool
@@ -168,6 +172,7 @@ type taskState struct {
 	resultCh    chan taskResult   // goroutine sends completion here
 	ctx         context.Context   // derived from parent; cancelled to interrupt I/O
 	cancel      context.CancelFunc
+	limit       *timeLimit // the with-timeout this task was started in
 }
 
 type taskGroup struct {
@@ -187,6 +192,7 @@ func New(mod *compiler.BytecodeModule) *VM {
 		variantNames:  mod.VariantNames,
 		module:        mod,
 		ctx:           ctx,
+		progCtx:       ctx,
 		cancel:        cancel,
 		exitCh:        make(chan struct{}),
 		nextTaskID:    1,
@@ -265,6 +271,7 @@ func (vm *VM) spawnTaskVM(task *taskState) *VM {
 		// Parent pointer for shared state access
 		parent: root,
 		ctx:    task.ctx,
+		limit:  task.limit,
 		serving: vm.serving,
 
 		// Own async bookkeeping (nested spawns route through root)
@@ -337,6 +344,9 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 	// proc.exit in any task stops every task at its next instruction.
 	if ex := vm.root().exit.Load(); ex != nil {
 		return ex
+	}
+	if vm.limit != nil && vm.limit.outOfTime() {
+		return vm.trap("E011", "task cancelled")
 	}
 	switch opcode {
 	// ── Stack Manipulation ──
@@ -1571,6 +1581,9 @@ func (vm *VM) dispatchMethodSync(methodName string, args []Value) (Value, error)
 // ── Effect Handling ──
 
 func (vm *VM) doRaise(message string) bool {
+	if vm.limit.outOfTime() {
+		return false // probably raised because time ran out
+	}
 	raiseIdx := -1
 	for i, s := range vm.strings {
 		if s == "raise" {
@@ -2425,7 +2438,7 @@ func (vm *VM) builtinTaskGroup() error {
 	var firstChildErr, firstRaised string
 	root.mu.Lock()
 	for childID := range group.childTaskIDs {
-		if child, ok := root.tasks[childID]; ok && child.status == "failed" {
+		if child, ok := root.tasks[childID]; ok && child.status == "failed" && !child.stopped {
 			firstChildErr, firstRaised = child.errMsg, child.raised
 			if firstChildErr == "" {
 				firstChildErr, firstRaised = "child task failed", "child task failed"
@@ -2470,7 +2483,7 @@ func (vm *VM) builtinShield() error {
 			}()
 		}
 	}
-	result, err := vm.callBuiltinFn(bodyFn, nil)
+	result, err := vm.callShielded(bodyFn)
 	if err != nil {
 		return err
 	}
@@ -2484,7 +2497,10 @@ func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
 	// Tasks may share an iterator: one pulls at a time. A callback pulling
 	// from the iterator that runs it already holds the lock.
 	if iter.puller.Load() != vm {
-		iter.mu.Lock()
+		if err := vm.lockIterator(iter); err != nil {
+			vm.iterErr = err
+			return nil
+		}
 		iter.puller.Store(vm)
 		defer func() {
 			iter.puller.Store(nil)
@@ -2494,10 +2510,17 @@ func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
 	if iter.Done || iter.Closed || vm.iterErr != nil {
 		return nil
 	}
+	if vm.limit.outOfTime() { // the builtin pulling may run no instruction
+		vm.iterErr = vm.trap("E011", "task cancelled")
+		return nil
+	}
 	// Native next function (lazy iterators)
 	if iter.NativeNext != nil {
 		v := iter.NativeNext(vm)
 		if vm.iterErr != nil {
+			if vm.stoppedBy(vm.iterErr) {
+				return nil // the iterator can go on for others
+			}
 			v = nil // a partial result, such as a short chunk
 		}
 		if v == nil {
@@ -2529,7 +2552,7 @@ func (vm *VM) iterNext(iter *IteratorState, iterVal Value) *Value {
 	result, err := vm.callBuiltinFn(iter.GeneratorFn, []Value{iterVal})
 	if err != nil {
 		vm.iterErr = err
-		iter.Done = true
+		iter.Done = !vm.stoppedBy(err)
 		return nil
 	}
 	if result.Tag == TagHEAP && result.Heap.Kind == KindUnion {
@@ -2724,12 +2747,13 @@ func (vm *VM) opTaskSpawn() error {
 		groupID = vm.activeGroups[len(vm.activeGroups)-1]
 	}
 
+	vm.limit.use()
 	childCtx, childCancel := context.WithCancel(vm.ctx)
 	task := &taskState{
 		id: taskID, status: "running",
 		parentID: vm.currentTaskID, groupID: groupID,
 		resultCh: make(chan taskResult, 1),
-		ctx: childCtx, cancel: childCancel,
+		ctx: childCtx, cancel: childCancel, limit: vm.limit,
 	}
 
 	if closure.Tag == TagQUOTE {
@@ -2778,6 +2802,7 @@ func (vm *VM) opTaskSpawn() error {
 			task.status = "failed"
 			task.errMsg = execErr.Error()
 			task.raised = raisedMessage(execErr)
+			task.stopped = child.stoppedBy(execErr)
 		}
 		root.mu.Unlock()
 
@@ -2812,7 +2837,11 @@ func (vm *VM) opTaskAwait() error {
 
 	// Block until goroutine finishes (if still running)
 	if status == "running" || status == "suspended" {
-		task.resultCh <- <-task.resultCh // others may be waiting too
+		select {
+		case res := <-task.resultCh:
+			task.resultCh <- res // others may be waiting too
+		case <-vm.ctx.Done():
+		}
 	}
 
 	if vm.ctx.Err() != nil {

@@ -33,7 +33,7 @@ func (vm *VM) spawnRequestVM() *VM {
 		dispatchTbl:  root.dispatchTbl,
 		module:       root.module,
 		parent:       root,
-		ctx:          root.ctx,
+		ctx:          root.progCtx,
 		logLevel:     root.logLevel,
 		logContext:    root.logContext,
 		logJSON:      root.logJSON,
