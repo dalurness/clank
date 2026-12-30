@@ -381,6 +381,8 @@ main : () -> <io> () = {
 		main + `{ let n: Int = "a" print(show(n)) }`:                                   "let n: expected Int, got Str",
 		main + `{ let n: Integer = 1 print(show(n)) }`:                                 "did you mean Int",
 		main + `{ let n: Int{n > 0} = 1 print(show(n)) }`:                              "E318",
+		main + `{ let ns: [Int{n > 0}] = [1] print(show(ns)) }`:                        "E318",
+		"f : (x: A) -> <> A = { let z: {v: A} = {v: 1} z.v }" + main + `()`:            "let z: expected {v: A}",
 		main + `{ let f: (Int) -> Int = fn(n) => { print("x") n } print(show(f(1))) }`: "let f:",
 		main + `{ let r: {a: Str} = {a: 1} print(show(r)) }`:                           "E302",
 		main + `{ let xs: [Str] = [] print(show(xs ++ [1])) }`:                         "Str",
@@ -399,7 +401,7 @@ main : () -> <io> () = {
 	}, "(Line(2), Mine)")
 	file := filepath.Join(writeProject(t, map[string]string{"a.clk": `main : () -> <io> () = {
   let xs: [Int] = [1]
-  print(show(map([(1, 2)], fn((a, b)) => a + b)))
+  print(show(map([(1, 2)], fn((a, b)) => map([(a, b)], fn((c, d)) => a + b + c + d))))
   print(show(for x in xs fold (a, b) = (0, 0) do (a + x, b)))
 }
 `}), "a.clk")

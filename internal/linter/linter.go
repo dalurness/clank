@@ -657,7 +657,8 @@ func checkShadowedBindings(expr ast.Expr, scope map[string]bool, diags *[]LintDi
 	case ast.ExprLambda:
 		lamScope := copySet(scope)
 		for _, p := range e.Params {
-			if p.Name != "_" && scope[p.Name] {
+			// A name with $ stands for a pattern, see the parser's parseBinder.
+			if p.Name != "_" && p.Name[0] != '$' && scope[p.Name] {
 				*diags = append(*diags, LintDiagnostic{
 					Code:     "W102",
 					Message:  fmt.Sprintf("'%s' shadows an existing binding", p.Name),

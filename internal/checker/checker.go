@@ -2898,6 +2898,16 @@ func (s *checkerState) inferList(e ast.ExprList, env *typeEnv, errors *[]TypeErr
 	return TList{Element: s.mergeFnEffects(elemType, elemTypes...)}
 }
 
+// hasRefinement reports whether a type has a refinement anywhere in it.
+func hasRefinement(te ast.TypeExpr) bool {
+	_, found := te.(ast.TypeRefined)
+	ast.MapType(te, func(inner ast.TypeExpr) ast.TypeExpr {
+		found = found || hasRefinement(inner)
+		return inner
+	}, func(row []ast.EffectRef) []ast.EffectRef { return row })
+	return found
+}
+
 // inferLetValue infers the value of a let and checks it against the type
 // written there, if any, which is then the type of the variable.
 func (s *checkerState) inferLetValue(e ast.ExprLet, env *typeEnv, errors *[]TypeError,
@@ -2905,7 +2915,7 @@ func (s *checkerState) inferLetValue(e ast.ExprLet, env *typeEnv, errors *[]Type
 	if e.Type == nil {
 		return s.inferExpr(e.Value, env, errors, registry, aff)
 	}
-	if _, refined := e.Type.(ast.TypeRefined); refined {
+	if hasRefinement(e.Type) {
 		*errors = append(*errors, TypeError{
 			Code:     "E318",
 			Message:  "a let has no refinement: write only its type; signatures take refinements",
@@ -2920,9 +2930,9 @@ func (s *checkerState) inferLetValue(e ast.ExprLet, env *typeEnv, errors *[]Type
 	got := s.inferExpr(e.Value, env, errors, registry, aff)
 	ra, aRecord := s.applyRowSubst(got).(TRecord)
 	rd, dRecord := s.applyRowSubst(declared).(TRecord)
-	if aRecord && dRecord {
+	if aRecord && dRecord && !s.confusesParams(got, declared) {
 		s.unifyRecords(rd, ra, errors, e.Value.ExprLoc())
-	} else if !s.unifyTypes(got, declared) {
+	} else if aRecord && dRecord || !s.unifyTypes(got, declared) {
 		want, have := s.showT2(declared, got)
 		*errors = append(*errors, TypeError{
 			Code:     "E304",
