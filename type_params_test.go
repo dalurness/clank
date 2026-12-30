@@ -13,6 +13,8 @@ func TestLowercaseTypeNameIsExplained(t *testing.T) {
 		{"in a callback", "f : (g: (Int) -> <> b) -> <> Int = 1\nmain : () -> <io> () = print(\"x\")\n", "write B"},
 		{"result", "f : () -> <> int = 1\nmain : () -> <io> () = print(show(f() + 1))\n", "did you mean Int?"},
 		{"own type", "type User = User(Str)\nf : (u: user) -> <> Int = 1\nmain : () -> <io> () = print(\"x\")\n", "did you mean User?"},
+		{"with arguments", "f : (x: option<Int>) -> <> Int = 1\nmain : () -> <io> () = print(show(f(Some(1))))\n", "did you mean Option?"},
+		{"where", "f : (x: A) -> <> Int where Ord a = 1\nmain : () -> <io> () = print(\"x\")\n", "write A"},
 		{"word", "f : (x: elem) -> <> Int = 1\nmain : () -> <io> () = print(show(f(1)))\n", "start with an uppercase letter"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -25,6 +27,19 @@ func TestLowercaseTypeNameIsExplained(t *testing.T) {
 				t.Errorf("one mistake should give one error:\n%s", all)
 			}
 		})
+	}
+}
+
+func TestMessagesUseTheNamesOfTheSignature(t *testing.T) {
+	for src, want := range map[string]string{
+		"h : (x: B, y: A) -> <> Str = (x, y)\n":          "returns (B, A), expected Str",
+		"type A = Mk\ng : (x: [T]) -> <> Int = x(1)\n":   "of type [T]",
+		"type A = Mk\ng : () -> <> Int = (fn(x) => x)\n": "returns (B -> B)",
+	} {
+		out, errOut, _ := runClank(t, "check", writeTmpFile(t, "prog.clk", src))
+		if !strings.Contains(out+errOut, want) {
+			t.Errorf("want %q in:\n%s%s", want, out, errOut)
+		}
 	}
 }
 

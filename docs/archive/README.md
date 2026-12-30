@@ -2,7 +2,7 @@
 
 These are the plans and research behind Clank, mostly from March 2026. Much of what they describe was built differently or never built, and most of their examples don't run: they use older syntax, such as lowercase type parameters. Nothing here is updated any more.
 
-For the language as it is, read [SPEC.md](../../SPEC.md) and use `clank doc`. Paths such as `plan/features/...`, `src/` and `.ts` files refer to the first implementation, which no longer exists.
+For the language as it is, read [SPEC.md](../../SPEC.md) and use `clank doc search`. Paths such as `plan/features/...`, `src/` and `.ts` files refer to the first implementation, which no longer exists.
 
 | Document | Subject |
 |----------|---------|

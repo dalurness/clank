@@ -1,6 +1,6 @@
 # Clank documentation
 
-[SPEC.md](../SPEC.md) describes the language as it works today, and `clank spec` prints it. `clank doc` lists every library function with its type, and `clank <command> --help` describes the tools. These files add detail on single subjects:
+[SPEC.md](../SPEC.md) describes the language as it works today, and `clank spec` prints it. `clank doc search <name>` finds library functions with their types, and `clank <command> --help` describes the tools. These files add detail on single subjects:
 
 | Document | Subject |
 |----------|---------|

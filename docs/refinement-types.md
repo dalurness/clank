@@ -662,7 +662,7 @@ SMT encoding for the call `n d div` inside the `then` branch:
 ```
 type NonEmpty A = {[A] | len(v) > 0}
 
-safe-head : (xs: NonEmpty a) -> <> a
+safe-head : (xs: NonEmpty A) -> <> A
   = xs head
 
 -- Caller must prove non-emptiness
@@ -725,7 +725,7 @@ measure depth : Tree A -> Int
       Node(l, _, r) => 1 + max (depth l) (depth r)
     }
 
-type Balanced a = {Tree a | balanced(v)}
+type Balanced A = {Tree A | balanced(v)}
 
 -- Insert preserves balance (abstract specification)
 insert : (x: A, t: Balanced A) -> <> {Tree A | depth(v) <= depth(t) + 1}

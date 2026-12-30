@@ -75,8 +75,10 @@ type checkerState struct {
 	// types are known.
 	dicts []dictUse
 	// sigLoc is the definition whose signature is being read.
-	sigLoc       token.Loc
-	effectScopes []*effectScope
+	sigLoc token.Loc
+	// sigTypeParams are the type parameters of the definition being checked.
+	sigTypeParams map[string]Type
+	effectScopes  []*effectScope
 
 	// lambdaHint carries the parameter types the callee expects from the
 	// application being checked to the lambda argument inferred next, which
@@ -1477,7 +1479,7 @@ func (s *checkerState) isEffectRowVar(name string) bool {
 // checkTypeNames reports the lowercase names of a signature that are no type.
 // It adds them to params, so that calls and the body give no second error.
 func (s *checkerState) checkTypeNames(te ast.TypeExpr, params map[string]bool) {
-	s.walkTypeNames(te, func(name string, loc token.Loc) {
+	s.walkTypeNames(te, func(name string, _ int, loc token.Loc) {
 		written := ast.SourceName(name)
 		if written == "" || written[0] < 'a' || written[0] > 'z' || s.knownTypes[name] || s.importedNames[name] {
 			return
@@ -1500,8 +1502,8 @@ func (s *checkerState) checkTypeNames(te ast.TypeExpr, params map[string]bool) {
 
 func (s *checkerState) collectTypeParams(te ast.TypeExpr) map[string]bool {
 	params := make(map[string]bool)
-	s.walkTypeNames(te, func(name string, _ token.Loc) {
-		if s.isTypeParam(name) {
+	s.walkTypeNames(te, func(name string, args int, _ token.Loc) {
+		if args == 0 && s.isTypeParam(name) {
 			params[name] = true
 		}
 	})
@@ -1509,11 +1511,11 @@ func (s *checkerState) collectTypeParams(te ast.TypeExpr) map[string]bool {
 }
 
 // walkTypeNames calls visit for every name in te that stands for a type of its
-// own, with the place it is written.
-func (s *checkerState) walkTypeNames(te ast.TypeExpr, visit func(string, token.Loc)) {
+// own, with how many type arguments it has and the place it is written.
+func (s *checkerState) walkTypeNames(te ast.TypeExpr, visit func(name string, args int, loc token.Loc)) {
 	switch t := te.(type) {
 	case ast.TypeName:
-		visit(t.Name, t.Loc)
+		visit(t.Name, 0, t.Loc)
 	case ast.TypeList:
 		s.walkTypeNames(t.Element, visit)
 	case ast.TypeTuple:
@@ -1524,9 +1526,7 @@ func (s *checkerState) walkTypeNames(te ast.TypeExpr, visit func(string, token.L
 		s.walkTypeNames(t.Param, visit)
 		s.walkTypeNames(t.Result, visit)
 	case ast.TypeGeneric:
-		if len(t.Args) == 0 {
-			visit(t.Name, t.Loc)
-		}
+		visit(t.Name, len(t.Args), t.Loc)
 		for _, a := range t.Args {
 			s.walkTypeNames(a, visit)
 		}
@@ -1693,7 +1693,8 @@ func resolveTypeWithVars(te ast.TypeExpr, varMapping map[string]Type, s *checker
 			Effects: s.declaredEffectRow(t.Effects, t.Subtracted, s.effectAliases),
 		}
 	case ast.TypeGeneric:
-		if mapped, ok := varMapping[t.Name]; ok && len(t.Args) == 0 {
+		// With arguments, only an unknown type that was reported is mapped.
+		if mapped, ok := varMapping[t.Name]; ok && (len(t.Args) == 0 || !s.isTypeParam(t.Name)) {
 			return mapped
 		}
 		args := make([]Type, len(t.Args))
@@ -1832,10 +1833,24 @@ func nameVar(names map[int]string, id int, choices ...string) string {
 	return names[id]
 }
 
-// varNames returns an empty set of names for showTypeWith that avoids the
-// program's own one-letter types.
+// showType shows one type by itself, see varNames.
+func (s *checkerState) showType(t Type) string {
+	return showTypeWith(t, s.varNames())
+}
+
+// varNames returns the names that showTypeWith starts from: the variables of
+// the signature being checked keep the names they have there, and the
+// program's own one-letter types are not used for others.
 func (s *checkerState) varNames() map[int]string {
 	names := map[int]string{}
+	for name, t := range s.sigTypeParams {
+		if v, ok := t.(TVar); ok {
+			names[v.ID] = ast.SourceName(name)
+		}
+	}
+	for id, name := range s.rigidEffects {
+		names[id] = ast.SourceName(name)
+	}
 	for name := range s.knownTypes {
 		if name = ast.SourceName(name); len(name) == 1 {
 			names[-1-len(names)] = name // variables have no negative ids
@@ -2732,7 +2747,7 @@ func (s *checkerState) inferExprType(
 		if containsBorrowInData(valType) {
 			*errors = append(*errors, TypeError{
 				Code:     "E603",
-				Message:  fmt.Sprintf("let binding '%s' contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", e.Name, showType(valType)),
+				Message:  fmt.Sprintf("let binding '%s' contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", e.Name, s.showType(valType)),
 				Location: e.Loc,
 			})
 		}
@@ -2780,7 +2795,7 @@ func (s *checkerState) inferExprType(
 		if p, ok := condType.(TPrimitive); ok && p.Name != "bool" {
 			*errors = append(*errors, TypeError{
 				Code:     "E301",
-				Message:  fmt.Sprintf("if condition must be Bool, got %s", showType(condType)),
+				Message:  fmt.Sprintf("if condition must be Bool, got %s", s.showType(condType)),
 				Location: e.Loc,
 			})
 		}
@@ -2856,7 +2871,7 @@ func (s *checkerState) inferExprType(
 		if containsBorrow(retType) {
 			*errors = append(*errors, TypeError{
 				Code:     "E603",
-				Message:  fmt.Sprintf("lambda cannot return a borrow type '%s' (borrows cannot escape their scope)", showType(retType)),
+				Message:  fmt.Sprintf("lambda cannot return a borrow type '%s' (borrows cannot escape their scope)", s.showType(retType)),
 				Location: e.Loc,
 			})
 		}
@@ -2864,7 +2879,7 @@ func (s *checkerState) inferExprType(
 			if _, ok := pt.(TBorrow); !ok && containsBorrow(pt) {
 				*errors = append(*errors, TypeError{
 					Code:     "E603",
-					Message:  fmt.Sprintf("lambda parameter contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", showType(pt)),
+					Message:  fmt.Sprintf("lambda parameter contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", s.showType(pt)),
 					Location: e.Loc,
 				})
 			}
@@ -2894,7 +2909,7 @@ func (s *checkerState) inferExprType(
 			}
 			*errors = append(*errors, TypeError{
 				Code:     "E303",
-				Message:  fmt.Sprintf("cannot call a value of type %s%s", showType(t), sameLineHint(e.Fn)),
+				Message:  fmt.Sprintf("cannot call a value of type %s%s", s.showType(t), sameLineHint(e.Fn)),
 				Location: e.Loc,
 			})
 			return TAny
@@ -3402,7 +3417,7 @@ func (s *checkerState) inferExprType(
 		if !aff.isTypeCloneable(ownedType) {
 			typeName := canonicalTypeName(ownedType)
 			if typeName == "" {
-				typeName = showType(ownedType)
+				typeName = s.showType(ownedType)
 			}
 			*errors = append(*errors, TypeError{
 				Code:     "E602",
@@ -3489,7 +3504,7 @@ func (s *checkerState) inferExprType(
 			}
 			*errors = append(*errors, TypeError{
 				Code:     "E301",
-				Message:  fmt.Sprintf(`record missing required field "%s" — record type is %s`, e.Field, showType(resolved)),
+				Message:  fmt.Sprintf(`record missing required field "%s" — record type is %s`, e.Field, s.showType(resolved)),
 				Location: e.Loc,
 			})
 			return TAny
@@ -3519,7 +3534,7 @@ func (s *checkerState) inferExprType(
 				} else if rec.RowVar < 0 {
 					*errors = append(*errors, TypeError{
 						Code:     "E301",
-						Message:  fmt.Sprintf(`cannot update field "%s" — not present in record type %s`, f.Name, showType(resolved)),
+						Message:  fmt.Sprintf(`cannot update field "%s" — not present in record type %s`, f.Name, s.showType(resolved)),
 						Location: e.Loc,
 					})
 				}
@@ -5041,6 +5056,9 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 					s.checkTypeNames(p.Type, sigTypeParams)
 				}
 				s.checkTypeNames(d.Sig.ReturnType, sigTypeParams)
+				for _, c := range d.Constraints {
+					s.checkTypeNames(ast.TypeName{Name: c.TypeParam, Loc: c.Loc}, sigTypeParams)
+				}
 			}
 			for _, p := range d.Sig.Params {
 				for tp := range s.collectTypeParams(p.Type) {
@@ -5168,6 +5186,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		s.sigLoc = def.Loc
 
 		bodyVarMapping := s.fnTypeParamVs[def.Name]
+		s.sigTypeParams = bodyVarMapping
 		bodyResolve := func(te ast.TypeExpr) Type {
 			if bodyVarMapping != nil {
 				return resolveTypeWithVars(te, bodyVarMapping, s)
@@ -5218,7 +5237,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 		if containsBorrow(expectedRet) {
 			errors = append(errors, TypeError{
 				Code:     "E603",
-				Message:  fmt.Sprintf("function '%s' cannot return a borrow type '%s' (borrows cannot escape their scope)", def.Name, showType(expectedRet)),
+				Message:  fmt.Sprintf("function '%s' cannot return a borrow type '%s' (borrows cannot escape their scope)", def.Name, s.showType(expectedRet)),
 				Location: def.Loc,
 			})
 		}
@@ -5227,7 +5246,7 @@ func typeCheckImpl(program *ast.Program, resolver ModuleTypeResolver, aliasResol
 			if _, ok := pt.(TBorrow); !ok && containsBorrow(pt) {
 				errors = append(errors, TypeError{
 					Code:     "E603",
-					Message:  fmt.Sprintf("parameter '%s' contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", p.Name, showType(pt)),
+					Message:  fmt.Sprintf("parameter '%s' contains a borrow in a compound type '%s' (borrows cannot be stored in data structures)", p.Name, s.showType(pt)),
 					Location: def.Loc,
 				})
 			}
