@@ -43,11 +43,8 @@ func TestBuiltinTypesAccept(t *testing.T) {
   let _ = ref-write(r, 2)
   let v = ref-modify(r, fn(x) => x + 1)
   let (ok, old) = ref-cas(r, 3, 9)
-  let t = tvar-new(0)
-  let _ = atomically(fn() => { tvar-write(t, tvar-read(t) + 1) })
-  let w = or-else(fn() => 1, fn() => 2)
   let _ = http.set-timeout(5000)
-  print("${v} ${ok} ${ref-read(r)} ${tvar-read(t)} ${w}")
+  print("${v} ${ok} ${ref-read(r)}")
 `,
 		"opts": `unwrap : (o: Option<Int>) -> <> Int = match o { Some(x) => x
  None => 0 }
@@ -108,7 +105,7 @@ lt : (a: Str) -> <> Str = a
 main : () -> <io> () = print("${get(1)} ${lt("q")}")
 `,
 		"cbio": `main : () -> <io> () =
-  let _ = col.flatmap([1], fn(x) => { print("f")  [x] })
+  let _ = flat-map([1], fn(x) => { print("f")  [x] })
   let _ = col.any([1], fn(x) => { print("a")  true })
   let _ = col.group([1], fn(x) => { print("g")  x })
   let _ = col.scan([1], 0, fn(a, x) => { print("s")  a + x })
@@ -187,13 +184,6 @@ func TestBuiltinTypesReject(t *testing.T) {
 		"select": {`main : () -> <async> () =
   let _ = select-wait([(1, fn(_) => ()), (2, fn(_) => print("x"))])
   ()
-`, "E401"},
-		"orelse": {`main : () -> <> () =
-  let _ = or-else(fn() => (), fn() => print("x"))
-  ()
-`, "E401"},
-		"atom": {`main : () -> <> () =
-  atomically(fn() => print("x"))
 `, "E401"},
 		"csv": {`main : () -> <> () =
   let _ = csv.dec("a")

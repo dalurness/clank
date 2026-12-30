@@ -183,7 +183,7 @@ The OVERVIEW.md hypothesis identifies the fundamental asymmetry: every existing 
 **What "terse" means concretely:**
 
 - **Short keywords:** `fn`, `let`, `mod`, `pub` instead of `function`, `const`, `module`, `public`.
-- **Short stdlib names:** `str.len`, `col.rev`, `fs.read` instead of `string.length`, `collections.reverse`, `filesystem.readFile`. The stdlib targets 2-6 character names.
+- **Short stdlib names:** `str.len`, `col.uniq`, `fs.read` instead of `string.length`, `collections.unique`, `filesystem.readFile`. The stdlib targets 2-6 character names.
 - **No ceremony:** No semicolons, no mandatory braces (except where structurally necessary), no redundant type annotations (inference handles the common case).
 - **Pipeline syntax:** `data |> f |> g` instead of `g(f(data))` — same semantics, left-to-right reading, no nesting.
 - **Operator desugaring:** All operators desugar to function calls. `a ++ b` = `str.cat(a, b)`. Minimal syntax, maximum uniformity.
@@ -235,7 +235,7 @@ A comprehensive stdlib eliminates dependency decisions for the 16 most common ca
 
 **Why these categories?** TASK-003 ranked agent coding tasks by frequency. The top categories — string manipulation, JSON handling, file I/O, HTTP requests, and collection operations — account for the vast majority of agent-written utilities, data transformations, and orchestration scripts. Clank's stdlib covers them all without requiring any external packages.
 
-**Naming strategy:** All stdlib functions use terse, dot-namespaced names (2-6 characters preferred). `str.len` not `string.length`. `col.rev` not `collections.reverse`. Each name has exactly one meaning (no overloading). This serves both density (fewer tokens) and reliability (unambiguous names reduce generation errors).
+**Naming strategy:** All stdlib functions use terse, dot-namespaced names (2-6 characters preferred). `str.len` not `string.length`. `col.uniq` not `collections.unique`. Each name has exactly one meaning (no overloading). This serves both density (fewer tokens) and reliability (unambiguous names reduce generation errors).
 
 **Effect annotations:** Every stdlib function declares its effects. An agent can determine at a glance whether `fs.read` performs I/O (`<io, exn>`) or whether `col.sort` is pure (`<>`). This is not documentation — it's machine-verified contract information that enables static composition checking.
 
@@ -316,7 +316,7 @@ The spec size constraint cascades into every other design decision:
 - Built-in effects are limited to 4 (not open-ended)
 - The stdlib is comprehensive but uses terse names to minimize documentation size
 
-The current spec (SPEC.md) fits in approximately 3500 tokens and covers lexical structure, grammar, type system (effects, refinements, affine types, row polymorphism, interfaces), module system, standard library summary, mutable state (refs/TVars/STM), error handling patterns, and package management.
+The current spec (SPEC.md) fits in approximately 3500 tokens and covers lexical structure, grammar, type system (effects, refinements, affine types, row polymorphism, interfaces), module system, standard library summary, mutable state (refs), error handling patterns, and package management.
 
 ---
 

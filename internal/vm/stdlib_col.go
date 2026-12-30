@@ -6,19 +6,6 @@ import (
 
 // ── std.col — Collection operations ──
 
-func (vm *VM) builtinColRev() error {
-	list, err := vm.popList()
-	if err != nil {
-		return err
-	}
-	result := make([]Value, len(list))
-	for i, v := range list {
-		result[len(list)-1-i] = v
-	}
-	vm.push(ValList(result))
-	return nil
-}
-
 func (vm *VM) builtinColSort() error {
 	list, err := vm.popList()
 	if err != nil {
@@ -100,27 +87,6 @@ func (vm *VM) builtinColUniq() error {
 	return nil
 }
 
-func (vm *VM) builtinColZip() error {
-	b, err := vm.popList()
-	if err != nil {
-		return err
-	}
-	a, err := vm.popList()
-	if err != nil {
-		return err
-	}
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	result := make([]Value, n)
-	for i := 0; i < n; i++ {
-		result[i] = ValTuple([]Value{a[i], b[i]})
-	}
-	vm.push(ValList(result))
-	return nil
-}
-
 func (vm *VM) builtinColUnzip() error {
 	list, err := vm.popList()
 	if err != nil {
@@ -150,31 +116,6 @@ func (vm *VM) builtinColFlat() error {
 			result = append(result, v.Heap.Items...)
 		} else {
 			result = append(result, v)
-		}
-	}
-	vm.push(ValList(result))
-	return nil
-}
-
-func (vm *VM) builtinColFlatMap() error {
-	fn, err := vm.pop()
-	if err != nil {
-		return err
-	}
-	list, err := vm.popList()
-	if err != nil {
-		return err
-	}
-	var result []Value
-	for _, v := range list {
-		res, callErr := vm.callBuiltinFn(fn, []Value{v})
-		if callErr != nil {
-			return callErr
-		}
-		if res.Tag == TagHEAP && res.Heap.Kind == KindList {
-			result = append(result, res.Heap.Items...)
-		} else {
-			result = append(result, res)
 		}
 	}
 	vm.push(ValList(result))

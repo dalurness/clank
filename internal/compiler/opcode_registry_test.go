@@ -15,8 +15,8 @@ func TestOpcodeRegistryCoversAllConstants(t *testing.T) {
 	// Verify that the registry has the expected number of entries.
 	// Update this count when adding new opcodes.
 	registry := OpcodeRegistry()
-	if len(registry) != 115 {
-		t.Errorf("opcode registry has %d entries, expected 115 — did you add a new opcode to opcode.go without registering it?", len(registry))
+	if len(registry) != 110 {
+		t.Errorf("opcode registry has %d entries, expected 110 — did you add a new opcode to opcode.go without registering it?", len(registry))
 	}
 }
 
@@ -25,7 +25,7 @@ func TestOpcodeRegistryMatchesConstants(t *testing.T) {
 	checks := map[string]byte{
 		"NOP":        0x00,
 		"HALT":       0xF0,
-		"TVAR_NEW":   0xC0,
+		"REF_NEW":    0xD0,
 		"CALL":       0x3B,
 		"IO_PRINT":   0x90,
 		"DISPATCH":   0xB0,
