@@ -109,14 +109,22 @@ func (vm *VM) takeTurn(r *RefCell) error {
 			return nil
 		case <-cancelled:
 			cancelled = nil
+			if vm.limit.outOfTime() {
+				return vm.endWait()
+			}
 			giveUp = time.After(cancelledTurnWait)
 		case <-giveUp:
-			refTurns.Lock()
-			vm.waitsFor = nil
-			refTurns.Unlock()
-			return vm.trap("E011", "task cancelled")
+			return vm.endWait()
 		}
 	}
+}
+
+// endWait stops waiting for a turn because the task is cancelled.
+func (vm *VM) endWait() error {
+	refTurns.Lock()
+	vm.waitsFor = nil
+	refTurns.Unlock()
+	return vm.trap("E011", "task cancelled")
 }
 
 // setTurn records that this task has the turn of r and waits for nothing.

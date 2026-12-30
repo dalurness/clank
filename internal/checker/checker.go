@@ -4421,6 +4421,10 @@ func registerBuiltins(env *typeEnv) {
 		e := EVar{ID: FreshVar()}
 		return NewTFn(TList{Element: v[0]}, NewTFn(NewTFn(v[0], v[1], e), TList{Element: v[0]}, e))
 	})
+	registerPolyBuiltin(env, "with-timeout", 1, func(v []Type) Type {
+		e := EVar{ID: FreshVar()}
+		return NewTFn(TInt, NewTFn(thunk(v[0], e), optionOf(v[0]), ENamed{"async"}, e))
+	})
 	registerPolyBuiltin(env, "par-map", 2, func(v []Type) Type {
 		e := EVar{ID: FreshVar()}
 		return NewTFn(TList{Element: v[0]}, NewTFn(TInt, NewTFn(NewTFn(v[0], v[1], e), TList{Element: v[1]}, e, ENamed{"async"})))

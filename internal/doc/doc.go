@@ -335,7 +335,8 @@ func builtinRegistry() []BuiltinEntry {
 		// Concurrency
 		{"spawn", fn(tAny, tAny), "Spawn task in parallel goroutine, returns Future"},
 		{"await", fn(tAny, tAny), "Wait for Future result (raises if the task failed)"},
-		{"task-group", fn(tAny, tAny), "Structured concurrency: cancels children on failure"},
+		{"task-group", fn(tAny, tAny), "Run a function and stop the tasks it spawned once it returns or fails; a task that fails by itself fails the group"},
+		{"with-timeout", tAny, "with-timeout(ms, f): Some(result of f), or None when it takes longer than ms milliseconds; then everything started in f is stopped"},
 		{"par-map", tAny, "par-map(xs, limit, f): map with at most limit calls running at once; results keep the order of xs; a raise cancels the rest"},
 		{"sleep", fn(tInt, tUnit), "Sleep milliseconds (interruptible by cancellation)"},
 		{"channel", fn(tInt, tAny), "Create channel with buffer n, returns (Sender, Receiver); channel(0) = rendezvous (send blocks until recv)"},

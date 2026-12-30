@@ -83,6 +83,8 @@ type VM struct {
 	currentWord *compiler.BytecodeWord
 	halted      bool
 	waitsFor    *RefCell // the ref this task waits to change; see refTurns
+	limit       *timeLimit // set by with-timeout; nil without a limit
+	shieldErr   error // the last failure of a shield body under a limit
 
 	// Set on the root VM by proc.exit; exitCh closes at the same moment.
 	exit   atomic.Pointer[ExitError]
@@ -174,7 +176,12 @@ type taskState struct {
 	resultCh    chan taskResult   // goroutine sends completion here
 	ctx         context.Context   // derived from parent; cancelled to interrupt I/O
 	cancel      context.CancelFunc
+	limit       *timeLimit // the with-timeout this task was started in
 }
+
+// stopped reports whether the task was told to stop, so that its failure is
+// not news. root.mu must be held.
+func (t *taskState) stopped() bool { return t.cancelFlag || t.limit.outOfTime() }
 
 type taskGroup struct {
 	id             int
@@ -272,6 +279,7 @@ func (vm *VM) spawnTaskVM(task *taskState) *VM {
 		// Parent pointer for shared state access
 		parent: root,
 		ctx:    task.ctx,
+		limit:  task.limit,
 		serving: vm.serving,
 
 		// Own async bookkeeping (nested spawns route through root)
@@ -344,6 +352,9 @@ func (vm *VM) dispatch(opcode byte, code []byte) error {
 	// proc.exit in any task stops every task at its next instruction.
 	if ex := vm.root().exit.Load(); ex != nil {
 		return ex
+	}
+	if vm.limit != nil && vm.limit.outOfTime() {
+		return vm.trap("E011", "task cancelled")
 	}
 	switch opcode {
 	// ── Stack Manipulation ──
@@ -1665,6 +1676,9 @@ func (vm *VM) dispatchMethodSync(methodName string, args []Value) (Value, error)
 // ── Effect Handling ──
 
 func (vm *VM) doRaise(message string) bool {
+	if vm.limit.outOfTime() {
+		return false // probably raised because time ran out
+	}
 	raiseIdx := -1
 	for i, s := range vm.strings {
 		if s == "raise" {
@@ -2537,7 +2551,7 @@ func (vm *VM) builtinTaskGroup() error {
 	var firstChildErr, firstRaised string
 	root.mu.Lock()
 	for childID := range group.childTaskIDs {
-		if child, ok := root.tasks[childID]; ok && child.status == "failed" {
+		if child, ok := root.tasks[childID]; ok && child.status == "failed" && !child.stopped() {
 			firstChildErr, firstRaised = child.errMsg, child.raised
 			if firstChildErr == "" {
 				firstChildErr, firstRaised = "child task failed", "child task failed"
@@ -2582,8 +2596,15 @@ func (vm *VM) builtinShield() error {
 			}()
 		}
 	}
+	if vm.limit != nil {
+		// The time limit waits until the body is done.
+		ctx, limit := vm.ctx, vm.limit
+		vm.ctx, vm.limit = context.WithoutCancel(ctx), nil
+		defer func() { vm.ctx, vm.limit = ctx, limit }()
+	}
 	result, err := vm.callBuiltinFn(bodyFn, nil)
 	if err != nil {
+		vm.shieldErr = err
 		return err
 	}
 	vm.push(result)
@@ -2950,12 +2971,13 @@ func (vm *VM) opTaskSpawn() error {
 		groupID = vm.activeGroups[len(vm.activeGroups)-1]
 	}
 
+	vm.outlives()
 	childCtx, childCancel := context.WithCancel(vm.ctx)
 	task := &taskState{
 		id: taskID, status: "running",
 		parentID: vm.currentTaskID, groupID: groupID,
 		resultCh: make(chan taskResult, 1),
-		ctx: childCtx, cancel: childCancel,
+		ctx: childCtx, cancel: childCancel, limit: vm.limit,
 	}
 
 	if closure.Tag == TagQUOTE {

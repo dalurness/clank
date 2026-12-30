@@ -52,6 +52,7 @@ func (vm *VM) builtinHttpStreamLines() error {
 	if err != nil {
 		return err
 	}
+	vm.outlives()
 	req, reqErr := http.NewRequestWithContext(vm.ctx, "GET", url, nil)
 	if reqErr != nil {
 		return vm.raiseOrTrap("E904", fmt.Sprintf("http.stream-lines: %v", reqErr))
@@ -103,6 +104,7 @@ func (vm *VM) builtinProcStream() error {
 	} else {
 		cmd = exec.CommandContext(vm.ctx, "sh", "-c", cmdStr)
 	}
+	vm.outlives()
 	stdout, pipeErr := cmd.StdoutPipe()
 	if pipeErr != nil {
 		return vm.raiseOrTrap("E903", fmt.Sprintf("proc.stream: %v", pipeErr))
@@ -110,6 +112,8 @@ func (vm *VM) builtinProcStream() error {
 	if startErr := cmd.Start(); startErr != nil {
 		return vm.raiseOrTrap("E903", fmt.Sprintf("proc.stream: %v", startErr))
 	}
+	// Programs that cmd started may keep the pipe open after it was killed.
+	stopWatching := context.AfterFunc(vm.ctx, func() { stdout.Close() })
 	scanner := bufio.NewScanner(stdout)
 	done := false
 	vm.push(vm.newIterWithCleanup(func(vm *VM) *Value {
@@ -130,6 +134,7 @@ func (vm *VM) builtinProcStream() error {
 				cmd.Process.Kill()
 			}
 		}
+		stopWatching()
 		cmd.Wait()
 	}))
 	return nil
