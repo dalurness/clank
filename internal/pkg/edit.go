@@ -79,6 +79,38 @@ func replaceDepText(source string, dev bool, old string, dep Dependency) string 
 	return strings.Join(lines, eol) + eol
 }
 
+// setClankText sets the manifest's `clank` field, keeping the line's trailing
+// comment. A new field goes below `version`.
+func setClankText(source, version string) string {
+	eol := "\n"
+	if strings.Contains(source, "\r\n") {
+		eol = "\r\n"
+		source = strings.ReplaceAll(source, "\r\n", "\n")
+	}
+	lines := strings.Split(source, "\n")
+	text := `clank = "` + version + `"`
+	after := 0
+	for i, raw := range lines {
+		code, comment := splitComment(raw)
+		if strings.HasPrefix(strings.TrimSpace(code), "[") {
+			break
+		}
+		key, _, _ := strings.Cut(code, "=")
+		switch strings.TrimSpace(key) {
+		case "clank":
+			if comment != "" {
+				text += "  " + strings.TrimSpace(comment)
+			}
+			lines[i] = text
+			return strings.Join(lines, eol)
+		case "version":
+			after = i + 1
+		}
+	}
+	lines = append(lines[:after], append([]string{text}, lines[after:]...)...)
+	return strings.Join(lines, eol)
+}
+
 // removeDepText deletes the line that declares an import name.
 func removeDepText(source string, dev bool, name string) string {
 	lines := strings.Split(source, "\n")

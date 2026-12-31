@@ -19,6 +19,7 @@ type pkgProject struct {
 	dir  string
 	home string
 	hub  *fakegithub.Server
+	bin  string // empty for the usual development build
 }
 
 func newPkgProject(t *testing.T) *pkgProject {
@@ -41,7 +42,11 @@ func (p *pkgProject) write(path, content string) {
 
 func (p *pkgProject) clank(args ...string) (stdout, stderr string, exit int) {
 	p.t.Helper()
-	cmd := exec.Command(buildClank(p.t), args...)
+	bin := p.bin
+	if bin == "" {
+		bin = buildClank(p.t)
+	}
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = p.dir
 	cmd.Env = append(os.Environ(), "HOME="+p.home, "USERPROFILE="+p.home)
 	var out, errOut strings.Builder

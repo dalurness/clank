@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// ClankVersion is written to the `clank` field of manifests created by
-// PkgInit. It defaults to "dev" and is set by cmd/clank's main.go at startup
+// ClankVersion is the running version, which packages' `clank` fields are
+// compared with. It defaults to "dev" and is set by cmd/clank's main.go at startup
 // to the version the binary was built with.
 var ClankVersion = "dev"
 

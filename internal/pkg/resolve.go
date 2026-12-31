@@ -181,6 +181,7 @@ type resolver struct {
 	refreshAll   bool
 
 	refs     map[string]*remoteRefs
+	skipped  map[string]*SkippedRelease // releases passed over, by package ID
 	selected map[string]*selection
 
 	// Rebuilt on every pass over the graph.
@@ -197,7 +198,8 @@ func newResolver(manifestPath string, m *Manifest) (*resolver, error) {
 	}
 	r := &resolver{
 		manifestPath: manifestPath, manifest: m, includeDev: true, offline: offlineEnv(),
-		refresh: map[string]bool{}, refs: map[string]*remoteRefs{}, selected: map[string]*selection{},
+		refresh: map[string]bool{}, refs: map[string]*remoteRefs{},
+		skipped: map[string]*SkippedRelease{}, selected: map[string]*selection{},
 	}
 	r.lock, r.lockErr = ReadLockfile(lockPathFor(manifestPath))
 	return r, nil
@@ -210,6 +212,9 @@ func newResolver(manifestPath string, m *Manifest) (*resolver, error) {
 // without a version goes along with whatever the others ask for.
 func (r *resolver) resolve() (*PackageResolution, error) {
 	const maxPasses = 100
+	if err := CheckClank(r.manifest); err != nil {
+		return nil, err
+	}
 	for pass := 0; pass < maxPasses; pass++ {
 		r.reqs = map[string][]requirement{}
 		r.unmet = map[string]error{}
@@ -485,7 +490,11 @@ func (r *resolver) choose(id string, w want, reqs []requirement) (*selection, er
 	if err != nil {
 		return nil, err
 	}
-	return w.pick(id, refs)
+	sel, skipped, err := w.pickUsable(id, reqs[0].dep.GitHub, refs, r.offline)
+	if skipped != nil {
+		r.skipped[id] = skipped
+	}
+	return sel, err
 }
 
 func (r *resolver) remote(id, slug string) (*remoteRefs, error) {
@@ -562,6 +571,12 @@ func (r *resolver) finish(root string, imports, devImports map[string]string) (*
 	drain(false)
 	push(devImports, true)
 	drain(true)
+	// Only now is it certain which versions are used.
+	for i := range res.Packages {
+		if err := r.checkPackageClank(&res.Packages[i]); err != nil {
+			return nil, err
+		}
+	}
 	for name, id := range devImports {
 		if other, both := imports[name]; both && other != id {
 			return nil, &PkgError{"E508", fmt.Sprintf("'%s' names two different packages in [deps] and [dev-deps]; rename one with `as`", name)}
@@ -650,6 +665,23 @@ func (w want) pick(id string, refs *remoteRefs) (*selection, error) {
 		return nil, &PkgError{"E502", fmt.Sprintf("%s is empty", id)}
 	}
 	return &selection{commit: refs.head}, nil
+}
+
+// pickUsable is pick, except that "the newest release" means the newest one
+// this Clank can use. A minimum that somebody asked for is not second-guessed.
+func (w want) pickUsable(id, slug string, refs *remoteRefs, offline bool) (*selection, *SkippedRelease, error) {
+	if (w == want{}) {
+		rel, skipped, err := newestUsable(id, slug, refs.releases(), offline)
+		if err != nil {
+			return nil, nil, err
+		}
+		if rel != nil {
+			return &selection{version: rel.version.String(), commit: rel.commit}, skipped, nil
+		}
+		// None will do, or there are none: the newest gives the error.
+	}
+	sel, err := w.pick(id, refs)
+	return sel, nil, err
 }
 
 func describeWant(dep Dependency) string {

@@ -27,3 +27,29 @@ jobs:
           cache: false
       - run: go build ./...
       - run: go test ./...
+
+  # Do published packages still work with this Clank? A failure here doesn't
+  # fail the run, because a change to the language may be meant: it says which
+  # packages need a new release.
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: [clank-strx, clank-tabular, hello-clank]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
+      - run: go build -o "$RUNNER_TEMP/clank" ./cmd/clank
+      - uses: actions/checkout@v5
+        with:
+          repository: dalurness/${{ matrix.repo }}
+          path: package
+      - working-directory: package
+        run: |
+          "$RUNNER_TEMP/clank" pkg install
+          "$RUNNER_TEMP/clank" test src

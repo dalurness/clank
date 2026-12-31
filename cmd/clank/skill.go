@@ -147,6 +147,8 @@ clank pkg list                               # what's in use (add --json)
 Versions in clank.pkg are full X.Y.Z minimums; ranges are errors. clank.lock
 pins exact commits: commit it, and don't edit it. Import only what your own
 clank.pkg declares; ` + "`[dev-deps]`" + ` (add ` + "`--dev`" + `) work only in ` + "`clank test`" + `.
+` + "`clank = \"0.3.0\"`" + ` is the Clank version the code was written for: older ones
+refuse it (E509: run ` + "`clank update`" + `), newer ones never do.
 
 ## Debugging
 

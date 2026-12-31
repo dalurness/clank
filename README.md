@@ -228,6 +228,10 @@ clank pkg add user/repo@1.2.0            # 1.2.0 or later, same major version
 `clank.lock` records the exact commit and content hash of every package, so a
 program runs with the same code everywhere. Commit it with `clank.pkg`.
 
+`clank = "0.3.0"` in `clank.pkg` says which Clank a package was written for.
+Older versions refuse it and say what to update; newer versions always accept
+it. See [docs/packages.md](docs/packages.md#clank-versions).
+
 Importing an external package uses the `&` sigil so it's always
 visually distinct from local files:
 

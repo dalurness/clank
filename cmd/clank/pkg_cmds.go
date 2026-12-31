@@ -135,6 +135,25 @@ func printChanges(changes []pkg.PkgChange) {
 	}
 }
 
+// clankChangeJSON describes a change to the project's `clank` field.
+func clankChangeJSON(c *pkg.ClankChange) map[string]interface{} {
+	return map[string]interface{}{"version": c.Version, "reason": c.Why}
+}
+
+func printClankChange(c *pkg.ClankChange) {
+	if c != nil {
+		fmt.Printf("  set clank = \"%s\" in clank.pkg: %s\n", c.Version, c.Why)
+	}
+}
+
+func skippedJSON(s pkg.SkippedRelease) map[string]interface{} {
+	return map[string]interface{}{"name": s.Name, "version": s.Version, "needs_clank": s.Clank}
+}
+
+func printSkipped(s pkg.SkippedRelease) {
+	fmt.Printf("%s has a newer release, %s, but it needs Clank %s. To use it, run `clank update` first.\n", s.Name, s.Version, s.Clank)
+}
+
 // packageExports reads a package's public functions, types and effects.
 func packageExports(dep pkg.ResolvedDep) []doc.DocEntry {
 	var entries []doc.DocEntry
@@ -193,7 +212,7 @@ func cmdPkgAdd(target string, jsonOut bool, rawArgs []string) int {
 		for i, e := range exports {
 			api[i] = map[string]interface{}{"name": e.Name, "kind": e.Kind, "signature": e.Signature}
 		}
-		emitJSON(map[string]interface{}{
+		out := map[string]interface{}{
 			"ok":          true,
 			"name":        result.Dep.Name,
 			"package":     result.Package.Name,
@@ -207,7 +226,14 @@ func cmdPkgAdd(target string, jsonOut bool, rawArgs []string) int {
 			"changes":     changesJSON(result.Changes),
 			"exports":     api,
 			"lint_issues": lint,
-		})
+		}
+		if result.Clank != nil {
+			out["clank_set"] = clankChangeJSON(result.Clank)
+		}
+		if result.Skipped != nil {
+			out["skipped_release"] = skippedJSON(*result.Skipped)
+		}
+		emitJSON(out)
 		return 0
 	}
 
@@ -217,6 +243,10 @@ func cmdPkgAdd(target string, jsonOut bool, rawArgs []string) int {
 	}
 	fmt.Printf("%s %s %s in [%s]\n", verb, result.Dep.Name, displayVersion(result.Package), result.Section)
 	printChanges(result.Changes)
+	printClankChange(result.Clank)
+	if result.Skipped != nil {
+		printSkipped(*result.Skipped)
+	}
 	fmt.Printf("\nImport it with:\n  %s\n", importLine)
 	if len(exports) > 0 {
 		fmt.Println("\nIt exports:")
@@ -290,6 +320,9 @@ func packageJSON(p pkg.ResolvedDep, importedAs string) map[string]interface{} {
 	if importedAs != "" {
 		out["import"] = "use &" + importedAs
 	}
+	if v := p.WrittenFor(); v != "" {
+		out["clank"] = v
+	}
 	if p.Commit != "" {
 		out["commit"] = p.Commit
 	}
@@ -337,13 +370,17 @@ func cmdPkgInstall(extra string, jsonOut bool, rawArgs []string) int {
 		exit = 1
 	}
 	if jsonOut {
-		emitJSON(map[string]interface{}{
+		out := map[string]interface{}{
 			"ok":           exit == 0,
 			"packages":     packagesJSON(result.Resolved),
 			"changes":      changesJSON(result.Changes),
 			"lock_changed": result.LockChanged,
 			"lint_issues":  lint,
-		})
+		}
+		if result.Clank != nil {
+			out["clank_suggested"] = clankChangeJSON(result.Clank)
+		}
+		emitJSON(out)
 		return exit
 	}
 	if len(result.Resolved.Packages) == 0 {
@@ -355,6 +392,9 @@ func cmdPkgInstall(extra string, jsonOut bool, rawArgs []string) int {
 		}
 		fmt.Printf("%d package(s) ready, %s.\n", len(result.Resolved.Packages), state)
 		printChanges(result.Changes)
+	}
+	if result.Clank != nil {
+		fmt.Printf("clank.pkg should say clank = \"%s\": %s.\n", result.Clank.Version, result.Clank.Why)
 	}
 	printLint(lint)
 	return exit
@@ -371,16 +411,28 @@ func cmdPkgUpdate(name string, jsonOut bool) int {
 		for i, n := range result.Newer {
 			newer[i] = map[string]interface{}{"name": n.Name, "github": n.GitHub, "version": n.Version}
 		}
-		emitJSON(map[string]interface{}{
-			"ok": true, "changes": changesJSON(result.Changes), "newer_major": newer,
-		})
+		skipped := make([]map[string]interface{}, len(result.Skipped))
+		for i, s := range result.Skipped {
+			skipped[i] = skippedJSON(s)
+		}
+		out := map[string]interface{}{
+			"ok": true, "changes": changesJSON(result.Changes), "newer_major": newer, "skipped_releases": skipped,
+		}
+		if result.Clank != nil {
+			out["clank_set"] = clankChangeJSON(result.Clank)
+		}
+		emitJSON(out)
 		return 0
 	}
 	if len(result.Changes) == 0 {
-		fmt.Println("Everything is already at its newest compatible release.")
+		fmt.Println("Nothing to update: every dependency is at the newest release this project can use.")
 	} else {
 		fmt.Println("Updated clank.pkg and clank.lock:")
 		printChanges(result.Changes)
+	}
+	printClankChange(result.Clank)
+	for _, s := range result.Skipped {
+		printSkipped(s)
 	}
 	for _, n := range result.Newer {
 		fmt.Printf("%s has a new major version, %s. To move to it: clank pkg add %s@%s\n", n.Name, n.Version, n.GitHub, n.Version)
@@ -414,6 +466,9 @@ func cmdPkgList(jsonOut bool) int {
 		}
 		if p.Dev {
 			kind += ", dev"
+		}
+		if v := p.WrittenFor(); v != "" {
+			kind += ", for Clank " + v
 		}
 		fmt.Printf("%s %s  %s  (%s)\n", p.Name, displayVersion(p), p.Origin, kind)
 	}

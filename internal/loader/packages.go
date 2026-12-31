@@ -123,10 +123,10 @@ func packageRelPath(dep *pkg.ResolvedDep, absPath string) string {
 // its full address when another package already took that.
 func (l *linker) newLabel(dep *pkg.ResolvedDep) string {
 	label := dep.Name
-	if l.labels[label] {
+	if l.labels[label] != nil {
 		label = linkLabel(dep.ID)
 	}
-	l.labels[label] = true
+	l.labels[label] = dep
 	return label
 }
 
@@ -313,11 +313,11 @@ func parsePackageFile(dep *pkg.ResolvedDep, label, absPath string) (*ast.Program
 	}
 	tokens, lexErr := lexer.LexNamed(string(source), packageDisplayPath(dep, label, absPath))
 	if lexErr != nil {
-		return nil, fmt.Errorf("lex error in package file '%s': %s", absPath, lexErr.Message)
+		return nil, packageSyntaxError(dep, "lex", absPath, lexErr.Message)
 	}
 	program, parseErr := parser.Parse(tokens)
 	if parseErr != nil {
-		return nil, fmt.Errorf("parse error in package file '%s': %s", absPath, parseErr.Message)
+		return nil, packageSyntaxError(dep, "parse", absPath, parseErr.Message)
 	}
 	for i, tl := range program.TopLevels {
 		switch decl := tl.(type) {
@@ -334,6 +334,14 @@ func parsePackageFile(dep *pkg.ResolvedDep, label, absPath string) (*ast.Program
 		}
 	}
 	return program, nil
+}
+
+func packageSyntaxError(dep *pkg.ResolvedDep, stage, absPath, message string) error {
+	err := fmt.Errorf("%s error in package file '%s': %s", stage, absPath, message)
+	if note := dep.AgeNote(); note != "" {
+		err = fmt.Errorf("%w\nnote: %s", err, note)
+	}
+	return err
 }
 
 // exportsOf collects a file's pub names, and its pub types' constructors.

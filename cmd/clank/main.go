@@ -254,6 +254,7 @@ Dependencies without a version move to the newest release, or the newest
 commit of the default branch if there are no releases. A dependency on a
 branch ('rev') moves to that branch's newest commit.
 
+Releases that need a newer Clank than this one are skipped and reported.
 A new major version is reported but never applied. To accept it:
 
   clank pkg add user/repo@2.0.0
@@ -286,9 +287,9 @@ Create a new clank.pkg in the current directory. With no argument,
 uses the directory's base name as the package name. --entry
 <name> also creates src/<name>.clk with a stub main function.
 
-The generated manifest records the current clank binary version as
-a '>= <version>' floor under the 'clank' field. On a dev build the
-field is omitted.
+The new manifest says which Clank it is for: clank = "<this version>".
+Older versions refuse to use the package; newer ones never do. A
+development build has no version and leaves the field out.
 `,
 
 	"pkg add": `clank pkg add <target> [--as <name>] [--dev] [--offline]
@@ -297,14 +298,16 @@ Add a dependency, download it and everything it needs, and print how to
 import it and what it exports. Adding one that is already there changes
 its version.
 
-  clank pkg add user/repo                     newest release
+  clank pkg add user/repo                     newest release this Clank can use
   clank pkg add user/repo@1.2.0               1.2.0, or later 1.x if needed
   clank pkg add user/repo@main                a branch, tag or full commit
   clank pkg add https://github.com/user/repo  URL and SSH forms also work
   clank pkg add ./libs/util                   local path
 
-A repository without releases is recorded at its default branch's newest
-commit. If anything fails, clank.pkg and clank.lock are left unchanged.
+If the package needs a newer Clank than clank.pkg states, the 'clank'
+version there is raised to match. A repository without releases is
+recorded at its default branch's newest commit. If anything fails,
+clank.pkg and clank.lock are left unchanged.
 
 Flags:
   --as <name>   Import it as <name>, when two packages share a name
@@ -657,13 +660,18 @@ func run() int {
 		baseDir, _ = os.Getwd()
 	}
 
+	// Before anything else: newer syntax would only give a confusing error.
+	if se := clankTooOld(baseDir); se != nil {
+		return reportError(jsonOut, *se)
+	}
+
 	// Lex
 	tokens, lexErr := lexer.LexNamed(string(source), filepath.ToSlash(file))
 	if lexErr != nil {
 		return reportError(jsonOut, structuredError{
 			Stage:   "lex",
 			Code:    lexErr.Code,
-			Message: withFloorHint(lexErr.Message, file),
+			Message: lexErr.Message,
 			File:    lexErr.Location.File,
 			Line:    lexErr.Location.Line,
 			Col:     lexErr.Location.Col,
@@ -676,7 +684,7 @@ func run() int {
 		return reportError(jsonOut, structuredError{
 			Stage:   "parse",
 			Code:    parseErr.Code,
-			Message: withFloorHint(parseErr.Message, file),
+			Message: parseErr.Message,
 			File:    parseErr.Location.File,
 			Line:    parseErr.Location.Line,
 			Col:     parseErr.Location.Col,
@@ -700,10 +708,10 @@ func run() int {
 			return reportError(jsonOut, structuredError{
 				Stage:   "link",
 				Code:    pkg.ErrorCode(checkLinked.Error),
-				Message: withFloorHint(checkLinked.Error.Error(), baseDir),
+				Message: checkLinked.Error.Error(),
 			})
 		}
-		return cmdCheck(checkLinked.Program, baseDir, jsonOut)
+		return cmdCheck(checkLinked, baseDir, jsonOut)
 	case "run":
 		// Link imports first (resolves modules, expands type imports)
 		linked := loader.LinkWithPackages(desugared, baseDir, resolvePackageFiles(baseDir))
@@ -711,7 +719,7 @@ func run() int {
 			return reportError(jsonOut, structuredError{
 				Stage:   "link",
 				Code:    pkg.ErrorCode(linked.Error),
-				Message: withFloorHint(linked.Error.Error(), baseDir),
+				Message: linked.Error.Error(),
 			})
 		}
 		// Type-check the linked program
@@ -724,11 +732,7 @@ func run() int {
 			}
 		}
 		if hasErrors {
-			hint := floorHintForFile(baseDir)
-			errs := typeErrorsToStructured(typeErrors, false)
-			if hint != "" {
-				errs = append(errs, structuredError{Stage: "note", Message: hint})
-			}
+			errs := withAgeNotes(typeErrorsToStructured(typeErrors, false), linked)
 			if jsonOut {
 				emitJSON(diagEnvelope{OK: false, Diagnostics: errs})
 			} else {
@@ -859,8 +863,8 @@ func cmdRun(program *ast.Program, programArgs []string, jsonOut bool) int {
 }
 
 // cmdCheck runs the type checker and reports errors.
-func cmdCheck(program *ast.Program, baseDir string, jsonOut bool) int {
-	typeErrors := checker.TypeCheckWithResolvers(program, nil, makeEffectAliasResolver(baseDir))
+func cmdCheck(linked loader.LinkResult, baseDir string, jsonOut bool) int {
+	typeErrors := checker.TypeCheckWithResolvers(linked.Program, nil, makeEffectAliasResolver(baseDir))
 	if len(typeErrors) == 0 {
 		if jsonOut {
 			emitJSON(diagEnvelope{OK: true, Diagnostics: []structuredError{}})
@@ -870,11 +874,15 @@ func cmdCheck(program *ast.Program, baseDir string, jsonOut bool) int {
 		return 0
 	}
 
+	errs := withAgeNotes(typeErrorsToStructured(typeErrors, true), linked)
 	if jsonOut {
-		emitJSON(diagEnvelope{OK: false, Diagnostics: typeErrorsToStructured(typeErrors, true)})
+		emitJSON(diagEnvelope{OK: false, Diagnostics: errs})
 	} else {
 		for _, te := range typeErrors {
 			fmt.Fprintf(os.Stderr, "%s\n", te.Error())
+		}
+		for _, note := range errs[len(typeErrors):] {
+			printStructuredError(note)
 		}
 	}
 	return 1
@@ -951,53 +959,40 @@ func wrapExprSource(source string) string {
 	return exprWrapper + trimmed
 }
 
-// withFloorHint appends a floor-mismatch note to a message if one applies
-// for the given source file. Used at error-report sites so callers can
-// keep their existing structuredError construction inline.
-func withFloorHint(msg, sourceFile string) string {
-	if hint := floorHintForFile(sourceFile); hint != "" {
-		return msg + "\n" + hint
-	}
-	return msg
-}
-
-// floorHintForFile returns a one-line advisory note if the manifest owning
-// sourceFile (or the nearest ancestor clank.pkg of its directory) declares
-// a clank constraint that the current binary version does not satisfy.
-// Returns "" when there's no manifest, no constraint, or the constraint is
-// already satisfied — including the case where this binary is a dev build,
-// which is assumed to satisfy every constraint.
-//
-// The hint is best-effort and silently returns "" on any error. The
-// intent is to enrich unrelated parse/type errors with a "maybe you need
-// to upgrade clank" nudge, not to introduce a new failure mode.
-func floorHintForFile(sourceFile string) string {
-	if sourceFile == "" {
-		return ""
-	}
-	startDir := sourceFile
-	if info, err := os.Stat(sourceFile); err == nil && !info.IsDir() {
-		startDir = filepath.Dir(sourceFile)
-	}
-	manifestPath := pkg.FindManifest(startDir)
+// clankTooOld returns an error when the project that dir belongs to needs a
+// newer Clank than this one. A clank.pkg that can't be read is left to the
+// commands that need it.
+func clankTooOld(dir string) *structuredError {
+	manifestPath := pkg.FindManifest(dir)
 	if manifestPath == "" {
-		return ""
+		return nil
 	}
 	m, err := pkg.LoadManifest(manifestPath)
-	if err != nil || m == nil || m.Clank == "" {
-		return ""
+	if err != nil {
+		return nil
 	}
-	if pkg.SatisfiesOrDev(Version, m.Clank) {
-		return ""
+	if err := pkg.CheckClank(m); err != nil {
+		return &structuredError{Stage: "pkg", Code: pkg.ErrorCode(err), Message: err.Error()}
 	}
-	name := m.Name
-	if name == "" {
-		name = filepath.Base(filepath.Dir(manifestPath))
+	return nil
+}
+
+// withAgeNotes adds a note to errs for every package that has errors in its
+// own code and was written for an earlier Clank.
+func withAgeNotes(errs []structuredError, linked loader.LinkResult) []structuredError {
+	noted := map[*pkg.ResolvedDep]bool{}
+	out := errs
+	for _, e := range errs {
+		dep := linked.PackageOf(e.File)
+		if dep == nil || noted[dep] || strings.HasPrefix(e.Code, "W") {
+			continue
+		}
+		noted[dep] = true
+		if note := dep.AgeNote(); note != "" {
+			out = append(out, structuredError{Stage: "note", Message: note})
+		}
 	}
-	return fmt.Sprintf(
-		"note: %s declares clank %s, you're running %s — upgrading may resolve this",
-		name, m.Clank, Version,
-	)
+	return out
 }
 
 // diagEnvelope is the uniform --json error/diagnostic shape: every
@@ -1575,6 +1570,12 @@ func cmdTest(args []string, jsonOut bool, rawArgs []string) int {
 	results := []testrunner.TestResult{}
 	diagnostics := []structuredError{}
 	for _, file := range files {
+		absFile, _ := filepath.Abs(file)
+		if se := clankTooOld(filepath.Dir(absFile)); se != nil {
+			// The same for every file of the project, so say it once.
+			diagnostics = append(diagnostics, *se)
+			break
+		}
 		fileResults, fileDiags := runTestFile(file, filterFlag)
 		results = append(results, fileResults...)
 		diagnostics = append(diagnostics, fileDiags...)
@@ -1644,7 +1645,7 @@ func runTestFile(file, filter string) ([]testrunner.TestResult, []structuredErro
 		return nil, []structuredError{{
 			Stage:   "link",
 			Code:    pkg.ErrorCode(linked.Error),
-			Message: withFloorHint(linked.Error.Error(), fileDir),
+			Message: linked.Error.Error(),
 			File:    filepath.ToSlash(file),
 		}}
 	}
@@ -1656,7 +1657,7 @@ func runTestFile(file, filter string) ([]testrunner.TestResult, []structuredErro
 	resolver := makeEffectAliasResolver(fileDir)
 	typeErrors := checker.TypeCheckWithResolvers(linked.Program, nil, resolver)
 	if hard := typeErrorsToStructured(typeErrors, false); len(hard) > 0 {
-		return nil, hard
+		return nil, withAgeNotes(hard, linked)
 	}
 
 	// Each test runs as the main of a program holding every other
