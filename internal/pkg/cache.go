@@ -146,7 +146,7 @@ func ensureCached(id, slug, commit, wantHash string, offline bool) (dir, hash st
 			id, shortCommit(commit), wantHash, hash)}
 	}
 	if _, err := os.Stat(filepath.Join(tmp, "clank.pkg")); err != nil {
-		return "", "", &PkgError{"E502", fmt.Sprintf("%s at %s is not a clank package: it has no clank.pkg at its root", id, shortCommit(commit))}
+		return "", "", notAPackage{&PkgError{"E502", fmt.Sprintf("%s at %s is not a clank package: it has no clank.pkg at its root", id, shortCommit(commit))}}
 	}
 	if err := os.Chmod(tmp, 0755); err != nil {
 		return "", "", err

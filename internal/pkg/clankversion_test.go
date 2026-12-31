@@ -307,3 +307,58 @@ func TestReadingPackagesNeedsNoParticularClank(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestFailedDownloadIsNotSkippedOver(t *testing.T) {
+	hub, dir := setup(t)
+	runningClank(t, "0.5.0")
+	commitFor(hub, "a", [2]string{"1.0.0", "0.3.0"})
+	hub.ServeArchive("o/a", hub.Commit("o/a", libFor("0.3.0", "a", "1.1.0"), "v1.1.0"), []byte("broken"))
+	commitFor(hub, "a", [2]string{"1.2.0", "0.9.0"})
+	if res, err := PkgAdd(PkgAddOptions{Target: "o/a", Dir: dir}); err == nil {
+		t.Errorf("settled for %s", res.Package.Version)
+	}
+}
+
+func TestUpdateKeepsBackOnlyTheCulprits(t *testing.T) {
+	// a and c have to move to x 2.0.0 together. d and e each bring something
+	// that is too new.
+	dep := func(name, v string) string { return name + ` = { github = "o/` + name + `", version = "` + v + `" }` }
+	hub, dir := setup(t, `clank = "0.3.0"`, `[deps]`, dep("a", "1.0.0"), dep("c", "1.0.0"), dep("d", "1.0.0"), `[dev-deps]`, dep("e", "1.0.0"))
+	runningClank(t, "0.5.0")
+	commitFor(hub, "x", [2]string{"1.0.0", "0.3.0"}, [2]string{"2.0.0", "0.3.0"})
+	commitFor(hub, "y", [2]string{"1.0.0", "0.9.0"})
+	commitFor(hub, "z", [2]string{"1.0.0", "0.9.0"})
+	for _, n := range []string{"a", "c"} {
+		hub.Commit("o/"+n, lib(n, "1.0.0", dep("x", "1.0.0")), "v1.0.0")
+		hub.Commit("o/"+n, lib(n, "1.1.0", dep("x", "2.0.0")), "v1.1.0")
+	}
+	for n, needs := range map[string]string{"d": "y", "e": "z"} {
+		hub.Commit("o/"+n, lib(n, "1.0.0"), "v1.0.0")
+		hub.Commit("o/"+n, lib(n, "1.1.0", dep(needs, "1.0.0")), "v1.1.0")
+	}
+	install(t, dir)
+	res, err := PkgUpdate("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, k := range res.Kept {
+		kept = append(kept, k.Name)
+	}
+	expect(t, kept, []string{"d", "e"})
+	expect(t, versions(install(t, dir)), map[string]string{"a": "1.1.0", "c": "1.1.0", "d": "1.0.0", "e": "1.0.0", "x": "2.0.0"})
+}
+
+func TestUpdateOfTheOnlyDependency(t *testing.T) {
+	hub, dir := setup(t, `clank = "0.3.0"`, `[deps]`, `a = { github = "o/a", version = "1.0.0" }`)
+	runningClank(t, "0.5.0")
+	commitFor(hub, "b", [2]string{"1.0.0", "0.9.0"})
+	hub.Commit("o/a", lib("a", "1.0.0"), "v1.0.0")
+	hub.Commit("o/a", lib("a", "1.1.0", `b = { github = "o/b", version = "1.0.0" }`), "v1.1.0")
+	res, err := PkgUpdate("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, len(res.Kept), 1)
+	expect(t, versions(install(t, dir)), map[string]string{"a": "1.0.0"})
+}

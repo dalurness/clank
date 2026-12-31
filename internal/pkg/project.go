@@ -535,24 +535,8 @@ func PkgUpdate(name string, dir string) (*PkgUpdateResult, error) {
 	}
 	refs := map[string]*remoteRefs{}
 	up, err := p.planUpdate(names, name == "", refs)
-	if ErrorCode(err) == "E509" && len(names) > 1 {
-		// Something an update brings along needs a newer Clank. Find out
-		// which, so that it doesn't hold up the others.
-		usable := map[string]bool{}
-		var kept []KeptBack
-		for _, n := range sortedKeys(names) {
-			usable[n] = true
-			_, err := p.planUpdate(usable, false, refs)
-			if ErrorCode(err) == "E509" {
-				delete(usable, n)
-				kept = append(kept, KeptBack{n, err.Error()})
-			} else if err != nil {
-				return nil, err
-			}
-		}
-		if up, err = p.planUpdate(usable, false, refs); err == nil {
-			up.result.Kept = kept
-		}
+	if ErrorCode(err) == "E509" && name == "" {
+		up, err = p.updateAround(names, refs)
 	}
 	if err != nil {
 		return nil, err
@@ -564,6 +548,55 @@ func PkgUpdate(name string, dir string) (*PkgUpdateResult, error) {
 	up.result.Clank = clank
 	up.result.Changes = lockChanges(up.r.lock, up.res)
 	return up.result, nil
+}
+
+// updateAround updates as many of names as it can when something that an
+// update brings along needs a newer Clank. It leaves out one dependency after
+// another, each time one that makes a difference to the error, so that those
+// which have to move together still do.
+func (p *project) updateAround(names map[string]bool, refs map[string]*remoteRefs) (*plannedUpdate, error) {
+	without := func(name string) (*plannedUpdate, error) {
+		delete(names, name)
+		defer func() { names[name] = true }()
+		return p.planUpdate(names, false, refs)
+	}
+	var kept []KeptBack
+	up, err := p.planUpdate(names, false, refs)
+	for ErrorCode(err) == "E509" {
+		culprit := ""
+		for _, n := range sortedKeys(names) {
+			_, e := without(n)
+			if e == nil {
+				culprit = n
+				break
+			}
+			if culprit == "" && ErrorCode(e) == "E509" && e.Error() != err.Error() {
+				culprit = n
+			}
+		}
+		if culprit == "" {
+			return nil, err
+		}
+		delete(names, culprit)
+		kept = append(kept, KeptBack{culprit, err.Error()})
+		up, err = p.planUpdate(names, false, refs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// With several causes, one may have been left out for another's fault.
+	var still []KeptBack
+	for _, k := range kept {
+		names[k.Name] = true
+		if again, err := p.planUpdate(names, false, refs); err == nil {
+			up = again
+		} else {
+			delete(names, k.Name)
+			still = append(still, k)
+		}
+	}
+	up.result.Kept = still
+	return up, nil
 }
 
 // plannedUpdate is a resolved update that is not written yet.
@@ -703,6 +736,9 @@ type PkgVersionsResult struct {
 // the import name of one of the project's dependencies.
 func PkgVersions(target, dir string) (*PkgVersionsResult, error) {
 	p, projectErr := openProject(dir)
+	if ErrorCode(projectErr) == "E509" {
+		return nil, projectErr
+	}
 	slug := ""
 	if projectErr == nil {
 		dep, ok := p.manifest.Deps[target]

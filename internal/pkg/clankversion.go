@@ -1,6 +1,7 @@
 package pkg
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -129,7 +130,7 @@ func newestUsable(id, slug string, releases []release, offline bool) (*release, 
 			return rel, nil, nil // a development build needs no download to know
 		}
 		dir, _, err := ensureCached(id, slug, rel.commit, "", offline)
-		if ErrorCode(err) == "E502" && skipped != nil {
+		if errors.As(err, &notAPackage{}) && skipped != nil {
 			continue // a tag from before the repository was a package
 		}
 		if err != nil {

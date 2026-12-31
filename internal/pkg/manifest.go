@@ -56,6 +56,11 @@ func (e *PkgError) Error() string {
 	return e.Message
 }
 
+// notAPackage is the error for a repository without a clank.pkg.
+type notAPackage struct{ *PkgError }
+
+func (e notAPackage) Unwrap() error { return e.PkgError }
+
 // ErrorCode returns the E5xx code carried by err, or "".
 func ErrorCode(err error) string {
 	var pe *PkgError
