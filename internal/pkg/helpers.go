@@ -1,6 +1,11 @@
 package pkg
 
-import "sort"
+import (
+	"path/filepath"
+	"sort"
+)
+
+func manifestIn(dir string) string { return filepath.Join(dir, "clank.pkg") }
 
 // sortedKeys returns the keys of a map in sorted order.
 func sortedKeys[V any](m map[string]V) []string {

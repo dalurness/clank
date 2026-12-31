@@ -44,8 +44,16 @@ func ResolveModulePath(modPath []string, baseDir string) (string, error) {
 
 // LinkResult is the output of linking: a flat program with all imports resolved.
 type LinkResult struct {
-	Program *ast.Program
-	Error   error
+	Program  *ast.Program
+	Error    error
+	Packages map[string]*pkg.ResolvedDep // by the label that starts their files' names in locations
+}
+
+// PackageOf returns the package a location's file belongs to, or nil when it
+// is one of the project's own.
+func (r LinkResult) PackageOf(file string) *pkg.ResolvedDep {
+	label, _, _ := strings.Cut(file, ":")
+	return r.Packages[label]
 }
 
 // Link resolves all `use` declarations in a program by loading imported modules
@@ -75,7 +83,7 @@ func LinkWithPackages(program *ast.Program, baseDir string, packages PackageSour
 		funcMap:       make(map[string]map[string]string),
 		packageSource: packages,
 		packages:      make(map[string]*loadedPackage),
-		labels:        make(map[string]bool),
+		labels:        make(map[string]*pkg.ResolvedDep),
 		typeNames:     make(map[string]map[symbol]string),
 		decls:         make(map[string][]*declNode),
 		fixed:         make(map[string]*declNode),
@@ -87,7 +95,7 @@ func LinkWithPackages(program *ast.Program, baseDir string, packages PackageSour
 	if err != nil {
 		return LinkResult{Error: err}
 	}
-	return LinkResult{Program: result}
+	return LinkResult{Program: result, Packages: l.labels}
 }
 
 type linker struct {
@@ -101,7 +109,7 @@ type linker struct {
 	packageSource PackageSource
 	resolution    *pkg.PackageResolution       // result of packageSource, once called
 	packages      map[string]*loadedPackage    // package ID → loaded external package
-	labels        map[string]bool              // prefixes given to packages' private names
+	labels        map[string]*pkg.ResolvedDep  // prefixes given to packages' private names
 	typeNames     map[string]map[symbol]string // absolute path → type-like name it declares → linked name
 	decls         map[string][]*declNode       // type-like declarations so far, by written name
 	fixed         map[string]*declNode         // who declared each of sharedNames

@@ -555,64 +555,6 @@ main : () -> <io> () =
 	}
 }
 
-func TestVersion_HintOnParseErrorWithUnmetFloor(t *testing.T) {
-	// A tagged 0.5.0 binary running a project that declares clank >= 99.0.0
-	// and contains a deliberate parse error should emit the floor hint.
-	bin := buildClankVersioned(t, "0.5.0")
-
-	projectDir := t.TempDir()
-	if err := os.WriteFile(
-		filepath.Join(projectDir, "clank.pkg"),
-		[]byte("name = \"demo\"\nversion = \"0.1.0\"\nclank = \">= 99.0.0\"\n"),
-		0644,
-	); err != nil {
-		t.Fatalf("write clank.pkg: %v", err)
-	}
-	src := filepath.Join(projectDir, "main.clk")
-	// Intentionally broken — stray `:::` is not valid syntax.
-	if err := os.WriteFile(src, []byte("main :::= broken\n"), 0644); err != nil {
-		t.Fatalf("write main.clk: %v", err)
-	}
-
-	_, stderr, exitCode := runClankBinary(t, bin, "run", src)
-	if exitCode == 0 {
-		t.Fatalf("expected non-zero exit on parse error, got 0")
-	}
-	if !strings.Contains(stderr, "declares clank >= 99.0.0") {
-		t.Errorf("stderr missing floor hint:\n%s", stderr)
-	}
-	if !strings.Contains(stderr, "you're running 0.5.0") {
-		t.Errorf("stderr missing running version:\n%s", stderr)
-	}
-}
-
-func TestVersion_NoHintOnDevBuild(t *testing.T) {
-	// A dev binary (Version = "dev") must never emit the floor hint,
-	// regardless of what constraint the manifest declares.
-	bin := buildClankVersioned(t, "dev")
-
-	projectDir := t.TempDir()
-	if err := os.WriteFile(
-		filepath.Join(projectDir, "clank.pkg"),
-		[]byte("name = \"demo\"\nversion = \"0.1.0\"\nclank = \">= 99.0.0\"\n"),
-		0644,
-	); err != nil {
-		t.Fatalf("write clank.pkg: %v", err)
-	}
-	src := filepath.Join(projectDir, "main.clk")
-	if err := os.WriteFile(src, []byte("main :::= broken\n"), 0644); err != nil {
-		t.Fatalf("write main.clk: %v", err)
-	}
-
-	_, stderr, exitCode := runClankBinary(t, bin, "run", src)
-	if exitCode == 0 {
-		t.Fatalf("expected non-zero exit on parse error, got 0")
-	}
-	if strings.Contains(stderr, "declares clank") {
-		t.Errorf("dev build emitted floor hint (should not):\n%s", stderr)
-	}
-}
-
 func TestDoc_ListCurrentProject(t *testing.T) {
 	// Bare `clank doc` lists the current project's public surface. From the
 	// test harness's cwd (the repo root, where clank.pkg lives) this is a

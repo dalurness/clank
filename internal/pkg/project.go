@@ -24,15 +24,14 @@ type PkgInitResult struct {
 	Error        string
 }
 
-// initialClankConstraint returns the value PkgInit should seed into a new
-// manifest's `clank` field. A real semver (like "0.5.0") becomes a floor
-// (">= 0.5.0"). A dev build is left empty — seeding a nonsense constraint
-// like "dev" or ">= dev" would be worse than no constraint at all.
-func initialClankConstraint(ver string) string {
-	if parseSemver(ver) == nil {
-		return ""
+// initialClank returns the value PkgInit seeds into a new manifest's `clank`
+// field: the version of this binary, without the "v" of its release tag.
+// A dev build has no version to state, so the field is left out.
+func initialClank(ver string) string {
+	if v := parseSemver(ver); v != nil {
+		return v.String()
 	}
-	return ">= " + ver
+	return ""
 }
 
 // PkgInit initializes a new package directory.
@@ -59,7 +58,7 @@ func PkgInit(opts PkgInitOptions) PkgInitResult {
 	m := &Manifest{
 		Name:     name,
 		Version:  "0.1.0",
-		Clank:    initialClankConstraint(ClankVersion),
+		Clank:    initialClank(ClankVersion),
 		Authors:  []string{},
 		Keywords: []string{},
 		Deps:     make(map[string]Dependency),
@@ -120,6 +119,9 @@ func openProject(dir string) (*project, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := CheckClank(m); err != nil {
+		return nil, err
+	}
 	return &project{path, string(data), m}, nil
 }
 
@@ -127,6 +129,9 @@ func openProject(dir string) (*project, error) {
 func (p *project) resolver(source string) (*resolver, error) {
 	m, err := ParseManifest(source, p.manifestPath)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkClankField(m); err != nil {
 		return nil, err
 	}
 	r, err := newResolver(p.manifestPath, m)
@@ -161,11 +166,13 @@ type PkgAddOptions struct {
 
 // PkgAddResult is the result of a pkg add.
 type PkgAddResult struct {
-	Dep      Dependency  // as written to clank.pkg
-	Section  string      // "deps" or "dev-deps"
-	Package  ResolvedDep // what it resolved to
-	Updated  bool        // an existing entry was replaced
-	Changes  []PkgChange // every change to clank.lock
+	Dep      Dependency      // as written to clank.pkg
+	Section  string          // "deps" or "dev-deps"
+	Package  ResolvedDep     // what it resolved to
+	Updated  bool            // an existing entry was replaced
+	Changes  []PkgChange     // every change to clank.lock
+	Clank    *ClankChange    // set when the project's own `clank` field changed
+	Skipped  *SkippedRelease // a newer release that needs a newer Clank
 	Resolved *PackageResolution
 }
 
@@ -191,11 +198,12 @@ func PkgAdd(opts PkgAddOptions) (*PkgAddResult, error) {
 
 	var dep Dependency
 	var id string
+	var skipped *SkippedRelease
 	refs := map[string]*remoteRefs{}
 	if isPathTarget(opts.Target) {
 		dep, id, err = p.pathDependency(opts)
 	} else {
-		dep, id, err = githubDependency(opts.Target, refs)
+		dep, id, skipped, err = githubDependency(opts.Target, refs)
 	}
 	if err != nil {
 		return nil, err
@@ -248,10 +256,12 @@ func PkgAdd(opts PkgAddOptions) (*PkgAddResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	source, clank := stateClank(source, r.manifest, res)
 	if _, err := p.save(source, res); err != nil {
 		return nil, err
 	}
 	return &PkgAddResult{
+		Clank: clank, Skipped: skipped,
 		Dep: dep, Section: sectionName(opts.Dev), Package: *res.Find(id), Updated: existing != "",
 		Changes: lockChanges(r.lock, res), Resolved: res,
 	}, nil
@@ -289,19 +299,20 @@ func (p *project) pathDependency(opts PkgAddOptions) (Dependency, string, error)
 }
 
 // githubDependency turns a pkg add target into a dependency: a version when
-// a release was asked for (or is the newest), otherwise a rev or nothing.
-func githubDependency(target string, refs map[string]*remoteRefs) (Dependency, string, error) {
+// a release was asked for (or is the newest this Clank can use), otherwise a
+// rev or nothing.
+func githubDependency(target string, refs map[string]*remoteRefs) (Dependency, string, *SkippedRelease, error) {
 	slug, ref, err := NormalizeGitHubTarget(target)
 	if err != nil {
-		return Dependency{}, "", &PkgError{"E508", fmt.Sprintf("unrecognized target %q: expected user/repo, a GitHub URL, or a local path like ./libs/util", target)}
+		return Dependency{}, "", nil, &PkgError{"E508", fmt.Sprintf("unrecognized target %q: expected user/repo, a GitHub URL, or a local path like ./libs/util", target)}
 	}
 	id := packageID(slug)
 	if offlineEnv() {
-		return Dependency{}, "", &PkgError{"E502", "adding a GitHub package needs the network, and CLANK_OFFLINE is set"}
+		return Dependency{}, "", nil, &PkgError{"E502", "adding a GitHub package needs the network, and CLANK_OFFLINE is set"}
 	}
 	remote, err := fetchRefs(slug)
 	if err != nil {
-		return Dependency{}, "", err
+		return Dependency{}, "", nil, err
 	}
 	refs[id] = remote
 
@@ -313,32 +324,32 @@ func githubDependency(target string, refs map[string]*remoteRefs) (Dependency, s
 			w.min = v
 			sel, err := w.pick(id, remote)
 			if err != nil {
-				return Dependency{}, "", err
+				return Dependency{}, "", nil, err
 			}
 			if sel.version != v.String() {
-				return Dependency{}, "", &PkgError{"E503", fmt.Sprintf("%s has no release %s; %s", id, v, remote.describeReleases())}
+				return Dependency{}, "", nil, &PkgError{"E503", fmt.Sprintf("%s has no release %s; %s", id, v, remote.describeReleases())}
 			}
 		} else {
 			w.rev, dep.Rev = ref, ref
 		}
 	}
-	sel, err := w.pick(id, remote)
+	sel, skipped, err := w.pickUsable(id, slug, remote, false)
 	if err != nil {
-		return Dependency{}, "", err
+		return Dependency{}, "", nil, err
 	}
 	if sel.version != "" {
 		dep.Constraint = sel.version
 	}
 	dir, _, err := ensureCached(id, slug, sel.commit, "", false)
 	if err != nil {
-		return Dependency{}, "", err
+		return Dependency{}, "", nil, err
 	}
 	m, err := LoadManifest(filepath.Join(dir, "clank.pkg"))
 	if err != nil {
-		return Dependency{}, "", &PkgError{"E508", fmt.Sprintf("%s at %s: %s", id, shortCommit(sel.commit), err)}
+		return Dependency{}, "", nil, &PkgError{"E508", fmt.Sprintf("%s at %s: %s", id, shortCommit(sel.commit), err)}
 	}
 	dep.Package = m.Name
-	return dep, id, nil
+	return dep, id, skipped, nil
 }
 
 // findBySource returns the import name under which deps declares a source.
@@ -425,6 +436,7 @@ type PkgInstallResult struct {
 	Resolved    *PackageResolution
 	LockChanged bool
 	Changes     []PkgChange
+	Clank       *ClankChange // what the project's `clank` field should say, if not what it does
 }
 
 // PkgInstall downloads everything the project needs, [dev-deps] included,
@@ -451,6 +463,7 @@ func PkgInstall(opts PkgInstallOptions) (*PkgInstallResult, error) {
 		return nil, err
 	}
 	result := &PkgInstallResult{Resolved: res, Changes: lockChanges(r.lock, res)}
+	_, result.Clank = stateClank(p.source, p.manifest, res)
 	if opts.Locked {
 		if r.lockErr != nil {
 			return nil, r.lockErr
@@ -469,7 +482,16 @@ func PkgInstall(opts PkgInstallOptions) (*PkgInstallResult, error) {
 // PkgUpdateResult is the result of a pkg update.
 type PkgUpdateResult struct {
 	Changes []PkgChange
-	Newer   []NewerMajor // releases an update won't cross into by itself
+	Newer   []NewerMajor     // releases an update won't cross into by itself
+	Skipped []SkippedRelease // releases that need a newer Clank
+	Kept    []KeptBack       // dependencies not updated, because what they need isn't usable
+	Clank   *ClankChange     // set when the project's own `clank` field changed
+}
+
+// KeptBack is a dependency that an update left alone.
+type KeptBack struct {
+	Name   string
+	Reason string
 }
 
 // NewerMajor is a release with a higher major version than the one in use.
@@ -500,11 +522,100 @@ func PkgUpdate(name string, dir string) (*PkgUpdateResult, error) {
 			return nil, &PkgError{"E508", fmt.Sprintf("Dependency '%s' is a local path, so it is always current", name)}
 		}
 	}
+	names := map[string]bool{name: true}
+	if name == "" {
+		names = map[string]bool{}
+		for _, deps := range []map[string]Dependency{p.manifest.Deps, p.manifest.DevDeps} {
+			for _, dep := range deps {
+				if dep.GitHub != "" {
+					names[dep.Name] = true
+				}
+			}
+		}
+	}
+	refs := map[string]*remoteRefs{}
+	up, err := p.planUpdate(names, name == "", refs)
+	if ErrorCode(err) == "E509" && name == "" {
+		up, err = p.updateAround(names, refs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	source, clank := stateClank(up.source, up.r.manifest, up.res)
+	if _, err := p.save(source, up.res); err != nil {
+		return nil, err
+	}
+	up.result.Clank = clank
+	up.result.Changes = lockChanges(up.r.lock, up.res)
+	return up.result, nil
+}
+
+// updateAround updates as many of names as it can when something that an
+// update brings along needs a newer Clank. It leaves out one dependency after
+// another, each time one that makes a difference to the error, so that those
+// which have to move together still do.
+func (p *project) updateAround(names map[string]bool, refs map[string]*remoteRefs) (*plannedUpdate, error) {
+	without := func(name string) (*plannedUpdate, error) {
+		delete(names, name)
+		defer func() { names[name] = true }()
+		return p.planUpdate(names, false, refs)
+	}
+	var kept []KeptBack
+	up, err := p.planUpdate(names, false, refs)
+	for ErrorCode(err) == "E509" {
+		culprit := ""
+		for _, n := range sortedKeys(names) {
+			_, e := without(n)
+			if e == nil {
+				culprit = n
+				break
+			}
+			if culprit == "" && ErrorCode(e) == "E509" && e.Error() != err.Error() {
+				culprit = n
+			}
+		}
+		if culprit == "" {
+			return nil, err
+		}
+		delete(names, culprit)
+		kept = append(kept, KeptBack{culprit, err.Error()})
+		up, err = p.planUpdate(names, false, refs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// With several causes, one may have been left out for another's fault.
+	var still []KeptBack
+	for _, k := range kept {
+		names[k.Name] = true
+		if again, err := p.planUpdate(names, false, refs); err == nil {
+			up = again
+		} else {
+			delete(names, k.Name)
+			still = append(still, k)
+		}
+	}
+	up.result.Kept = still
+	return up, nil
+}
+
+// plannedUpdate is a resolved update that is not written yet.
+type plannedUpdate struct {
+	source string
+	r      *resolver
+	res    *PackageResolution
+	result *PkgUpdateResult
+}
+
+// planUpdate works out an update of the dependencies in names; all says that
+// whatever they need may move too. refs keeps what GitHub said between calls.
+func (p *project) planUpdate(names map[string]bool, all bool, refs map[string]*remoteRefs) (*plannedUpdate, error) {
 	r, err := p.resolver(p.source)
 	if err != nil {
 		return nil, err
 	}
-	r.refreshAll = name == ""
+	r.refreshAll = all
+	r.refs = refs
 
 	result := &PkgUpdateResult{}
 	source := p.source
@@ -514,7 +625,7 @@ func PkgUpdate(name string, dir string) (*PkgUpdateResult, error) {
 			deps = p.manifest.DevDeps
 		}
 		for _, dep := range sortedDeps(deps) {
-			if dep.GitHub == "" || (name != "" && dep.Name != name) {
+			if dep.GitHub == "" || !names[dep.Name] {
 				continue
 			}
 			if err := checkDependency(p.manifest.Name, dep); err != nil {
@@ -525,20 +636,27 @@ func PkgUpdate(name string, dir string) (*PkgUpdateResult, error) {
 			if !dep.HasVersion() {
 				continue
 			}
-			refs, err := r.remote(id, dep.GitHub)
+			remote, err := r.remote(id, dep.GitHub)
 			if err != nil {
 				return nil, err
 			}
 			current := parseSemver(dep.Constraint)
-			best := *current
-			releases := refs.releases()
+			releases := remote.releases()
+			var newer []release
 			for _, rel := range releases {
-				if rel.version.Major == current.Major && compareSemver(rel.version, best) > 0 {
-					best = rel.version
+				if rel.version.Major == current.Major && compareSemver(rel.version, *current) > 0 {
+					newer = append(newer, rel)
 				}
 			}
-			if best != *current {
-				dep.Constraint = best.String()
+			best, skipped, err := newestUsable(id, dep.GitHub, newer, r.offline)
+			if err != nil {
+				return nil, err
+			}
+			if skipped != nil {
+				result.Skipped = append(result.Skipped, *skipped)
+			}
+			if best != nil {
+				dep.Constraint = best.version.String()
 				source = setDepText(source, dev, dep)
 			}
 			if n := len(releases); n > 0 && releases[n-1].version.Major > current.Major {
@@ -553,11 +671,10 @@ func PkgUpdate(name string, dir string) (*PkgUpdateResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.save(source, res); err != nil {
-		return nil, err
+	for _, id := range sortedKeys(r.skipped) {
+		result.Skipped = append(result.Skipped, *r.skipped[id])
 	}
-	result.Changes = lockChanges(r.lock, res)
-	return result, nil
+	return &plannedUpdate{source, r, res, result}, nil
 }
 
 // ── Lock changes ──
@@ -619,6 +736,9 @@ type PkgVersionsResult struct {
 // the import name of one of the project's dependencies.
 func PkgVersions(target, dir string) (*PkgVersionsResult, error) {
 	p, projectErr := openProject(dir)
+	if ErrorCode(projectErr) == "E509" {
+		return nil, projectErr
+	}
 	slug := ""
 	if projectErr == nil {
 		dep, ok := p.manifest.Deps[target]

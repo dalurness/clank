@@ -17,7 +17,7 @@ clank pkg remove <name>           # remove a dep
 `pkg add` takes one target and works out the rest:
 
 ```bash
-clank pkg add user/repo                   # newest release, or the default branch if there are none
+clank pkg add user/repo                   # newest release this Clank can use, or the default branch if there are none
 clank pkg add user/repo@1.2.0             # a release (v1.2.0 is the same)
 clank pkg add user/repo@main              # any other tag, a branch, or a full commit hash
 clank pkg add https://github.com/user/repo
@@ -62,6 +62,43 @@ A package is identified by its repository, not by its name: `al/util` and
   major and writes the new minimum to `clank.pkg`. It reports newer majors
   without moving to them.
 
+## Clank versions
+
+```
+name = "strx"
+version = "0.1.1"
+clank = "0.3.0"
+```
+
+`clank` is the Clank version a package was written for. It is one full
+version and means "this or later". `pkg init` fills it in.
+
+- **An older Clank refuses the package** with `E509`, which names the package
+  and the version it needs. `run`, `check`, `eval`, `test` and `pkg` cover the
+  project and the packages it uses; `fmt` and `lint` only look at the project.
+- **A newer Clank always accepts it**, silently. Most changes to the language
+  don't affect most packages, so there is no way to state an upper limit, and
+  one found in a published package is ignored.
+- **When a package does break**, the errors in its code come with a note that
+  says which Clank it was written for and how to look for a newer release.
+  Packages from the same minor version (0.3.1 under 0.3.4) get no note.
+- `pkg add user/repo` and `pkg update` choose the newest release that this
+  Clank can use, and report a newer one that they had to skip. A version you
+  name yourself, or that a package asks for, is never replaced by another. If
+  what a dependency needs in turn is too new, `pkg update` leaves that
+  dependency where it is, says so, and updates the rest.
+- A project can't support an older Clank than its packages do. `pkg add` and
+  `pkg update` raise `clank` when a package needs more (`[dev-deps]` don't
+  count), and add it when it is missing. `pkg install` only suggests this.
+- `pkg list` shows the version each package was written for.
+
+A library that works unchanged on a new Clank needs no new release. Raise
+`clank` when the code starts to use something newer. If a new Clank breaks the
+library, fix it, set `clank` to that version and tag a new release: users of
+the older Clank keep getting the release before it.
+
+Development builds of Clank have no version. They accept every package.
+
 Downloads are cached in `~/.clank/cache/github.com/<owner>/<repo>@<commit>/`
 and shared by all projects. The contents are hashed each time they are used
 and compared with `clank.lock`; a mismatch is `E504`, and the code is not run.
@@ -104,6 +141,7 @@ The manifest uses a simple key-value format (not JSON, not TOML — minimal synt
 ```
 name = "my-app"
 version = "0.1.0"
+clank = "0.3.0"
 entry = "main"
 license = "MIT"
 repository = "https://github.com/user/my-app"

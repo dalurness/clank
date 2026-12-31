@@ -99,6 +99,14 @@ func cmdEval(req evalRequest) int {
 	if req.file != "" {
 		absPath, _ := filepath.Abs(req.file)
 		baseDir = filepath.Dir(absPath)
+	} else {
+		baseDir, _ = os.Getwd()
+	}
+	if se := clankTooOld(baseDir); se != nil {
+		return reportError(req.jsonOut, *se)
+	}
+
+	if req.file != "" {
 		if strings.TrimSpace(exprSrc) == "" {
 			// No expression: the file itself is the code to evaluate.
 			b, err := os.ReadFile(req.file)
@@ -114,8 +122,6 @@ func cmdEval(req evalRequest) int {
 			}
 			scopeProgram = p
 		}
-	} else {
-		baseDir, _ = os.Getwd()
 	}
 
 	if strings.TrimSpace(exprSrc) == "" {
@@ -146,7 +152,7 @@ func cmdEval(req evalRequest) int {
 		return reportError(req.jsonOut, structuredError{
 			Stage:   "lex",
 			Code:    lexErr.Code,
-			Message: withFloorHint(lexErr.Message, req.file),
+			Message: lexErr.Message,
 			File:    lexErr.Location.File,
 			Line:    lexErr.Location.Line,
 			Col:     lexErr.Location.Col,
@@ -157,7 +163,7 @@ func cmdEval(req evalRequest) int {
 		return reportError(req.jsonOut, structuredError{
 			Stage:   "parse",
 			Code:    parseErr.Code,
-			Message: withFloorHint(parseErr.Message, req.file),
+			Message: parseErr.Message,
 			File:    parseErr.Location.File,
 			Line:    parseErr.Location.Line,
 			Col:     parseErr.Location.Col,
@@ -175,14 +181,14 @@ func cmdEval(req evalRequest) int {
 		return reportError(req.jsonOut, structuredError{
 			Stage:   "link",
 			Code:    pkg.ErrorCode(linked.Error),
-			Message: withFloorHint(linked.Error.Error(), baseDir),
+			Message: linked.Error.Error(),
 		})
 	}
 
 	if req.typeMode {
-		return evalTypeMode(linked.Program, baseDir, bareExpr, req.jsonOut)
+		return evalTypeMode(linked, baseDir, bareExpr, req.jsonOut)
 	}
-	return evalRunMode(linked.Program, baseDir, bareExpr, req.jsonOut, start)
+	return evalRunMode(linked, baseDir, bareExpr, req.jsonOut, start)
 }
 
 // unwrapLoc moves a location on the first line left by the width of the
@@ -209,7 +215,7 @@ func parseSourceFile(file string) (*ast.Program, *structuredError) {
 		return nil, &structuredError{
 			Stage:   "lex",
 			Code:    lexErr.Code,
-			Message: withFloorHint(lexErr.Message, file),
+			Message: lexErr.Message,
 			File:    lexErr.Location.File,
 			Line:    lexErr.Location.Line,
 			Col:     lexErr.Location.Col,
@@ -220,7 +226,7 @@ func parseSourceFile(file string) (*ast.Program, *structuredError) {
 		return nil, &structuredError{
 			Stage:   "parse",
 			Code:    parseErr.Code,
-			Message: withFloorHint(parseErr.Message, file),
+			Message: parseErr.Message,
 			File:    parseErr.Location.File,
 			Line:    parseErr.Location.Line,
 			Col:     parseErr.Location.Col,
@@ -262,9 +268,10 @@ func checkEval(program *ast.Program, baseDir string, bareExpr bool) (*checker.In
 
 // evalTypeMode asks the checker for main's inferred body type and
 // performed effects without executing anything.
-func evalTypeMode(program *ast.Program, baseDir string, bareExpr, jsonOut bool) int {
-	info, typeErrors := checkEval(program, baseDir, bareExpr)
+func evalTypeMode(linked loader.LinkResult, baseDir string, bareExpr, jsonOut bool) int {
+	info, typeErrors := checkEval(linked.Program, baseDir, bareExpr)
 	if hard := typeErrorsToStructured(typeErrors, false); len(hard) > 0 {
+		hard = withAgeNotes(hard, linked)
 		if jsonOut {
 			emitJSON(typeEnvelope{OK: false, Diagnostics: hard})
 		} else {
@@ -300,12 +307,10 @@ func evalTypeMode(program *ast.Program, baseDir string, bareExpr, jsonOut bool) 
 // type errors stop it before anything executes. Text mode prints the
 // program's output then the result value; JSON mode wraps everything in one
 // envelope.
-func evalRunMode(program *ast.Program, baseDir string, bareExpr, jsonOut bool, start time.Time) int {
-	info, typeErrors := checkEval(program, baseDir, bareExpr)
+func evalRunMode(linked loader.LinkResult, baseDir string, bareExpr, jsonOut bool, start time.Time) int {
+	info, typeErrors := checkEval(linked.Program, baseDir, bareExpr)
 	if hard := typeErrorsToStructured(typeErrors, false); len(hard) > 0 {
-		if hint := floorHintForFile(baseDir); hint != "" {
-			hard = append(hard, structuredError{Stage: "note", Message: hint})
-		}
+		hard = withAgeNotes(hard, linked)
 		if jsonOut {
 			emitJSON(evalEnvelope{
 				Stdout:      []string{},
@@ -320,7 +325,7 @@ func evalRunMode(program *ast.Program, baseDir string, bareExpr, jsonOut bool, s
 		return 1
 	}
 
-	mod := compiler.CompileProgram(program)
+	mod := compiler.CompileProgram(linked.Program)
 	var result *vm.Value
 	var stdout []string
 	var err error

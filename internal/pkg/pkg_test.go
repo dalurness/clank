@@ -496,7 +496,7 @@ func TestPkgInitAlreadyExists(t *testing.T) {
 }
 
 func TestPkgInitSeedsClankFloor(t *testing.T) {
-	// A real semver binary version seeds a ">= X.Y.Z" constraint.
+	// A real semver binary version is written as it is.
 	prev := ClankVersion
 	ClankVersion = "0.5.0"
 	defer func() { ClankVersion = prev }()
@@ -511,8 +511,8 @@ func TestPkgInitSeedsClankFloor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if m.Clank != ">= 0.5.0" {
-		t.Errorf("clank field: %q, want %q", m.Clank, ">= 0.5.0")
+	if m.Clank != "0.5.0" {
+		t.Errorf("clank field: %q, want %q", m.Clank, "0.5.0")
 	}
 }
 

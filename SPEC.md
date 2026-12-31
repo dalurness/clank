@@ -574,6 +574,7 @@ Packages are declared in `clank.pkg` at the project root:
 ```
 name = "my-project"
 version = "0.1.0"
+clank = "0.3.0"
 
 [deps]
 utils = { github = "user/clank-utils", version = "1.2.0" }
@@ -590,6 +591,9 @@ no package manager account. `clank pkg add user/repo` picks the newest
 release, downloads it with everything it needs, and prints the `use` line and
 the exported functions. `clank pkg install` restores everything after a clone.
 
+- `clank` is the Clank version the code was written for: this or later. An
+  older Clank refuses the package (`E509`). A newer one never does; if the
+  package fails to compile there, a note says how old it is.
 - `version` is always one full `X.Y.Z` and means "this or later, same major".
   The highest minimum anyone asks for is used, never something newer. Ranges
   are errors. Two majors of one repository in one program are a conflict.

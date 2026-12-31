@@ -7,6 +7,7 @@
 - **Effects are enforced.** A function that prints, reads files or can raise must say so in its signature (E401). `clank check` names what is missing.
 - **A `match` must cover every case** (E308), and lookups such as `col.nth` and `str.int` return an `Option`.
 - **Packages:** run `clank pkg install` once in each project; it replaces the old `clank.lock`. A version in `clank.pkg` now means "this or later within the same major version".
+- **`clank` in `clank.pkg` is enforced.** It is the version the code was written for, such as `clank = "0.3.0"`. An older Clank refuses the project or package (E509). Ranges are errors in your own `clank.pkg`, except the `>= 0.2.0` that `pkg init` used to write.
 - **Removed:** transactions (`TVar`, `atomically`, `or-else`, `retry`) in favour of `ref-modify`; `col.zip`, `col.rev` and `col.flatmap` in favour of `zip`, `rev` and `flat-map`. The error for each says what to use.
 - **Type parameters are uppercase** in signatures: `[A]`, not `[a]` (E313).
 - **`cli.parse` raises on options that aren't declared.** Declare flags without a value with `cli.switch`.
@@ -29,6 +30,7 @@
 - `assert` and `assert-eq` for tests
 - `clank doc sleep` and `clank doc dt` show a function or a module, and `clank doc search` also looks in descriptions
 - Packages are locked to exact commits and checked by content; `--offline` never uses the network
+- Packages state the Clank version they were written for. A newer Clank always accepts them, and mentions their age only if they fail to compile. `pkg add` and `pkg update` choose the newest release your Clank can use.
 - `clank fmt` keeps comments and never changes what a program means
 
 ### Fixed
