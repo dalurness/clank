@@ -74,8 +74,8 @@ clank = "0.3.0"
 version and means "this or later". `pkg init` fills it in.
 
 - **An older Clank refuses the package** with `E509`, which names the package
-  and the version it needs. This covers the project itself and every package
-  it uses, in `run`, `check`, `eval`, `test`, `fmt`, `lint` and `pkg`.
+  and the version it needs. `run`, `check`, `eval`, `test` and `pkg` cover the
+  project and the packages it uses; `fmt` and `lint` only look at the project.
 - **A newer Clank always accepts it**, silently. Most changes to the language
   don't affect most packages, so there is no way to state an upper limit, and
   one found in a published package is ignored.
@@ -84,7 +84,9 @@ version and means "this or later". `pkg init` fills it in.
   Packages from the same minor version (0.3.1 under 0.3.4) get no note.
 - `pkg add user/repo` and `pkg update` choose the newest release that this
   Clank can use, and report a newer one that they had to skip. A version you
-  name yourself, or that a package asks for, is never replaced by another.
+  name yourself, or that a package asks for, is never replaced by another. If
+  what a dependency needs in turn is too new, `pkg update` leaves that
+  dependency where it is, says so, and updates the rest.
 - A project can't support an older Clank than its packages do. `pkg add` and
   `pkg update` raise `clank` when a package needs more (`[dev-deps]` don't
   count), and add it when it is missing. `pkg install` only suggests this.

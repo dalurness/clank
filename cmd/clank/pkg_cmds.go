@@ -418,6 +418,11 @@ func cmdPkgUpdate(name string, jsonOut bool) int {
 		out := map[string]interface{}{
 			"ok": true, "changes": changesJSON(result.Changes), "newer_major": newer, "skipped_releases": skipped,
 		}
+		kept := make([]map[string]interface{}, len(result.Kept))
+		for i, k := range result.Kept {
+			kept[i] = map[string]interface{}{"name": k.Name, "reason": k.Reason}
+		}
+		out["kept_back"] = kept
 		if result.Clank != nil {
 			out["clank_set"] = clankChangeJSON(result.Clank)
 		}
@@ -433,6 +438,9 @@ func cmdPkgUpdate(name string, jsonOut bool) int {
 	printClankChange(result.Clank)
 	for _, s := range result.Skipped {
 		printSkipped(s)
+	}
+	for _, k := range result.Kept {
+		fmt.Printf("%s was not updated: %s\n", k.Name, k.Reason)
 	}
 	for _, n := range result.Newer {
 		fmt.Printf("%s has a new major version, %s. To move to it: clank pkg add %s@%s\n", n.Name, n.Version, n.GitHub, n.Version)

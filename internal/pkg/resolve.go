@@ -127,15 +127,16 @@ func (r *PackageResolution) lockfile() *Lockfile {
 // Locked packages missing from the cache are downloaded. It fails when the
 // manifest asks for something the lock file doesn't cover.
 func ResolvePackages(manifestPath string, includeDev bool) (*PackageResolution, error) {
-	return resolveLocked(manifestPath, includeDev, false)
+	return resolveLocked(manifestPath, includeDev, false, false)
 }
 
-// ResolveCached is ResolvePackages without any network access.
+// ResolveCached is ResolvePackages without any network access, for reading
+// packages rather than running them: they may need a newer Clank.
 func ResolveCached(manifestPath string, includeDev bool) (*PackageResolution, error) {
-	return resolveLocked(manifestPath, includeDev, true)
+	return resolveLocked(manifestPath, includeDev, true, true)
 }
 
-func resolveLocked(manifestPath string, includeDev, offline bool) (*PackageResolution, error) {
+func resolveLocked(manifestPath string, includeDev, offline, anyClank bool) (*PackageResolution, error) {
 	m, err := LoadManifest(manifestPath)
 	if err != nil {
 		return nil, err
@@ -145,6 +146,7 @@ func resolveLocked(manifestPath string, includeDev, offline bool) (*PackageResol
 		return nil, err
 	}
 	r.locked = true
+	r.anyClank = anyClank
 	r.includeDev = includeDev
 	r.offline = r.offline || offline
 	return r.resolve()
@@ -177,6 +179,7 @@ type resolver struct {
 	locked       bool            // only use what clank.lock says
 	includeDev   bool            // follow [dev-deps]
 	offline      bool            // never touch the network
+	anyClank     bool            // accept packages that need a newer Clank
 	refresh      map[string]bool // IDs to choose again instead of keeping the locked commit
 	refreshAll   bool
 
@@ -212,7 +215,7 @@ func newResolver(manifestPath string, m *Manifest) (*resolver, error) {
 // without a version goes along with whatever the others ask for.
 func (r *resolver) resolve() (*PackageResolution, error) {
 	const maxPasses = 100
-	if err := CheckClank(r.manifest); err != nil {
+	if err := CheckClank(r.manifest); err != nil && !r.anyClank {
 		return nil, err
 	}
 	for pass := 0; pass < maxPasses; pass++ {
@@ -573,7 +576,7 @@ func (r *resolver) finish(root string, imports, devImports map[string]string) (*
 	drain(true)
 	// Only now is it certain which versions are used.
 	for i := range res.Packages {
-		if err := r.checkPackageClank(&res.Packages[i]); err != nil {
+		if err := r.checkPackageClank(&res.Packages[i]); err != nil && !r.anyClank {
 			return nil, err
 		}
 	}

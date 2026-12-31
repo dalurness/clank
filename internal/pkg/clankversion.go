@@ -81,13 +81,26 @@ func (r *resolver) checkPackageClank(p *ResolvedDep) error {
 	if needed == nil {
 		return nil
 	}
+	// Name whoever is responsible for this version: another package, or
+	// nobody when it is the project's own choice.
+	var highest *semver
 	by := ""
-	for _, q := range r.reqs[p.ID] {
-		if q.root {
+	for i, q := range r.reqs[p.ID] {
+		if q.root && q.dep.Rev != "" {
 			by = ""
 			break
 		}
-		by = fmt.Sprintf(" (which %s depends on)", q.by)
+		var min *semver
+		if q.dep.HasVersion() {
+			min = parseSemver(q.dep.Constraint)
+		}
+		if i > 0 && (min == nil || (highest != nil && compareSemver(*min, *highest) < 0)) {
+			continue
+		}
+		highest, by = min, ""
+		if !q.root {
+			by = fmt.Sprintf(" (which %s depends on)", q.by)
+		}
 	}
 	msg := fmt.Sprintf("%s %s%s needs Clank %s or later, and this is Clank %s. Update it with `clank update`",
 		p.Name, p.Version, by, needed, parseSemver(ClankVersion))
@@ -116,10 +129,16 @@ func newestUsable(id, slug string, releases []release, offline bool) (*release, 
 			return rel, nil, nil // a development build needs no download to know
 		}
 		dir, _, err := ensureCached(id, slug, rel.commit, "", offline)
+		if ErrorCode(err) == "E502" && skipped != nil {
+			continue // a tag from before the repository was a package
+		}
 		if err != nil {
 			return nil, nil, err
 		}
 		m, err := LoadManifest(manifestIn(dir))
+		if err != nil && skipped != nil {
+			continue
+		}
 		if err != nil {
 			return rel, skipped, nil // reported, with its context, when it is used
 		}

@@ -197,6 +197,7 @@ func TestSetClankText(t *testing.T) {
 		"name = \"a\"\r\nversion = \"1.0.0\"\r\nclank = \"0.3.0\"\r\n\r\n[deps]\r\nclank = { path = \"x\" }\r\n")
 	expect(t, setClankText("name = \"a\"\nclank=\"0.1.0\" # c\nversion = \"1.0.0\"", "0.3.0"),
 		"name = \"a\"\nclank = \"0.3.0\"  # c\nversion = \"1.0.0\"")
+	expect(t, setClankText("clank = \"0.1.0\"\nclank = \"0.2.0\"\n", "0.3.0"), "clank = \"0.1.0\"\nclank = \"0.3.0\"\n")
 }
 
 func TestAgeNote(t *testing.T) {
@@ -216,5 +217,93 @@ func TestAgeNote(t *testing.T) {
 		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
 			t.Errorf("running %s, written for %q: %q", c.running, c.clank, got)
 		}
+	}
+}
+
+func TestManifestFromTheFuture(t *testing.T) {
+	// A later Clank may add fields and sections that this one can't read.
+	future := func(version string) files {
+		f := libFor("0.9.0", "a", version)
+		f["clank.pkg"] += "shiny = { x = 1 }\n[shinier]\nwhat is this\n"
+		return f
+	}
+	hub, dir := setup(t)
+	runningClank(t, "0.5.0")
+	hub.Commit("o/a", libFor("0.3.0", "a", "1.0.0"), "v1.0.0")
+	hub.Commit("o/a", future("1.1.0"), "v1.1.0")
+	res, err := PkgAdd(PkgAddOptions{Target: "o/a", Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, res.Package.Version, "1.0.0")
+	expect(t, *res.Skipped, SkippedRelease{"a", "1.1.0", "0.9.0"})
+	_, err = PkgAdd(PkgAddOptions{Target: "o/a@1.1.0", Dir: dir})
+	expectError(t, err, "E509", "a 1.1.0 needs Clank 0.9.0")
+
+	write(t, filepath.Join(dir, "clank.pkg"), future("1.0.0")["clank.pkg"])
+	for _, f := range []func() error{
+		func() error { _, err := PkgInstall(PkgInstallOptions{Dir: dir}); return err },
+		func() error { _, err := PkgRemove("a", false, dir); return err },
+		func() error { _, err := run(dir); return err },
+	} {
+		expectError(t, f(), "E509", "a needs Clank 0.9.0")
+	}
+	// Without a newer version to explain it, an unknown field is a mistake.
+	runningClank(t, "0.9.0")
+	_, err = PkgInstall(PkgInstallOptions{Dir: dir})
+	expectError(t, err, "E508", "shiny")
+}
+
+func TestUpdateGoesAroundWhatIsTooNew(t *testing.T) {
+	hub, dir := setup(t, `clank = "0.3.0"`, `[deps]`, `a = { github = "o/a", version = "1.0.0" }`, `c = { github = "o/c", version = "1.0.0" }`)
+	runningClank(t, "0.5.0")
+	b := func(v string) string { return `b = { github = "o/b", version = "` + v + `" }` }
+	commitFor(hub, "b", [2]string{"1.0.0", "0.3.0"}, [2]string{"1.1.0", "0.9.0"})
+	hub.Commit("o/a", lib("a", "1.0.0", b("1.0.0")), "v1.0.0")
+	hub.Commit("o/a", lib("a", "1.1.0", b("1.1.0")), "v1.1.0")
+	commitFor(hub, "c", [2]string{"1.0.0", "0.3.0"}, [2]string{"1.1.0", "0.3.0"})
+
+	before := read(t, filepath.Join(dir, "clank.pkg"))
+	_, err := PkgUpdate("a", dir)
+	expectError(t, err, "E509", "b 1.1.0 (which a 1.1.0 depends on) needs Clank 0.9.0")
+	expect(t, read(t, filepath.Join(dir, "clank.pkg")), before)
+
+	res, err := PkgUpdate("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, len(res.Kept), 1)
+	expect(t, res.Kept[0].Name, "a")
+	expect(t, versions(install(t, dir)), map[string]string{"a": "1.0.0", "b": "1.0.0", "c": "1.1.0"})
+}
+
+func TestRefusalNamesWhoIsResponsible(t *testing.T) {
+	hub, dir := setup(t, `[deps]`, `a = { github = "o/a", version = "1.0.0" }`, `b = { github = "o/b", version = "1.0.0" }`)
+	runningClank(t, "0.5.0")
+	commitFor(hub, "b", [2]string{"1.0.0", "0.3.0"}, [2]string{"1.1.0", "0.9.0"})
+	hub.Commit("o/a", lib("a", "1.0.0", `b = { github = "o/b", version = "1.1.0" }`), "v1.0.0")
+	_, err := PkgInstall(PkgInstallOptions{Dir: dir})
+	expectError(t, err, "E509", "b 1.1.0 (which a 1.0.0 depends on)")
+	if strings.Contains(err.Error(), "older release") {
+		t.Errorf("an older b would not help: %v", err)
+	}
+}
+
+func TestTagsFromBeforeThePackage(t *testing.T) {
+	hub, dir := setup(t)
+	runningClank(t, "0.5.0")
+	hub.Commit("o/a", files{"README.md": "soon"}, "v0.1.0")
+	commitFor(hub, "a", [2]string{"1.0.0", "0.9.0"})
+	_, err := PkgAdd(PkgAddOptions{Target: "o/a", Dir: dir})
+	expectError(t, err, "E509", "a 1.0.0 needs Clank 0.9.0")
+}
+
+func TestReadingPackagesNeedsNoParticularClank(t *testing.T) {
+	hub, dir := setup(t, `[deps]`, `a = { github = "o/a", version = "1.0.0" }`)
+	commitFor(hub, "a", [2]string{"1.0.0", "0.9.0"})
+	install(t, dir)
+	runningClank(t, "0.5.0")
+	if _, err := ResolveCached(filepath.Join(dir, "clank.pkg"), true); err != nil { // as `clank doc` does
+		t.Error(err)
 	}
 }

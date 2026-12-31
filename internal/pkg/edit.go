@@ -80,7 +80,8 @@ func replaceDepText(source string, dev bool, old string, dep Dependency) string 
 }
 
 // setClankText sets the manifest's `clank` field, keeping the line's trailing
-// comment. A new field goes below `version`.
+// comment. A new field goes below `version`. The last of several `clank`
+// lines is the one that counts, as when reading.
 func setClankText(source, version string) string {
 	eol := "\n"
 	if strings.Contains(source, "\r\n") {
@@ -89,23 +90,26 @@ func setClankText(source, version string) string {
 	}
 	lines := strings.Split(source, "\n")
 	text := `clank = "` + version + `"`
-	after := 0
+	after, found := 0, -1
 	for i, raw := range lines {
-		code, comment := splitComment(raw)
+		code, _ := splitComment(raw)
 		if strings.HasPrefix(strings.TrimSpace(code), "[") {
 			break
 		}
 		key, _, _ := strings.Cut(code, "=")
 		switch strings.TrimSpace(key) {
 		case "clank":
-			if comment != "" {
-				text += "  " + strings.TrimSpace(comment)
-			}
-			lines[i] = text
-			return strings.Join(lines, eol)
+			found = i
 		case "version":
 			after = i + 1
 		}
+	}
+	if found >= 0 {
+		if _, comment := splitComment(lines[found]); comment != "" {
+			text += "  " + strings.TrimSpace(comment)
+		}
+		lines[found] = text
+		return strings.Join(lines, eol)
 	}
 	lines = append(lines[:after], append([]string{text}, lines[after:]...)...)
 	return strings.Join(lines, eol)

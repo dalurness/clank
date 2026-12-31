@@ -1569,12 +1569,16 @@ func cmdTest(args []string, jsonOut bool, rawArgs []string) int {
 
 	results := []testrunner.TestResult{}
 	diagnostics := []structuredError{}
+	refused := map[string]bool{} // projects that need a newer Clank, each reported once
 	for _, file := range files {
 		absFile, _ := filepath.Abs(file)
 		if se := clankTooOld(filepath.Dir(absFile)); se != nil {
-			// The same for every file of the project, so say it once.
-			diagnostics = append(diagnostics, *se)
-			break
+			project := pkg.FindManifest(filepath.Dir(absFile))
+			if !refused[project] {
+				diagnostics = append(diagnostics, *se)
+			}
+			refused[project] = true
+			continue
 		}
 		fileResults, fileDiags := runTestFile(file, filterFlag)
 		results = append(results, fileResults...)

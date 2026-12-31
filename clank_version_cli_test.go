@@ -21,6 +21,12 @@ func TestProjectNeedsNewerClank(t *testing.T) {
 	} {
 		p.fails(args, "E509", "app needs Clank 0.6.0 or later, and this is Clank 0.5.0", "clank update")
 	}
+	// Another project's tests still run, whatever the order.
+	p.write("other/clank.pkg", manifestOf("other", "1.0.0", ""))
+	p.write("other/t.clk", "test \"t\" = true\n")
+	for _, args := range [][]string{{"test", "src", "other"}, {"test", "other", "src"}} {
+		p.fails(args, "E509", "1 tests: 1 passed")
+	}
 	p.bin = buildClankVersioned(t, "dev")
 	p.fails([]string{"run", "src/main.clk"}, "[E100]")
 }

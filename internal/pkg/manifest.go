@@ -78,7 +78,44 @@ const (
 )
 
 // ParseManifest parses a clank.pkg manifest from source text.
+//
+// A manifest meant for a newer Clank may hold fields this one doesn't know.
+// It then yields just its name, version and `clank`, so that the reason given
+// for not using it is the version and not the field.
 func ParseManifest(source string, filePath string) (*Manifest, error) {
+	m, err := parseManifest(source, filePath)
+	if err != nil {
+		if newer := skimManifest(source); newer.Name != "" && needsNewerClank(newer) != nil {
+			return newer, nil
+		}
+	}
+	return m, err
+}
+
+// skimManifest reads the fields that identify a package, whatever else the
+// manifest contains.
+func skimManifest(source string) *Manifest {
+	m := &Manifest{}
+	for _, raw := range strings.Split(source, "\n") {
+		code, _ := splitComment(raw)
+		if strings.HasPrefix(strings.TrimSpace(code), "[") {
+			break
+		}
+		key, value, _ := strings.Cut(code, "=")
+		value = strings.Trim(strings.TrimSpace(value), `"`)
+		switch strings.TrimSpace(key) {
+		case "name":
+			m.Name = value
+		case "version":
+			m.Version = value
+		case "clank":
+			m.Clank = value
+		}
+	}
+	return m
+}
+
+func parseManifest(source string, filePath string) (*Manifest, error) {
 	lines := strings.Split(source, "\n")
 	sec := sectionRoot
 
